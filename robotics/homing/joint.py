@@ -113,6 +113,10 @@ class JointHomingState:
         self.two_pass            = bool(two_pass)
         self.rehome_speed_factor = float(rehome_speed_factor)
         self.home_offset         = float(home_offset)
+        # Mastering (2026-11-28, robotics/mastering.py): the controller sets offset_provider(j, home_offset) ->
+        # (offset, note) — this arm's mastered value or the file's, asked when the reference is SET (the store a homing
+        # re-reads has arrived by then); None = the file's value, as before
+        self.offset_provider     = None
         self.post_home_position  = float(post_home_position)
         self.post_home_speed     = float(post_home_speed if post_home_speed is not None
                                          else homing_speed)
@@ -805,12 +809,15 @@ class JointHomingState:
         # Update joint position reference at endstop
         if self._triggered_pos is not None:
             if self.is_arm_joint and joint_or_none is not None:
-                _update_home_reference(joint_or_none, self._triggered_pos,
-                                       self.home_offset)
+                offset, note = ((self.home_offset, "") if self.offset_provider is None
+                                else self.offset_provider(j, self.home_offset))
+                _update_home_reference(joint_or_none, self._triggered_pos, offset)
+                if "home_offset_used" in shared_data.rti:          # the Mastering tab's reference (2026-11-28)
+                    shared_data.rti["home_offset_used"][j] = offset
                 logger.info(
                     f"{self._label} reference set: "
                     f"master_pos={self._triggered_pos}, "
-                    f"home_offset={self.home_offset:.4f} rad"
+                    f"home_offset={offset:.4f} rad" + (f" — {note}" if note else "")
                 )
             else:
                 logger.info(

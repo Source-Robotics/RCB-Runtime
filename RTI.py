@@ -492,8 +492,11 @@ def main():
                     zip(cfg['home_offset_gripper_dependent'][:joint_num], cfg['has_hall_sensor'][:joint_num])]
     homing_ctrl.arm_check = HomingArms(
         TEMP_DATA_DIR / "homing_arms.json", cfg['gear_ratio'][:joint_num], _per_gripper,
-        [2 ** int(b) for b in cfg['motor_encoder'][:joint_num]], cfg['gripper_name'], prefix=cfg['robot_name'])
+        [2 ** int(b) for b in cfg['motor_encoder'][:joint_num]], cfg['gripper_name'], prefix=cfg['robot_name'],
+        mastering_path=TEMP_DATA_DIR / "mastering.json")       # each arm's own home offsets (2026-11-28, Mastering tab)
     homing_ctrl.arm_check.start()
+    if "home_offset_used" in shared_data.rti:                  # until a joint homes: the file's value (the tab reads it)
+        shared_data.rti["home_offset_used"][:joint_num] = np.asarray(cfg['home_offset'][:joint_num], dtype=float)
 
     # Raw XML objects kept for set_single_value / save_robot_config calls
     _root_xml    = cfg['_root']
@@ -1085,6 +1088,9 @@ def main():
     # reconnect asks for them: request_board_ids). The start's warnings for the error pass live in the arm check.
     # ==========================================================================
     _boards, _cals = fetch_board_ids(Motor, communication1, range(joint_num + (1 if active_CAN_gripper else 0)))
+    if "start_board_id" in shared_data.rti:      # the dashboard's "a different arm is connected" banner (2026-11-28)
+        shared_data.rti["start_board_id"][:joint_num] = [float(int(_boards[j], 16)) if _boards[j] else 0.0
+                                                         for j in range(joint_num)]
     _arm_check = homing_ctrl.arm_check
     _by_boards = _arm_check.set_boards({j: _boards[j] for j in range(joint_num)},
                                        {j: _cals[j] for j in range(joint_num)})

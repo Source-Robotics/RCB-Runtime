@@ -13,6 +13,32 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+### Added
+
+- Mastering: each arm keeps its own home offsets, measured against PAR6's calibration screws. The dashboard's new
+  Mastering tab names the connected arm (by its drives' board ids), shows each joint's reading minus its screw angle
+  live, and Reads the ticked joints (1 s average, each joint still) on a homed arm, keeping every reading with the
+  homing it came from. Save stores the mean of a joint's readings since its last save as this arm's home offset; a
+  value more than 3° from the robot / gripper XML's is refused (the wrong screw hole, a skipped belt tooth). J1-J4
+  are the arm's own; J5 and J6 are kept per tool. Every homing then sets each joint's reference with this arm's
+  saved value (the RTI log's "reference set" line says so) and publishes the offsets it used (shared memory
+  `rti['home_offset_used']`). Saved values live in `temp_data/mastering.json`; an arm with none, or drives that
+  report no board id, homes with the XML's values as before.
+- Restart the runtime from the dashboard: "Restart the runtime…" in System Info (card "Runtime") and in the Firmware
+  tab, and a banner above the tabs when the drives connected now are not the ones RTI started with ("a different arm
+  is connected": RTI reads each drive's torque constant and runs its start-up checks only at start). The supervisor
+  restarts RTI as its OLED menu does — refused while the arm is enabled; homing is cleared. Connecting another arm is
+  now: park, unplug, plug, Restart from the banner, clear errors, enable, home. New shared memory
+  `rti['start_board_id']`.
+
+### Fixed
+
+- A second arm connected to a controller that already knows an arm no longer fails its second homing: while the
+  arm its drives' board ids name is still being learned (its first three homings), the joints are no longer
+  compared one by one with the other, known arm as they home ("it homed where no known arm's J3 homes"); the end of
+  the homing judges it against its own spots, as for a new arm. "Learn a new arm on the next homing" is no longer
+  needed for it.
+
 ## [4.0.1] - 2026-11-28
 
 ### Fixed

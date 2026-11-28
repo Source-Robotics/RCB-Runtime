@@ -254,7 +254,15 @@ class HomingController:
         limits = getattr(self, "_max_travel", None)                 # from_config sets it; {j: (ticks, deg)}
         if limits and j in limits:
             state.max_travel_ticks, state.max_travel_deg = limits[j]
+        if j < self._arm_count and getattr(self.arm_check, "mastering_path", None):
+            state.offset_provider = self._home_offset_for                  # mastering (2026-11-28)
         return state
+
+    def _home_offset_for(self, j: int, file_offset: float) -> tuple:
+        """Joint j's home offset for this homing: this arm's mastered value or the file's, with the log's note
+        (robotics/homing_arms.HomingArms.mastered_offset). Asked once per joint, when its reference is set."""
+        per_tool = getattr(self, "_mastering_per_tool", None) or [False] * self._arm_count   # from_config sets it
+        return self.arm_check.mastered_offset(j, file_offset, per_tool)
 
     # ------------------------------------------------------------------
     def enter(self, Motor, joint_num, load_motor_configs_fn, motor_config, shared_data=None):

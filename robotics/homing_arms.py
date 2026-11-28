@@ -452,6 +452,13 @@ def load_table(path) -> dict:
     return t
 
 
+def _load_mastering(path) -> dict:
+    """The mastering store (robotics/mastering.load_store: never raises); imported here, not at the top — that module
+    imports this one."""
+    from robotics.mastering import load_store
+    return load_store(path)
+
+
 def table_text(table: dict) -> str:
     """The table as the file holds it: compact JSON (review D8, 2026-11-20 — the C encoder, ~1 ms for one arm; the
     indented file took the pure-Python encoder ~6 ms, holding the GIL RTI's thread shares). Read it with
@@ -476,8 +483,15 @@ class HomingArms:
     """RTI's holder: the table in memory, judged on the real-time thread at the end of a homing; the file read and
     written by a worker thread off RTI's core. path=None: memory only (the nets)."""
 
-    def __init__(self, path, gears, gripper_dependent, counts, gripper: str, prefix: str = "ARM"):
+    def __init__(self, path, gears, gripper_dependent, counts, gripper: str, prefix: str = "ARM", mastering_path=None):
         self.path = None if path is None else str(path)
+        # Mastering (2026-11-28, robotics/mastering.py): each arm's own home offsets (temp_data/mastering.json, written
+        # by the dashboard's Mastering tab) — read here at start and by the worker when a homing starts, like the table;
+        # None = no mastering (the file's values, as before)
+        self.mastering_path = None if mastering_path is None else str(mastering_path)
+        self.mastering = _load_mastering(self.mastering_path) if self.mastering_path else {"version": 1, "arms": {}}
+        self._fresh_mastering: dict | None = None
+        self._mastering_arm: tuple[str, str] | None = None   # this homing's arm: (uid, label) or ("", why) — once
         self.gears = [float(g) for g in gears]
         self.gripper_dependent = [bool(int(f)) for f in gripper_dependent]
         self.counts = [int(c) for c in counts]
@@ -501,6 +515,8 @@ class HomingArms:
         self.config_warnings: tuple = ()
         self._boards_pending = False   # recognise again at the first check of a homing (the table re-read by then)
         self._new_by_boards = False    # this homing learns a new arm: no known arm has its boards
+        # 2026-11-28: the arm its boards name is still being learned: (its label, homings so far), else None
+        self._learning_by_boards: tuple | None = None
         self._board_note: str | None = None   # the log line of a homing that starts with its arm known by its boards (once)
 
     def start(self) -> None:
@@ -513,6 +529,8 @@ class HomingArms:
         self._so_far_arm = None
         self._so_far_off = False
         self._new_by_boards = False
+        self._learning_by_boards = None
+        self._mastering_arm = None
         if self.boards_provider is not None:              # a drive swapped since the start reports its own ids
             boards, cals = self.boards_provider()
             self.boards, self.calibrations = dict(boards), dict(cals)
@@ -564,6 +582,15 @@ class HomingArms:
             self._so_far_off = True
             return {"kind": "skip", "text": "the first joint(s) homed are not compared — learning a new arm (no "
                                             "known arm has these drive boards)"}
+        # 2026-11-28: nor while the arm its boards name is still being learned — its 2nd homing was compared with the
+        # OTHER, known arm joint by joint and FAILED at its first joint (a second arm's J3 vs the grey arm's). The end
+        # judges it against its own spots (learning, or relearn when it homed differently), as for a new arm.
+        if self._learning_by_boards is not None:
+            label, homings = self._learning_by_boards
+            self._so_far_off = True
+            return {"kind": "skip", "text": f"the first joint(s) homed are not compared with other arms — {label}, "
+                                            f"which its drive boards name, is still being learned ({homings}/"
+                                            f"{KNOWN_AFTER}): judged when homing ends"}
         known = [a for a in self.table["arms"] if a.get("known")]
         closest = None
         for arm in known:
@@ -679,6 +706,42 @@ class HomingArms:
             self._q.put(("save", table_text(self.table)))     # review D8: text, not a deep copy
         return verdict
 
+    # ---- mastering (2026-11-28, robotics/mastering.py, TODO/mastering_plan.md) ---------------------------------------
+    def mastered_offset(self, j: int, file_offset: float, per_tool) -> tuple:
+        """Joint j's home offset for this homing — asked on the real-time thread when its reference is set (once per
+        joint): this arm's mastered value for the arm its drive boards name (the arm is resolved once per homing), or
+        the file's. `per_tool` = robotics.mastering.per_tool_joints of the active config (J5 / J6 keyed per tool).
+        -> (offset rad, the note for the reference's log line; '' when nothing is mastered)."""
+        from robotics import mastering as ms
+        fresh, self._fresh_mastering = self._fresh_mastering, None
+        if fresh is not None:
+            self.mastering = fresh
+        arm_now = self._mastering_arm
+        if arm_now is None:
+            table = self._fresh if self._fresh is not None else self.table      # the re-read table, if it is in
+            rec = recognise_boards(table, self.boards, self.calibrations)
+            arm = next((a for a in table["arms"] if a["id"] == rec["arm"]), None) if rec["kind"] == "known" else None
+            arm_now = ((str(arm["uid"]), arm_label(arm)) if arm is not None and arm.get("uid")
+                       else ("", "the drive boards name no known arm"))
+            self._mastering_arm = arm_now
+        uid, label = arm_now
+        key = joint_key(j, per_tool, self.gripper)
+        offset, where = ms.offset_for(self.mastering, uid or None, key, file_offset)
+        saved = ms.mastered(self.mastering, uid, key) if uid else None
+        if saved is None:                   # "file" (offset_for says "mastered" / "refused" only with a saved value)
+            if not uid and self.mastering.get("arms"):
+                return offset, f"the file's value ({label}: no mastering)"
+            return offset, ""
+        if where == "mastered":
+            return offset, (f"mastered for {label} ({math.degrees(offset - file_offset):+.3f} deg vs the file, saved "
+                            f"{saved.get('utc', '?')})")
+        if where == "refused":
+            logger.warning("J%d: %s's mastered home offset %.4f rad is more than %g deg from the file's %.4f rad now "
+                           "(the file changed since?) — the file's value is used; master %s again",
+                           j + 1, label, saved["home_offset"], ms.MAX_CORRECTION_DEG, file_offset, key)
+            return offset, f"the file's value: {label}'s mastered value refused (see the warning)"
+        return offset, ""
+
     # ---- the drives' board ids (2026-11-16) ------------------------------------------------------------------------
     def set_boards(self, boards: dict, calibrations: dict) -> dict:
         """RTI's start: the arm joints' board ids {j: hex text | None} and calibration ids {j: int | None}. Recognises
@@ -699,8 +762,9 @@ class HomingArms:
 
     def _boards_at_homing(self) -> None:
         """A homing's first check (the table re-read): recognise the arm by its boards again — a KNOWN arm is then
-        checked joint by joint from its first joint (an off joint asks); no arm with these boards (and every arm's
-        boards stored) = this homing learns a new arm."""
+        checked joint by joint from its first joint (an off joint asks); an arm with these boards that is still being
+        learned is judged at the end (2026-11-28); no arm with these boards (and every arm's boards stored) = this
+        homing learns a new arm."""
         self._boards_pending = False
         self.by_boards = recognise_boards(self.table, self.boards, self.calibrations)
         self._set_drive_warnings()
@@ -709,6 +773,8 @@ class HomingArms:
         if kind == "known" and arm is not None and arm.get("known"):
             self._so_far_arm = arm_id
             self._board_note = f"{self.by_boards['text']} — each joint homed is checked at once, the first one too"
+        elif kind == "known" and arm is not None:
+            self._learning_by_boards = (arm_label(arm), int(arm.get("homings", 0)))
         elif kind == "new":
             self._new_by_boards = True
 
@@ -800,6 +866,8 @@ class HomingArms:
             try:
                 if what == "load":
                     self._fresh = load_table(self.path)
+                    if self.mastering_path:
+                        self._fresh_mastering = _load_mastering(self.mastering_path)
                 elif what == "save":
                     save_text(self.path, table)            # the text table_text made on the RT thread (review D8)
             except Exception as exc:                       # never take homing down over a file

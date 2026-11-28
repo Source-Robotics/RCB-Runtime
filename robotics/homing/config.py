@@ -164,6 +164,10 @@ def from_config(cls, xml_config: dict, joint_num: int) -> 'HomingController':
     bits = np.asarray(xml_config.get('motor_encoder', np.full(joint_num, 14.0)), dtype=float)
     obj._max_travel = {j: (int(round(max_deg[j] / 360.0 * gears[j] * 2 ** int(bits[j]))), float(max_deg[j]))
                        for j in range(joint_num) if max_deg[j] > 0}
+    # Mastering (2026-11-28, robotics/mastering.py): the joints whose home offset is stored per tool (the gripper XML
+    # sets it, or a Hall magnet in the tool) — from THIS config, so a live gripper swap's new controller has its own
+    from robotics.mastering import per_tool_joints
+    obj._mastering_per_tool = per_tool_joints(xml_config, joint_num)
     if do_gripper:
         obj._gripper_normal_ilim           = gripper_normal_ilim
         obj._gripper_normal_velocity_limit = gripper_normal_velocity_limit

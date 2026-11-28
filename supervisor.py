@@ -83,6 +83,7 @@ from supervisor.process_manager import (
     start_scripts, stop_scripts, restart_script, monitor_scripts, kill_stale,
 )
 from utility.supervisor_utils import read_pcb_data, send_data
+from utility import runtime_restart
 
 from supervisor import state
 from supervisor import settings_store
@@ -295,12 +296,22 @@ def monitor_can_link():
         time.sleep(CAN_LINK_MONITOR_TIME)
 
 
+def _take_restart_request():
+    """The dashboard's "Restart the runtime…" (2026-11-28, utility/runtime_restart.py): queued like the OLED menu's
+    "Restart RTI", so _drain_actions refuses it the same way while the arm is ENABLED."""
+    who = runtime_restart.take()
+    if who:
+        log_process.info(f"Restart RTI asked from {who}")
+        state.action_queue.put(("restart", "RTI"))
+
+
 def update_script_supervisor():
     """Start the managed scripts, then run menu actions + health-check in a loop."""
     kill_stale(SCRIPTS)  # clear orphans from a previous supervisor run before starting
     start_scripts(SCRIPTS=SCRIPTS, processes=state.processes)
     while True:
         try:
+            _take_restart_request()
             _drain_actions()
             if state.scripts_stopped:
                 # 2026-11-18 (review I1): "Stop all" / Reboot / Shutdown empty the process table, and the monitor read

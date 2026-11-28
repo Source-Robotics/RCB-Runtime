@@ -882,6 +882,15 @@ with ui.card().classes("w-full mb-2") as _jog_card:
                 ).style("width:90px; height:90px;").classes("rcb-jog")
                 ui.label("← speed →").classes("text-xs text-gray-400")
 
+# Another arm plugged in than the one RTI started with (2026-11-28, gui_runtime_restart.py): a banner on every page with
+# "Restart the runtime…" — RTI loads each drive's Kt and runs its start-up checks only at start. In a try (review G8).
+try:
+    from gui_page_lifecycle import Guarded as _BannerGuard  # noqa: E402
+    from gui_runtime_restart import add_arm_changed_banner  # noqa: E402
+    ui.timer(1.0, _BannerGuard(add_arm_changed_banner(shared_data, JOINTS), "the arm-changed banner", logger))
+except Exception:
+    logger.exception("arm-changed banner unavailable")
+
 # ─────────────────────────────────────────────────────────────
 # TABS
 # ─────────────────────────────────────────────────────────────
@@ -905,6 +914,7 @@ with ui.tabs().classes("w-full") as tabs:
     tab_firmware = ui.tab('Firmware',      icon='memory')
     tab_drive_params = ui.tab('Drive parameters', icon='settings_input_component')   # gui_drive_params_tab.py
     tab_first_run = ui.tab('First run',    icon='fact_check')  # the first-run check (gui_first_run_tab.py)
+    tab_mastering = ui.tab('Mastering',    icon='straighten')  # each joint's home offset per arm (gui_mastering_tab.py)
     tab_walls   = ui.tab('Walls',          icon='fence')     # TEMPORARY freedrive wall tuner (gui_walls_tab.py)
     tab_blocks  = ui.tab('Blocks',         icon='extension')  # block programming (blockly/); no panel, see below
 tabs.set_value('Joints & TCP')
@@ -1592,6 +1602,18 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             def refresh_process_card():
                 return None
 
+        # Restart the runtime (gui_runtime_restart.py, 2026-11-28): after plugging in another arm or flashing drives
+        try:
+            from gui_runtime_restart import add_restart_button
+            with ui.card().classes("w-full"):
+                ui.label("Runtime").classes("text-sm font-semibold mb-1 text-gray-600 uppercase tracking-wide")
+                ui.label("Restart RTI after plugging in another arm or flashing drives: it loads the drives connected "
+                         "now (their torque constants, the robot XML's settings, its start-up checks). The arm goes "
+                         "limp ~0.1 s after RTI stops (park it); homing is cleared.").classes("text-xs text-gray-500")
+                add_restart_button(shared_data, who="dashboard (System Info)")
+        except Exception:
+            logger.exception("runtime restart card unavailable")
+
         # Which arm homing recognised, the learned arms, rename / forget / accept (gui_homing_arms.py, 2026-10-09)
         try:
             from gui_homing_arms import add_homing_arms_card
@@ -2062,6 +2084,16 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
         except Exception:
             logger.exception("First run tab unavailable")
             ui.label("First run tab unavailable — see logs/gui.log").classes("text-negative")
+
+    # ─── Mastering (each joint's home offset on THIS arm, from its calibration screw; gui_mastering_tab.py, 2026-11-28) ───
+    with ui.tab_panel(tab_mastering):
+        try:
+            from gui_mastering_tab import add_mastering_tab
+            add_mastering_tab(shared_data, _xml_cfg, JOINTS,
+                              is_visible=lambda: _active_tab_name(tabs.value) == 'Mastering')
+        except Exception:
+            logger.exception("Mastering tab unavailable")
+            ui.label("Mastering tab unavailable — see logs/gui.log").classes("text-negative")
 
     # ─── Plots ────────────────────────────────────────────────
     with ui.tab_panel(tab_plots):
@@ -3198,10 +3230,17 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             fw_log = ui.log(max_lines=400).classes("w-full h-56 text-xs font-mono")
             ui.markdown(
                 "**After flashing:** take the bus back, confirm the Motor tab shows "
-                "the new SW version, then **re-home** if the flashed joint lost its "
-                "position reference. A flash that fails part-way is not a brick — "
+                "the new SW version, then **restart the runtime** (below: it re-sends "
+                "the robot XML's settings to the flashed drives and reads their torque "
+                "constants) and **re-home**. A flash that fails part-way is not a brick — "
                 "the board waits in its bootloader; flash it again."
             ).classes("text-xs text-gray-500")
+            try:
+                from gui_runtime_restart import add_restart_button
+                add_restart_button(shared_data, who="dashboard (Firmware tab)",
+                                   label="Restart the runtime after flashing…")
+            except Exception:
+                logger.exception("firmware tab: restart button unavailable")
 
 # ─── Blocks (block programming, blockly/nicegui_tab.py) ───
 # An iframe AFTER the panels, not inside one: the panels' keep-alive would reload it on every tab switch.

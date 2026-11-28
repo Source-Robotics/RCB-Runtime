@@ -884,7 +884,16 @@ def setup(joints: int = 6, force_reinit: bool = False):
                         # [how many switches so far, the output (1-3), its new level, CLOCK_MONOTONIC right after the
                         # pin's write (time.perf_counter(): the clock of the camera's frame times)] — the LED timing
                         # check (api_tests/81_camera_led_timing.py) lines a switch up with the camera's rows
-                        ("output_switch", 4)]:
+                        ("output_switch", 4),
+                        # the home offset (rad) each arm joint's reference was set with at its last homing — the
+                        # robot XML's / gripper XML's, or this arm's mastered value (robotics/mastering.py,
+                        # 2026-11-28); RTI writes the file's values at start. The Mastering tab judges a reading
+                        # against it (gui_mastering_tab.py)
+                        ("home_offset_used", joint_num),
+                        # the arm joints' drive board ids (parameter 86) RTI STARTED with, 0 = none read (2026-11-28,
+                        # utility/runtime_restart.py): the dashboard compares them with motor['motor_board_id'] (the
+                        # drives connected now) and asks for a restart when another arm is plugged in
+                        ("start_board_id", joint_num)]:
         shm, arr = _attach_or_create(name, np.float64, count)
         rti_shms[name] = shm
         rti[name] = arr
