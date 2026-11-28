@@ -113,7 +113,7 @@ from hardware.can_hardware import scan_can_bus, initialize_can_communication
 from config.networking import RT_CPU_CORE, zmq_listener, zmq_answer_sender_setup, udp_socket_receive_setup, udp_socket_send_setup, broadcast_udp_telemetry, drain_rti_udp, RTI_PORT_SENDER, init_rti_tcp_listener, accept_rti_tcp, drain_rti_tcp, send_rti_tcp, drain_rti_tcp_backlog
 from communication.can_message_handlers import receive_and_process_can_messages, handle_polling_and_overrides, update_can_connection_status, drain_can_discard
 from communication.can_message_handlers import send_gripper_commands, load_motor_configs, load_gripper_configs, handle_motor_reconnect, write_motor_config_to_shared, write_gripper_config_to_shared, GRIPPER_IDLE_PACK_REPEATS
-from communication.can_message_handlers import send_brake_on_idle, fetch_board_ids, board_ids_of
+from communication.can_message_handlers import send_brake_on_idle, fetch_board_ids, board_ids_of, reask_board_ids
 from utility.drive_params import ParamRead, catalogue as drive_param_catalogue
 from utility.drive_capture import DriveCapture
 # Loaded here, at start: the drive checks import it inside functions that first run IN a tick (250 / 3000 and a gripper
@@ -4044,6 +4044,9 @@ def main():
                 gripper_KPP=st.gripper_KPP,
                 limits_in_force=_limits_in_force,
             )
+            # a drive whose board-id request was lost (a full CAN queue after the arm was unplugged, 2026-11-28) is
+            # asked again every 2 s — the arm check, mastering and the dashboard's arm-changed banner need its id
+            reask_board_ids(shared_data, Motor, joint_num, active_CAN_gripper)
         _profile_last = _profile_mark(_profile_last, "motor_reconnect")
 
         if _read_first:

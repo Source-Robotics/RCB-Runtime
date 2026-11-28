@@ -8,7 +8,7 @@ Info and in the Firmware tab.
 
 The button asks first (the arm goes limp ~0.1 s after RTI stops: parked or supported; homing is cleared), refuses
 while the arm is ENABLED (the supervisor refuses too) or in a simulated run (no supervisor), then writes the request
-the supervisor takes within ~2 s (utility/runtime_restart.py). The page stays; RTI is back in ~25 s.
+the supervisor takes within ~2 s (utility/runtime_restart.py). The page stays; RTI is back within a few seconds (measured 2 s, 2026-11-28).
 """
 import logging
 
@@ -19,7 +19,7 @@ from utility import runtime_restart as rr
 
 logger = logging.getLogger("gui")
 
-CONFIRM = ("RTI stops and starts again (about 25 s). The arm goes LIMP about 0.1 s after RTI stops — it must be parked "
+CONFIRM = ("RTI stops and starts again (a few seconds). The arm goes LIMP about 0.1 s after RTI stops — it must be parked "
            "or supported. Homing is cleared: home the arm afterwards. RTI then loads the connected drives: their torque "
            "constants, the robot XML's settings, its start-up checks.")
 
@@ -52,7 +52,7 @@ def ask_restart(shared_data, who: str, path=None) -> tuple:
         logger.exception("restart request not written")
         return False, f"Not restarted: the request could not be written ({exc})."
     logger.info("runtime restart requested from the dashboard (%s)", who)
-    return True, "Restart requested: RTI stops within ~2 s and is back in ~25 s. Home the arm afterwards."
+    return True, "Restart requested: RTI stops within ~2 s and is back a few seconds later. Home the arm afterwards."
 
 
 def add_restart_button(shared_data, who: str = "dashboard", label: str = "Restart the runtime…", path=None):

@@ -38,6 +38,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
   compared one by one with the other, known arm as they home ("it homed where no known arm's J3 homes"); the end of
   the homing judges it against its own spots, as for a new arm. "Learn a new arm on the next homing" is no longer
   needed for it.
+- A drive whose board-id request was lost (the CAN queue fills while no arm is connected, and a reconnect asks only
+  once) is asked again every 2 seconds while it answers, so the arm is still recognised — for the arm check, its
+  mastering values and the dashboard's banner — without a restart. A reconnected gripper now reports its own board id
+  (it kept the previous gripper's).
 
 ## [4.0.1] - 2026-11-28
 

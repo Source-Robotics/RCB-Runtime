@@ -228,6 +228,49 @@ def request_board_ids(Motor, nodes):
         Motor[i].Send_Get_Parameter(PARAM_CALIBRATION_ID)
 
 
+# 2026-11-28: a reconnect asks once and does not wait. When a third arm was plugged in, the CAN queue was full (nothing
+# on the bus had acknowledged RTI's frames while no arm was connected) and J1-J3's requests were lost: their ids stayed
+# unknown until RTI restarted. So every REASK_EVERY_TICKS (2 s), at REASK_PHASE (clear of the start-up bursts at ticks
+# 50 / 150 / 300 and the shared-memory copy at % 500 == 3), a connected drive whose board id is still unknown is asked
+# again: two frames per such drive, after the tick's commands.
+REASK_EVERY_TICKS = 500
+REASK_PHASE = 250
+BOARD_ID_FIRMWARE = 109             # before 109 a drive has no board id: never asked again
+
+
+def _drive_firmware(shared_data, i, joint_num):
+    """The firmware node i reported (shared memory), 0 when not known yet."""
+    try:
+        if i < joint_num:
+            return int(shared_data.motor['SOFTWARE_VERSION'][i])
+        return int(shared_data.gripper['gripper_motor_sw_version'][0])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 0
+
+
+def reask_board_ids(shared_data, Motor, joint_num, active_CAN_gripper):
+    """Every REASK_EVERY_TICKS: ask each drive that answers (not stale) but whose board id is unknown, firmware 109+ or
+    not known yet, for its board / calibration id again. Returns the nodes asked (an empty tuple on the other ticks:
+    nothing is allocated on them — RTI calls this every tick)."""
+    tick = int(shared_data.rti['loop_tick'][0])
+    if tick % REASK_EVERY_TICKS != REASK_PHASE:
+        return ()
+    asked = []
+    for i in range(joint_num + (1 if active_CAN_gripper else 0)):
+        if int(shared_data.rti['old_data_warning'][i]) != 0:
+            continue                                    # not answering now: its reconnect will ask
+        params = getattr(Motor[i], "parameters", None)
+        if params is None or PARAM_BOARD_ID in params:
+            continue
+        fw = _drive_firmware(shared_data, i, joint_num)
+        if 0 < fw < BOARD_ID_FIRMWARE:
+            continue
+        Motor[i].Send_Get_Parameter(PARAM_BOARD_ID)
+        Motor[i].Send_Get_Parameter(PARAM_CALIBRATION_ID)
+        asked.append(i)
+    return tuple(asked)
+
+
 def board_ids_of(Motor, nodes):
     """({node: board id as 8 hex digits or None}, {node: calibration id or None}) from what the drives last answered."""
     from robotics.homing_arms import board_text
@@ -324,6 +367,7 @@ def _reload_gripper(shared_data, Motor, joint_num, gripper_watchdog_rate, grippe
         Ilim=gripper_Ilim, velocity_limit=gripper_velocity_limit,
         voltage_limit=gripper_voltage_limit,
     )
+    request_board_ids(Motor, (joint_num,))   # 2026-11-28: a swapped gripper's own id (it kept the previous one's)
     logger.info("Gripper reconnected — config reloaded")   # one line per reload (was two, 2026-10-15)
 
 
