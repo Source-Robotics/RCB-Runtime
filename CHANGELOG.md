@@ -13,6 +13,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-11-28
+
 ### Added
 
 - Mastering: each arm keeps its own home offsets, measured against PAR6's calibration screws. The dashboard's new
