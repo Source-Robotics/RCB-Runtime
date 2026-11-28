@@ -86,7 +86,10 @@ Go through this list before you commit:
       command rules, the error catalog and the per-move settings (that repository's `BUILDING_THE_REFERENCE.md`).
       Its build check fails when a per-move setting or a value of a choice is not described yet.
    3. Update the guides for what changed and give each changed guide a new revision letter.
-   4. Push. The site publishes the version by itself.
+   4. Re-check every runtime issue in `known_issues.yml` against the new release (each names its source), then set
+      that file's runtime `version` to `X.Y.Z`. Its test (F6, `tools/test_tools.py`) fails the build while it names
+      an older release.
+   5. Push. The site publishes the version by itself.
 
 ## What the tests check
 
