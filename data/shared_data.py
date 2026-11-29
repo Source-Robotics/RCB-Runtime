@@ -870,6 +870,9 @@ def setup(joints: int = 6, force_reinit: bool = False):
                         ("gripper_change", 1),
                         ("hall_check_joint", 1), ("hall_check_pin", 1), ("hall_check_changes", 1),
                         ("hall_check_edge_deg", 2), ("free_joint", 1), ("joint_test", 8),
+                        # the joint whose freedrive wall is suspended (utility/joint_wall_suspend.py, 2026-11-29;
+                        # suspend_joint_wall): its number, 0 = none
+                        ("joint_wall_suspended", 1),
                         # the SD card nearly full (review I6, 2026-11-20): [1 = low, the free MB] — the supervisor
                         # writes it every DISK_CHECK_S, RTI's error pass shows DISK_LOW_WARNING (never a file system
                         # call in RTI's loop)

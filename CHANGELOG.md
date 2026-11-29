@@ -13,6 +13,43 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+### Added
+
+- Mastering J6 with a gripper fitted. The gripper XML says how J6 is pinned with that tool (new optional
+  `<arm_joint_mastering>`): by the gripper's flat face pressed onto the arm surface J5 homes against, J6 then at
+  180° (every MSG gripper), or by J6's calibration screw through the tool (the Flange, the vacuum and the pneumatic
+  gripper). The SSG48 has no J6 mastering yet: the Mastering tab says so. While J6 is ticked for a face reading, the
+  tab keeps J5's freedrive wall off, so J5 goes onto that surface without pushing back, and a face reading is
+  recorded only with J5 on its homing surface (within 2°). The tab unticks J6 after its Save, and after 5 minutes
+  without a reading, so the wall comes back and the dashboard stops holding control.
+- `suspend_joint_wall(joint)`: switches one joint's freedrive wall off for 5 s, renewed by calling it again; back on
+  by itself on any mode change, or with `suspend_joint_wall(0)`. Gravity compensation stays on; the soft-limit
+  warning and the endstop check stay. New status field `joint_wall_suspended`.
+- Mastering tab, **Home offsets in use**: every joint's home offset on this arm, whether it is yours (saved or typed)
+  or the configuration's default, its difference to the default, and when it was saved. **Edit…** types a value (at
+  most 3° from the default); **Default…** goes back to the configuration's value. A saved value that is now more
+  than 3° from a changed default is not used by homing: the tab shows the default as the value in use and says so.
+- `apply_mastering()`: applies the connected arm's saved home offsets at once, in IDLE, without homing: each joint
+  whose offset changes keeps the spot where it homed and its angle shifts by the difference (at most 6°: every value
+  lies within 3° of the default); it must be homed and still. The Mastering tab calls it after Save, Edit and
+  Default; outside IDLE a new value is used from the next homing, as before.
+
+### Changed
+
+- Mastering: Save stores each joint's latest reading, and reading a joint again replaces its earlier reading. Before,
+  Save stored the mean of every reading since the joint's last save, which could include readings from an earlier
+  session. A joint with play in its screw hole is now held in the middle of the play while it is read.
+- Mastering tab in two parts, Home offsets in use and Master a joint. Only readings from the arm's current homing are
+  shown and saved; the live error is shown only within 5° of where the joint is pinned.
+- Mastering with a gripper fitted: master J6 before J5. Homing turns J6 to its angle and then J5 homes against the
+  gripper, so a new J6 value moves the spot where J5 stops (0.6° for a 2.75° J6 correction on one arm). Save J6,
+  home, then master J5. The Mastering tab says so and reminds after J6's value changes.
+
+### Fixed
+
+- PAR6 J1's homing failed when J1 started more than 150° from its endstop (below about +20°): its search may now turn
+  its whole range (`<homing_max_travel_deg>` 345°, `<homing_timeout_s>` 26 s). J1 has endstops at both ends.
+
 ## [4.1.0] - 2026-11-28
 
 ### Added

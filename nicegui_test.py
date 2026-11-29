@@ -2090,7 +2090,8 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
         try:
             from gui_mastering_tab import add_mastering_tab
             add_mastering_tab(shared_data, _xml_cfg, JOINTS,
-                              is_visible=lambda: _active_tab_name(tabs.value) == 'Mastering')
+                              is_visible=lambda: _active_tab_name(tabs.value) == 'Mastering',
+                              exec_fn=_exec)      # J5's freedrive wall off during a J6 face reading (2026-11-29)
         except Exception:
             logger.exception("Mastering tab unavailable")
             ui.label("Mastering tab unavailable — see logs/gui.log").classes("text-negative")

@@ -288,6 +288,12 @@ COMMAND_RULES = {
     # One joint limp for hand turning (robotics/free_joint.py, 2026-10-18; the first-run check): IDLE only, enabled or
     # not, homed or not (OWNED); RTI holds it again itself before any mode change and after 2 minutes.
     "free_joint":       (IMMEDIATE, ["IDLE"], None, False),
+    # One joint's freedrive wall off for 5 s, renewed by sending it again (utility/joint_wall_suspend.py, 2026-11-29;
+    # the Mastering tab's J6 face reading): IDLE only (OWNED); RTI puts it back itself on leaving IDLE.
+    "suspend_joint_wall": (IMMEDIATE, ["IDLE"], None, False),
+    # This arm's saved home offsets applied at once (command_executor.mastering_offsets -> RTI's apply_home_offsets,
+    # 2026-11-29; the Mastering tab's Save): IDLE only (OWNED); RTI re-sets only homed, still joints whose offset changes.
+    "apply_mastering":    (IMMEDIATE, ["IDLE"], None, False),
     # A small powered test move of one joint, homed or not (robotics/joint_test.py, 2026-10-18; the first-run check's
     # stage 3): IDLE and ENABLED (OWNED); RTI stops it itself on a mode change, a disable, or a joint falling behind.
     "joint_test":       (IMMEDIATE, ["IDLE"], "ENABLED", False),

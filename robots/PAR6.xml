@@ -99,9 +99,9 @@
             <homing_speed>4500</homing_speed>   <!-- Motor velocity in ticks/s during homing -->
             <homing_direction>0</homing_direction>   <!-- 0=positive motor direction, 1=negative; tune per joint -->
             <homing_current_ma>700</homing_current_ma>   <!-- Current threshold in mA — above this (with stall) = endstop hit -->
-            <homing_timeout_s>13</homing_timeout_s>   <!-- Homing timeout in seconds — J0 travels furthest so needs more time -->
-            <homing_max_travel_deg>150</homing_max_travel_deg>   <!-- 2026-11-16: a homing search turning further than this from where it began stops and FAILS (J6 wound its cables); ~1.3-2x the largest travel of 98 homings; a gripper XML can replace one joint's
-                 (<arm_joint_homing_max_travel_deg>: the bare Flange's J6 360) -->
+            <homing_timeout_s>26</homing_timeout_s>   <!-- Homing timeout in seconds, per pass. 2026-11-29: was 13 — J1's search may now turn its whole range (345 deg = ~100 500 ticks at 4500 ticks/s = ~22.3 s) -->
+            <homing_max_travel_deg>345</homing_max_travel_deg>   <!-- 2026-11-16: a homing search turning further than this from where it began stops and FAILS (J6 wound its cables); a gripper XML can replace one joint's
+                 (<arm_joint_homing_max_travel_deg>: the bare Flange's J6 360). 2026-11-29 (the user): J1 was 150 (~1.3-2x the largest travel of 98 homings) and FAILED whenever it started below about +20 deg (11-18, 11-29 twice); J1 has mechanical endstops at both ends, so it can never turn past them: its whole range (-169.1 to its homing endstop at +169.6 = 338.7 deg) + margin. From the far end the search sweeps ~340 deg around the base (~15 deg/s). -->
             <homing_backoff_s>0.3</homing_backoff_s>   <!-- Time to reverse after hitting endstop (seconds) -->
             <homing_two_pass>1</homing_two_pass> <!-- NOT USED for an arm joint: two-pass homing is always on (a Hall-sensor joint skips it); only the gripper XML's is read (review K6, 2026-11-20) -->
             <homing_two_pass_max_diff>3500</homing_two_pass_max_diff>   <!-- Max allowed difference in encoder ticks between pass 1 and pass 2. Exceeding this fails homing. -->

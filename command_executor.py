@@ -745,6 +745,7 @@ RTI_ANSWER_TIMEOUT_S = 1.0
 # answer in time, ask_rti) and, from a handler that raised, INTERNAL. Commands that RTI never refuses are absent.
 RTI_ANSWER_CODES = {
     "accept_homing_reference": ("RTI_REFUSED",),
+    "apply_mastering": ("RTI_REFUSED",),
     "beep": ("RTI_REFUSED",),
     "begin_gripper_change": ("RTI_REFUSED",),
     "calibrate_gripper": ("RTI_REFUSED",),
@@ -798,6 +799,7 @@ RTI_ANSWER_CODES = {
     "set_sound": ("RTI_REFUSED",),
     "stop": ("RTI_REFUSED",),
     "store_gripper_tool_id": ("RTI_REFUSED",),
+    "suspend_joint_wall": ("RTI_REFUSED",),
     "write_drive_parameter": ("RTI_REFUSED",),
 }
 _answer_seq = itertools.count(1)
@@ -1835,6 +1837,46 @@ def _handle_identify_arm(args, cid, conn):
     2026-11-17). RTI refuses when <sound><identify> is off or the drives do not hold (motors off, flashing,
     starting). Open to every client."""
     _answered(conn, cid, "identify_arm", "sound:identify")
+
+
+def mastering_offsets(store_path=None, arms_path=None):
+    """(each arm joint's home offset as the next homing of the CONNECTED arm takes it — rad, the arm's label) or (None,
+    why): the arm named by its drives' board ids in shared memory (the arm table, robotics/homing_arms), its saved
+    values from the Mastering tab's store (robotics/mastering.offset_for, per tool for J5 / J6) — the same choice
+    RTI's homing makes (HomingArms.mastered_offset)."""
+    import robotics.homing_arms as ha
+    import robotics.mastering as ms
+    table = ha.load_table(str(arms_path or TEMP_DATA_DIR / "homing_arms.json"))
+    ids, cal = shared_data.motor["motor_board_id"], shared_data.motor["motor_calibration_id"]
+    boards = {j: ha.board_text(int(ids[j])) for j in range(JOINT_NUM)}
+    cals = {j: int(cal[j]) or None for j in range(JOINT_NUM)}
+    rec = ha.recognise_boards(table, boards, cals)
+    arm = next((a for a in table["arms"] if a["id"] == rec["arm"]), None) if rec["kind"] == "known" else None
+    if arm is None or not arm.get("uid"):
+        return None, f"no known arm: {rec['text']}"
+    store = ms.load_store(str(store_path or TEMP_DATA_DIR / "mastering.json"))
+    per_tool = ms.per_tool_joints(cfg, JOINT_NUM)
+    keys = [ms.joint_key(j, per_tool, str(cfg.get("gripper_name") or "")) for j in range(JOINT_NUM)]
+    files = [float(cfg["home_offset"][j]) for j in range(JOINT_NUM)]
+    return ms.offsets_now(store, arm["uid"], keys, files), ha.arm_label(arm)
+
+
+def _handle_apply_mastering(args, cid, conn):
+    """apply_mastering — the connected arm's saved home offsets applied NOW (2026-11-29, the user: "applied once we
+    press save on that mastering tab ... at once in idle"): mastering_offsets() -> RTI's apply_home_offsets, which
+    re-sets the references of the joints whose offset changes (homed and still; IDLE only — COMMAND_RULES). Replies
+    {"arm", "changed": {"J6": [from_rad, to_rad], ...}} (from = rti['home_offset_used'] before)."""
+    if args:
+        return _bad_args(cid, conn, "apply_mastering", f"apply_mastering takes no arguments, got {len(args)}")
+    offsets, label = mastering_offsets()
+    if offsets is None:
+        _log_exec_reject(cid, "REJECTED", f"apply_mastering: {label}", command="apply_mastering")
+        return reply(conn, {"id": cid, "status": "error", "code": "REJECTED",
+                            "message": f"Not applied: {label} — home the arm (System Info > Arms (homing) learns it)"})
+    used = [float(v) for v in shared_data.rti["home_offset_used"][:JOINT_NUM]]
+    changed = {f"J{j + 1}": [used[j], offsets[j]] for j in range(JOINT_NUM) if abs(offsets[j] - used[j]) > 1e-9}
+    _answered(conn, cid, "apply_mastering", {"msg": "apply_home_offsets", "offsets": offsets},
+              data={"arm": label, "changed": changed})
 
 
 def _tune_text(cid, conn, command, notes):
@@ -3299,6 +3341,9 @@ IMMEDIATE_HANDLERS = {
     "set_can_read_first":   _forward_fmt("can_read_first", "set_can_read_first", 1, (_arg_switch,)),   # TODO/can_tx_timing_plan.md option B
     "hall_check":       _forward_fmt("hall_check", "hall_check", 1, (_arg_switch,)),   # robotics/hall_check.py (IDLE only: COMMAND_RULES)
     "free_joint":       _forward_fmt("free_joint", "free_joint", 1, (_arg_free_joint,)),  # robotics/free_joint.py (IDLE only)
+    # One joint's freedrive wall off for 5 s (utility/joint_wall_suspend.py, IDLE only); the same joint check: 1..N, 0
+    "suspend_joint_wall": _forward_fmt("suspend_joint_wall", "suspend_joint_wall", 1, (_arg_free_joint,)),
+    "apply_mastering":  _handle_apply_mastering,        # the saved home offsets at once (IDLE; the Mastering tab's Save)
     "joint_test":       _handle_joint_test,             # robotics/joint_test.py (IDLE + ENABLED)
     "set_coriolis_comp":    _forward_fmt("coriolis_comp", "set_coriolis_comp", 1, (_arg_switch,)),
     "set_friction_ff":      _forward_fmt("friction_ff", "set_friction_ff", 1, (_arg_switch,)),   # utility/friction_model.py
@@ -3558,6 +3603,9 @@ def current_status():
         "hall_check": _hall_check_status(shared_data.rti),
         # The joint freed for hand turning (free_joint; robotics/free_joint.py, 2026-10-18): its number, 0 = none.
         "free_joint": int(shared_data.rti["free_joint"][0]),
+        # The joint whose freedrive wall is suspended (suspend_joint_wall; utility/joint_wall_suspend.py, 2026-11-29):
+        # its number, 0 = none.
+        "joint_wall_suspended": int(shared_data.rti["joint_wall_suspended"][0]),
         # A test move (joint_test; robotics/joint_test.py): joint, state (idle / running / done / fell_behind /
         # stopped), amplitude_deg, moved_deg, max_error_deg, peak_current_ma, end_error_deg, seq (finished tests).
         "joint_test": _joint_test_status(shared_data.rti),

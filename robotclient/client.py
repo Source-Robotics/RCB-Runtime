@@ -7679,6 +7679,110 @@ class RobotClient:
         """
         return self._immediate("save_joint_walls")
 
+    def suspend_joint_wall(self, joint: int) -> None:
+        """Switch one joint's freedrive wall off for 5 seconds.
+
+        The joint then has no wall in freedrive: it can be pushed past its soft
+        limit up to its endstop without the wall pushing back, and no
+        `J<n>:JOINT_WALL_WARNING` or `J<n>:JOINT_WALL` is raised for it. Gravity
+        compensation stays on, so the joint floats and does not fall. The other
+        checks stay: `J<n>:SOFT_LIMIT_WARNING` shows while the joint is past its
+        soft limit, and `J<n>:BEYOND_ENDSTOP` still watches the endstop. The
+        dashboard's Mastering tab uses it to press a gripper's face onto the arm
+        surface J5 homes against.
+
+        The wall comes back by itself 5 s after the last `suspend_joint_wall()` for
+        that joint, so call it again within 5 s to keep it off; and on any mode
+        change (homing, a jog, an error, the E-stop). `suspend_joint_wall(0)` puts
+        it back now. One joint at a time: suspending another puts the first one's
+        wall back. A wall that comes back re-arms every wall: a joint still past
+        its wall is not pushed until it has been back inside once. The status
+        field `joint_wall_suspended` names the joint, 0 when none is.
+
+        Args:
+            joint: The joint whose wall to switch off, 1 for J1; 0 puts it back.
+
+        Raises:
+            CommandRejected: The robot refused it: it is not in IDLE mode, `joint` is
+                out of range, or another client holds control. Or RTI refused it or did
+                not answer within 1 s (`Errors:`).
+            RobotTimeout: The robot did not answer within 5 s.
+            RobotConnectionError: The client is not connected.
+            ValueError: `joint` is not a whole number. Nothing is sent.
+            TypeError: `joint` is `None`. Nothing is sent.
+
+        Errors:
+            BAD_ARGS: `joint` is not a whole number from 0 to the number of joints.
+            RTI_REFUSED: The joint has no wall to switch off (joint walls are off in
+                `config/system.xml` `<haptic_walls>`, or the robot has no inertia for
+                the joint), or the robot left IDLE as it arrived. Nothing changes; the
+                message says why.
+            RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
+                responding. The command may still have taken effect.
+
+        See also:
+            `set_joint_wall()`, `get_joint_walls()`, `free_joint()`
+
+        Examples:
+            >>> robot.suspend_joint_wall(5)
+            >>> robot.suspend_joint_wall(0)
+        """
+        self._immediate("suspend_joint_wall", [_whole(joint, "joint")])
+
+    def apply_mastering(self) -> Any:
+        """Apply this arm's saved home offsets to its joints now.
+
+        A home offset saved or typed in the dashboard's Mastering tab is used by
+        every homing of that arm. This applies it at once, without homing: for
+        each joint whose saved offset differs from the one it homed with, the
+        robot keeps the spot where the joint homed and sets its angle there to
+        the saved offset, so the joint's angle shifts by the difference. Every
+        offset lies within 3 deg of the configuration's, so the shift is at most
+        6 deg. The result is what the next homing gives when the joint homes at
+        the same spot. The dashboard's Mastering tab calls it after Save, Edit
+        and Default.
+
+        The arm is the one its drives' board ids name, and J5 and J6 take the
+        values saved for the tool fitted. A joint with no saved value takes the
+        configuration's.
+
+        Returns:
+            A dict: `arm`, the arm's name and ID, and `changed`, the joints whose
+            offset changed, as `{"J6": [from, to], ...}` in radians. An empty
+            `changed` means every joint already had its saved offset.
+
+        Raises:
+            CommandRejected: The robot refused it: it is not in IDLE mode, the arm
+                is not known, another client holds control, or RTI refused it or did
+                not answer within 1 s (`Errors:`).
+            RobotTimeout: The robot did not answer within 5 s.
+            RobotConnectionError: The client is not connected.
+
+        Errors:
+            BAD_ARGS: The command came with arguments; it takes none.
+            REJECTED: The robot is not in IDLE mode, or the drives' board ids name
+                no known arm (an arm that has not homed on this control box, or
+                drive firmware older than 109). Nothing changes.
+            RTI_REFUSED: A joint whose offset changes is not homed (its offset is
+                used when it homes) or is moving (hold it still: its angle jumps by
+                the difference), or the robot left IDLE as it arrived. Nothing
+                changes; the message names the joint.
+            RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
+                responding. The command may still have taken effect.
+
+        Warning:
+            The joints' angles change at once, by up to 6 deg. Call it with the arm
+            still, in freedrive or disabled.
+
+        See also:
+            `home()`, `get_joints()`
+
+        Examples:
+            >>> robot.apply_mastering()["changed"]
+            {'J6': [1.86159, 1.8135572]}
+        """
+        return self._immediate("apply_mastering")
+
     # ------------------------------------------------------------------ #
     # Digital IO (immediate, isolated pins 1-3)
     # ------------------------------------------------------------------ #

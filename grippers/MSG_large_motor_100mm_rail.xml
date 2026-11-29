@@ -23,6 +23,13 @@
         <joint id="4">-2.070</joint>   <!-- J5: homes against gripper lower arm — offset depends on gripper dimensions -->
     </arm_joint_home_offsets>
 
+    <!-- Mastering J6 with this tool (2026-11-29, the dashboard's Mastering tab): its flat face pressed onto the arm
+         surface J5 homes against (J5's freedrive wall is off meanwhile) puts J6 at angle_deg. The same for every MSG
+         (the user). by="screw" = J6's calibration screw through the tool, at the robot XML's angle. -->
+    <arm_joint_mastering>
+        <joint id="5" by="face" angle_deg="180"/>   <!-- J6 -->
+    </arm_joint_mastering>
+
     <!-- Homing configuration -->
     <homing_speed>7000</homing_speed>
     <homing_direction>0</homing_direction>

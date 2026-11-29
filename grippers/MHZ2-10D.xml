@@ -8,6 +8,13 @@
         <joint id="4">0</joint>   <!-- J5: homes against gripper lower arm — offset depends on gripper dimensions -->
     </arm_joint_home_offsets>
 
+    <!-- Mastering J6 with this tool (2026-11-29, the dashboard's Mastering tab): J6's calibration screw fits through
+         the tool (the user), at the robot XML's angle (180 deg). by="face" = the tool's flat face pressed onto the
+         arm surface J5 homes against, J6 then at angle_deg. -->
+    <arm_joint_mastering>
+        <joint id="5" by="screw"/>   <!-- J6 -->
+    </arm_joint_mastering>
+
     <!-- Kinematic / dynamics parameters — used by PAR6.py to build the DH tool link -->
     <kinematics>
         <d>-0.0628</d>                                                                     <!-- DH link offset [m] TODO: verify -->

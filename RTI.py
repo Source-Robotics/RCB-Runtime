@@ -25,6 +25,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 # recreate a segment of another size and resets the one-shot signals; every other process refuses a layout it does
 # not share. shared_data reads (and removes) this at its import, so no process RTI starts inherits it.
 os.environ["RCB_SHM_OWNER"] = "1"
+import math
 import time
 import signal
 import atexit
@@ -80,9 +81,11 @@ from communication.telemetry_link import TelemetryLink
 from config.networking import TELEMETRY_PORT, parse_telemetry_destination
 from robotics.hall_check import HallCheck, hall_joint_index
 from robotics.free_joint import FreeJoint
+from utility.joint_wall_suspend import TIMEOUT_S as WALL_SUSPEND_S, WallSuspend, walls_in_force
 from robotics.joint_test import JointTest
 from robotics.limit_restore import RestoreResend
-from robotics.homing import HomingController
+from robotics.homing import HomingController, _update_home_reference
+from robotics.mastering import plan_apply as plan_mastering_apply
 from robotics.homing_arms import HomingArms
 from motion.rti_handler import RTIModeHandler
 from communication.rti_protocol import CLOCK_ROBOT, CMD_SIZE
@@ -1573,6 +1576,18 @@ def main():
                 f"{' x effective mass / 0.1 kg' if haptic_walls.mass_scaled else ''}, max {haptic_walls.f_max:.0f} N)")
     _log_walls(st._joint_walls, "ON at start-up")
 
+    def _install_walls(suspended):
+        """The resolved walls into the walls and the monitor, `suspended`'s (0-based, or None) switched off
+        (utility/joint_wall_suspend.py). Cold: start-up of a suspension, its end, a live change, a reload."""
+        walls = walls_in_force(st._joint_walls, suspended)
+        haptic_walls.set_joint_walls(walls)
+        safety_monitor.set_joint_walls(walls)
+
+    # One joint's freedrive wall off for a few seconds (utility/joint_wall_suspend.py, 2026-11-29; the Mastering tab's
+    # J6 face reading: J5 pressed onto its homing surface, past its soft limit).
+    wall_suspend = WallSuspend(joint_num, _install_walls, shared_data.rti, int(round(WALL_SUSPEND_S / delta_t)),
+                               log=log_safety.info)
+
     # Maintenance policy from <maintenance_defaults> in config/system.xml.
 
     # IP of the PC currently paired over TCP. drain_rti_udp() filters on it so a
@@ -2773,8 +2788,7 @@ def main():
         haptic_walls.set_zones(setup['zones'], setup['tool_spheres'])
         st._wall_haptic = setup['haptic']
         st._joint_walls = _resolve_walls(st._wall_haptic)
-        haptic_walls.set_joint_walls(st._joint_walls)
-        safety_monitor.set_joint_walls(st._joint_walls)
+        _install_walls(wall_suspend.joint)       # a suspended wall stays off (utility/joint_wall_suspend.py)
         log_safety.info(f"haptic walls reloaded: {'ON' if haptic_walls.active else 'OFF'} "
                     f"(k={haptic_walls.k:.0f} N/m, d={haptic_walls.d:.0f} N.s/m at 0.1 kg"
                     f"{' x effective mass / 0.1 kg' if haptic_walls.mass_scaled else ''}, max {haptic_walls.f_max:.0f} N)")
@@ -2793,10 +2807,61 @@ def main():
         _wall_specs[:] = [read_XML2.wall_spec(s if isinstance(s, dict) else None, f"set_joint_walls J{i + 1}")
                           for i, s in enumerate(specs)]
         st._joint_walls = _resolve_walls(st._wall_haptic)
-        haptic_walls.set_joint_walls(st._joint_walls)
-        safety_monitor.set_joint_walls(st._joint_walls)
+        _install_walls(wall_suspend.joint)       # a suspended wall stays off (utility/joint_wall_suspend.py)
         _log_walls(st._joint_walls, "set live")
 
+    def _handle_suspend_joint_wall(cmd_msg, cmd_dict):
+        """suspend_joint_wall:<n> — joint n's freedrive wall off for utility/joint_wall_suspend.TIMEOUT_S (2026-11-29;
+        the Mastering tab's J6 face reading): n = 1..joint_num (the same n again renews it), 0 = back on now. Only in
+        IDLE; back on by itself on leaving IDLE."""
+        parts = cmd_msg.split(":", 1)        # see _handle_gravity_comp for why this is guarded
+        try:
+            n = int(parts[1].strip()) if len(parts) == 2 else None
+        except ValueError:
+            n = None
+        if n is None:
+            _refused(log_safety, "suspend_joint_wall: %r is no joint number", cmd_msg)
+            return
+        if n == 0:
+            wall_suspend.stop("by the client")
+            return
+        why = wall_suspend.start(n - 1, st._joint_walls, idle=st.current_mode == RobotMode.IDLE,
+                                 mode_pending=st.pending_mode_request is not None)
+        if why:
+            _refused(log_safety, "suspend_joint_wall refused: %s", why)
+
+
+    def _handle_apply_home_offsets(cmd_msg, cmd_dict):
+        """apply_home_offsets — this arm's saved home offsets applied NOW (2026-11-29, the user: "applied once we press
+        save on that mastering tab ... at once in idle"). cmd_dict["offsets"]: one per arm joint (rad), from
+        command_executor's apply_mastering (the store, as the next homing takes them). Only in IDLE; every joint whose
+        offset changes must be homed and still (robotics/mastering.plan_apply), else nothing changes. Its reference is
+        re-set with the latch it homed at (_update_home_reference(joint, master_position, offset) — what the next
+        homing sets if it latches there): its angle shifts by the difference. Walls re-armed (the angles moved)."""
+        offsets = cmd_dict.get("offsets") if isinstance(cmd_dict, dict) else None
+        if not (isinstance(offsets, list) and len(offsets) == joint_num
+                and all(isinstance(v, (int, float)) and math.isfinite(v) for v in offsets)):
+            _refused(log_homing, "apply_home_offsets: need %d finite offsets, got %.120r", joint_num, offsets)
+            return
+        if st.current_mode != RobotMode.IDLE or st.pending_mode_request is not None:
+            _refused(log_homing, "apply_home_offsets refused: only in IDLE — used from the next homing")
+            return
+        used = shared_data.rti["home_offset_used"]
+        changed, why = plan_mastering_apply(offsets, used[:joint_num], cfg['home_offset'][:joint_num],
+                                            [int(v) == 1 for v in shared_data.rti["joint_homed"][:joint_num]],
+                                            shared_data.joint['joint_speed'][:joint_num])
+        if why:
+            _refused(log_homing, "apply_home_offsets refused: %s — nothing changed", why)
+            return
+        for j in changed:
+            before = float(used[j])
+            _update_home_reference(Joint[j], Joint[j].master_position, float(offsets[j]))
+            used[j] = float(offsets[j])
+            log_homing.info("J%d home offset applied now: %.4f -> %.4f rad (%+.3f deg; the latch it homed at kept, "
+                            "its angle shifted by that)", j + 1, before, float(offsets[j]),
+                            math.degrees(float(offsets[j]) - before))
+        if changed:
+            _install_walls(wall_suspend.joint)       # the angles moved: every wall re-armed (never pushes on its own)
 
     def _handle_reload_recipes(cmd_msg, cmd_dict):
         """reload_recipes — install the recipes from the file TEXTS command_executor read (cmd_dict["recipes"],
@@ -3050,6 +3115,8 @@ def main():
         "can_read_first":    _handle_can_read_first,
         "hall_check":        _handle_hall_check,
         "free_joint":        _handle_free_joint,
+        "suspend_joint_wall": _handle_suspend_joint_wall,   # utility/joint_wall_suspend.py (2026-11-29)
+        "apply_home_offsets": _handle_apply_home_offsets,   # the Mastering tab's Save, at once in IDLE (2026-11-29)
         "joint_test":        _handle_joint_test,
         "homing_answer":     _handle_homing_answer,
         "read_params":       _handle_read_params,
@@ -3365,6 +3432,10 @@ def main():
         if _gc_pauses.pending:                     # a garbage collection over 5 ms paused the loop: log it (rare, cold)
             _gc_pauses.flush(int(_tick_now))
 
+        # A suspended freedrive wall (utility/joint_wall_suspend.py): back on after its timeout or on leaving IDLE —
+        # before the monitor, which then checks the re-armed walls this tick.
+        if wall_suspend.active:
+            wall_suspend.tick(st.current_mode == RobotMode.IDLE and st.pending_mode_request is None)
         # Safety monitor BEFORE the error pass, so a trip latches — and disables the robot — this tick.
         _monitor_errors = safety_monitor.step(st.current_mode)
         if homing_ctrl.has_failures:                 # a failed homing: a latched error naming its reason (2026-10-14)

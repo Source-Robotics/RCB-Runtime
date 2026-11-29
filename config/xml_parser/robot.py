@@ -392,6 +392,40 @@ def _apply_gripper_home_offsets(cfg: dict, gripper_elem: ET.Element, gripper_nam
         cfg['home_offset'] = home_offsets
 
 
+MASTERING_BY = ("screw", "face")
+
+
+def read_tool_mastering(gripper_elem: ET.Element, gripper_name: str, joint_num: int) -> dict:
+    """The active gripper's <arm_joint_mastering> (2026-11-29, the Mastering tab, robotics/mastering.references): how an
+    arm joint is pinned at a known angle with this tool on — {joint (0-based): {"by": "screw" | "face", "rad": angle
+    or None}}. by="screw": the joint's calibration screw, through the tool (the robot XML's angle: "rad" None);
+    by="face": the tool's flat face pressed onto the arm surface the gripper-dependent joint (PAR6 J5) homes against,
+    the joint then at angle_deg. A bad entry is skipped with a warning (a mastering hint, never a homing value)."""
+    out: dict[int, dict] = {}
+    elem = gripper_elem.find('arm_joint_mastering')
+    if elem is None:
+        return out
+    for jelem in elem.findall('joint'):
+        jid, by, ang = jelem.get('id'), (jelem.get('by') or '').strip().lower(), jelem.get('angle_deg')
+        try:
+            j = int(str(jid).strip())
+            if not 0 <= j < joint_num:
+                raise ValueError(f"joint id {jid!r} is not 0..{joint_num - 1}")
+            if by not in MASTERING_BY:
+                raise ValueError(f"by={jelem.get('by')!r} must be one of {MASTERING_BY}")
+            rad = None
+            if by == "face":
+                deg = float(str(ang).strip())
+                if not np.isfinite(deg):
+                    raise ValueError(f"angle_deg {ang!r} is not a number")
+                rad = float(np.radians(deg))
+            out[j] = {"by": by, "rad": rad}
+        except (TypeError, ValueError) as exc:
+            logger.warning("gripper '%s': <arm_joint_mastering> entry skipped (%s): that joint is not mastered with "
+                           "this tool", gripper_name, exc)
+    return out
+
+
 def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None = None,
                            active_gripper: str | None = None) -> dict:
     """
@@ -628,10 +662,12 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
     # Hall joints, the ones a gripper swap moves (J5 homes against the gripper; PAR6's J4 is flagged but no gripper sets
     # it). The swap's homing re-learns those without asking.
     cfg['gripper_home_offset_joints'] = []
+    cfg['tool_mastering'] = {}       # <arm_joint_mastering> of the active gripper (read_tool_mastering, 2026-11-29)
     # For joints marked home_offset_gripper_dependent=1, replace the robot XML value
     # with the per-joint offset from the active gripper's <arm_joint_home_offsets> block.
     if gripper_elem is not None:
         _apply_gripper_home_offsets(cfg, gripper_elem, gripper_name)
+        cfg['tool_mastering'] = read_tool_mastering(gripper_elem, gripper_name, len(cfg['home_offset']))
 
         # ---- the tool's homing travel limits (2026-11-16, user: the bare flange's J6 can start anywhere) ----
         # <arm_joint_homing_max_travel_deg><joint id="5">360</joint>: replaces the robot XML's <homing_max_travel_deg>
