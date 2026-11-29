@@ -13,6 +13,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-11-29
+
 ### Added
 
 - Mastering J6 with a gripper fitted. The gripper XML says how J6 is pinned with that tool (new optional
