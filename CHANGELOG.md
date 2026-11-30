@@ -13,6 +13,15 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+### Fixed
+
+- SOFT_RTI at a soft limit: with the pacing off (`rti_set_min_duration(0)`), the robot's motion between your targets
+  could run on past the point where the joint could still stop before the limit, and the limit then stopped it at up
+  to 2.6 times the joint's acceleration limit (simulated, 50 and 20 Hz; whether it happened depended on where the limit
+  fell between two packets). The joint now brakes itself before the limit within its acceleration and jerk limits. A
+  stream that brakes to rest inside the limits is no longer refused with `RTI_POSITION_LIMIT` because the robot's own
+  motion was already braking.
+
 ## [4.2.0] - 2026-11-29
 
 ### Added

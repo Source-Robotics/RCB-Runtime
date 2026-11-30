@@ -228,6 +228,41 @@ CMD_CHECK_POS_EPS = 1e-9          # rad: a target ON the limit is fine
 CMD_CHECK_BRAKE_TOL = 0.02        # rad/s over the braking curve toward a limit: refused (absolute — a % of the speed limit
                                   # was 0.48 rad/s on J1: refused 0.4 deg from the limit, too late to brake within it)
 
+
+def _stop_ahead(v, a, amax, jmax):
+    """How far ahead the time-optimal stop from speed v >= 0 and acceleration a (|a| <= amax) reaches before it is at
+    rest with a = 0, within amax / jmax — the furthest point of Ruckig's own stop (its velocity interface to v = 0, the
+    controlled stop's profile). Scalars, plain floats: per joint in the tick, no array is built."""
+    if a < 0.0 and v <= a * a / (2.0 * jmax):
+        # already braking harder than this speed needs: v reaches 0 while a ramps back up at +jmax
+        ts = (-a - math.sqrt(max(a * a - 2.0 * jmax * v, 0.0))) / jmax
+        return v * ts + a * ts * ts / 2.0 + jmax * ts * ts * ts / 6.0
+    ap = min(amax, math.sqrt(jmax * v + a * a / 2.0))     # the deceleration it reaches (amax unless the stop is short)
+    t1 = (a + ap) / jmax                                   # a -> -ap at -jmax
+    t2 = max((v + a * a / (2.0 * jmax) - ap * ap / jmax) / ap, 0.0) if ap > 0.0 else 0.0   # -ap held
+    t3 = ap / jmax                                         # -ap -> 0 at +jmax, at rest as it ends
+    v1 = v + a * t1 - jmax * t1 * t1 / 2.0
+    v2 = v1 - ap * t2
+    return (v * t1 + a * t1 * t1 / 2.0 - jmax * t1 * t1 * t1 / 6.0 + v1 * t2 - ap * t2 * t2 / 2.0
+            + v2 * t3 - ap * t3 * t3 / 2.0 + jmax * t3 * t3 * t3 / 6.0)
+
+
+def _stop_reach(v, a, amax, jmax):
+    """How far in + (>= 0) a joint at speed v, acceleration a goes beyond where it is before the time-optimal stop has it
+    at rest (2026-11-30; exact, = Ruckig's stop to 3e-11 rad over 1827 states). The - direction: _stop_reach(-v, -a).
+    WHY not the braking curve (_vstop_into): that one assumes a = 0, so a joint already braking at amax reads as too
+    fast for the distance it can in fact stop in, and one still accelerating reads as slower than it is."""
+    if v >= 0.0:
+        return _stop_ahead(v, a, amax, jmax)
+    if a > 0.0 and -v < a * a / (2.0 * jmax):
+        # moving - but accelerating + hard enough that the stop overshoots into +: a ramps to 0 first (x_a, still
+        # travelling -), then the joint is moving + at -v_a and stops from a = 0
+        ta = a / jmax
+        x_a = -v * ta - a * ta * ta / 2.0 + jmax * ta * ta * ta / 6.0
+        v_a = -v - a * a / (2.0 * jmax)
+        return max(_stop_ahead(-v_a, 0.0, amax, jmax) - x_a, 0.0)
+    return 0.0
+
 # Streaming contracts (rti_set_profile). Some industrial controllers split these into two interfaces (a hard
 # real-time one and a soft one); we keep one code path and name the contract, because the difference genuinely
 # is settings — but an UNNAMED difference makes the diagnostics lie (success rate means
@@ -668,6 +703,13 @@ class RTIModeHandler:
         self._bl_vup = np.zeros(joint_num, dtype=np.float64)   # max speed toward upper
         self._bl_vdn = np.zeros(joint_num, dtype=np.float64)   # max speed toward lower
         self._bl_mask = np.zeros(joint_num, dtype=bool)        # scratch for torque blocking
+        # The stop guard (_stop_guard): plain-float copies for its per-joint scalar test (indexing a list is cheaper
+        # than a numpy element), and the re-solve's target buffers.
+        self._sg_ok = _brake_ok.tolist()
+        self._sg_amax = np.where(_brake_ok, self.accel_limit, 1.0).tolist()
+        self._sg_jmax = np.where(_brake_ok, self.jerk_limit, 1.0).tolist()
+        self._sg_tgt = np.zeros(joint_num, dtype=np.float64)
+        self._sg_tv = np.zeros(joint_num, dtype=np.float64)
 
         # ------------------------------------------------------------------ #
         # TCP (Cartesian) velocity cap — open defect D. Joint velocity limits do NOT bound
@@ -1924,6 +1966,7 @@ class RTIModeHandler:
 
         try:
             self._rk.update(inp, self._rk_out)
+            out = self._stop_guard(aim)        # the new state -> _rl_out / _rl_v / _rl_a, braked where it must be
         except Exception:
             # Ruckig raises on a non-finite input, which is exactly what a corrupt command
             # packet looks like. Holding the last limited position is the safe answer: the
@@ -1935,15 +1978,66 @@ class RTIModeHandler:
                              "holding position. Further occurrences are counted, not logged.")
             return self._rl_q
 
-        out = self._rl_out
-        out[:] = self._rk_out.new_position
-        self._rl_v[:] = self._rk_out.new_velocity
-        self._rl_a[:] = self._rk_out.new_acceleration
         # Layer 1b: the backstop, same as the cascade path. Ruckig is not given the
         # positional limits (see __init__), so this is the only thing enforcing them here.
         _clip(out, self._lim_lo_eff, self._lim_hi_eff, out=out)
         self._rl_q[:] = out
         return out
+
+    def _stop_guard(self, aim):
+        """Take Ruckig's new state (q, v, a) into _rl_out / _rl_v / _rl_a — unless a joint could no longer stop before
+        its soft limit from it: then this tick is solved again from the same state with THAT joint aimed at its limit,
+        at rest, and Ruckig brakes it there within its acceleration and jerk limits. Returns _rl_out.
+
+        WHY (2026-11-30): the target speed is capped at the AIM (the braking curve, above), but with pacing off the
+        advancing generator reaches its aim inside the tick and carries on at that speed, ~0.12 deg past it at 60 deg/s
+        — past the point the cap was taken at. A stream into J1's soft limit left the generator too fast to stop by tick
+        411, and the position clamp stopped it at 45-84 rad/s^2 (limit 32; SOFT_RTI 50 / 20 Hz, simulated). The test
+        is exact (_stop_reach), so a joint already braking passes, and the state each tick starts from could stop: the
+        re-solve's stop exists without crossing. Synchronization.No for the re-solve: a synchronised duration (pacing)
+        could stretch the braking joint's stop past the limit; the other joints run their own profile for that tick.
+        Hot path: one scalar test per joint; the re-solve only near a limit at speed."""
+        o = self._rk_out
+        nq, nv, na = o.new_position, o.new_velocity, o.new_acceleration
+        hit = False
+        for j in range(self.joint_num):
+            side = self._cannot_stop(j, nq[j], nv[j], na[j])
+            if side:
+                if not hit:
+                    self._sg_tgt[:] = aim
+                    self._sg_tv[:] = self._rk_tv
+                    hit = True
+                self._sg_tgt[j] = self._lim_hi_eff[j] if side > 0 else self._lim_lo_eff[j]
+                self._sg_tv[j] = 0.0
+        if hit:
+            inp = self._rk_in
+            inp.target_position = self._sg_tgt
+            inp.target_velocity = self._sg_tv
+            sync = inp.synchronization
+            inp.synchronization = Synchronization.No
+            try:
+                self._rk.update(inp, o)
+            finally:
+                inp.synchronization = sync
+            nq, nv, na = o.new_position, o.new_velocity, o.new_acceleration
+        out = self._rl_out
+        out[:] = nq
+        self._rl_v[:] = nv
+        self._rl_a[:] = na
+        return out
+
+    def _cannot_stop(self, j, q, v, a):
+        """+1 / -1: joint j at position q, speed v, acceleration a can no longer stop before its upper / lower soft
+        limit — this tick's effective ones (_effective_limits: a joint outside may stay where it is); 0: it can, or it
+        has no finite limits. Exact (_stop_reach), within the RTI acceleration / jerk limits Ruckig is given."""
+        if not self._sg_ok[j]:
+            return 0
+        amax, jmax = self._sg_amax[j], self._sg_jmax[j]
+        if q + _stop_reach(v, a, amax, jmax) > self._lim_hi_eff[j] + CMD_CHECK_POS_EPS:
+            return 1
+        if q - _stop_reach(-v, -a, amax, jmax) < self._lim_lo_eff[j] - CMD_CHECK_POS_EPS:
+            return -1
+        return 0
 
     def _pt_reset(self, current_tick):
         """Empty the pass-through ring (a claim, a generator switch): the next three stamped packets start it again."""
@@ -2122,7 +2216,8 @@ class RTIModeHandler:
 
     def _soft_check_position(self, q_des, tgt):
         """SOFT_RTI: the new target past a soft limit, or its speed (from the previous target, over the send-time
-        interval when both carry one, else the arrival interval) above the braking curve at it. True: refused."""
+        interval when both carry one, else the arrival interval) above the braking curve at it, or the generator's own
+        state unable to stop before a limit. True: refused."""
         m, v, b = self._chk_m, self._chk_v, self._chk_b
         np.subtract(q_des, tgt, out=b)
         np.abs(b, out=b)
@@ -2145,13 +2240,15 @@ class RTIModeHandler:
             np.greater(b, CMD_CHECK_BRAKE_TOL, out=m)
             bad_pos = bool(m.any())
         if not bad_pos:
-            # ... and the generator itself (ruckig_advancing aims AHEAD of the newest target by up to an interval)
-            b[:] = self._rl_v
-            self._brake_at_limits(b, self._rl_q)
-            np.subtract(self._rl_v, b, out=b)
-            np.abs(b, out=b)
-            np.greater(b, CMD_CHECK_BRAKE_TOL, out=m)
-            bad_pos = bool(m.any())
+            # ... and the generator itself (ruckig_advancing aims AHEAD of the newest target by up to an interval): can
+            # it still stop before the limit? Exact (_cannot_stop) since 2026-11-30 — the braking curve assumes a = 0,
+            # so a generator already braking within its limits read as too fast: streams that came to rest inside the
+            # limits were refused (24 of 54 simulated at 50 Hz with pacing off, 45 of 54 at 20 Hz). The Ruckig
+            # generators always pass it (_stop_guard keeps them able to stop); the tracker has no guard.
+            for j in range(self.joint_num):
+                if self._cannot_stop(j, self._rl_q[j], self._rl_v[j], self._rl_a[j]):
+                    bad_pos = True
+                    break
         self._chk_q_prev[:] = q_des
         self._chk_t_prev = 0.0
         self._chk_ts_prev = self._cmd_ts
