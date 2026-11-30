@@ -13,6 +13,22 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+### Added
+
+- Mastering tab, **Stop survey** (temporary, for deciding the joint limits): pick a joint and an end, push the joint
+  by hand onto its mechanical stop and Read. The reading is kept per arm (`temp_data/stop_survey.json`) and shown
+  against the soft and hard limits, for this arm and for every arm surveyed. While a joint with a mechanical stop is
+  picked its freedrive wall is off; J6 has no stop and is read where its cable starts to pull. Nothing moves the arm.
+  The section goes once the limits are decided.
+
+### Changed
+
+- PAR6's joint limits, measured on three arms with the stop survey. Soft limits (degrees): J1 −163 / 164
+  (was ±164.14), J2 −136 / −8 (−139.84 / −6.43), J3 114 / 376 (114.09 / 376.02), J4 −150 / 145 (−149.81 / 146.38),
+  J5 −96 / 91 (−99.12 / 91.67), J6 −10 / 370 (−48.70 / 409.09). The hard limits are the measured mechanical stops
+  (J3 + and J5 unchanged, J6 5° beyond its soft range). A move, jog or stream to a pose outside the new soft limits is
+  refused (`JOINT_LIMIT`), and a joint left outside them can only move back in.
+
 ### Fixed
 
 - SOFT_RTI at a soft limit: with the pacing off (`rti_set_min_duration(0)`), the robot's motion between your targets

@@ -26,7 +26,9 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-FOLD = [140.3, -10.7, 117.9, 106.0, 88.1, 389.5]          # ours, deg: base vs wrist / forearm / tool (the tool's map)
+FOLD = [140.3, -10.7, 117.9, 106.0, 88.1, 29.5]           # ours, deg: base vs wrist / forearm / tool (the tool's map)
+# J6 29.5 = the map's 389.5 - 360, the same pose: 389.5 is past J6's soft limit (370 since 2026-11-30), and a move
+# there would be refused as JOINT_LIMIT instead of SELF_COLLISION.
 
 
 def shm(name):

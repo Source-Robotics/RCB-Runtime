@@ -64,8 +64,9 @@
     </kinematics>
     <!-- Self-collision (2026-10-06; refitted 2026-10-07 from Source Robotics' PAR6 description package 2.0, par6_msg.urdf):
          the MSG gripper's convex pieces in grippers/MSG_collision.json, J6 joint frame, the jaws over their WHOLE stroke —
-         ONE geometry for every MSG rail length for now. The gripper comes within 2.1 mm of wrist 1 (frame 4) at its
-         closest, a function of J5/J6 alone, so it can never get closer inside the limits: that pair is not checked. -->
+         ONE geometry for every MSG rail length for now. The gripper comes within 6.4 mm of wrist 1 (frame 4) at its
+         closest inside J5's -96 / +91 deg (2026-11-29; 2.1 mm with the -99.12 before), a function of J5/J6 alone, so
+         it can never get closer inside the limits: that pair is not checked. -->
     <collision file="MSG_collision.json">
         <pair with="4" check="off"/>
     </collision>

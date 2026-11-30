@@ -2089,12 +2089,25 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
     with ui.tab_panel(tab_mastering):
         try:
             from gui_mastering_tab import add_mastering_tab
-            add_mastering_tab(shared_data, _xml_cfg, JOINTS,
-                              is_visible=lambda: _active_tab_name(tabs.value) == 'Mastering',
-                              exec_fn=_exec)      # J5's freedrive wall off during a J6 face reading (2026-11-29)
+            _mastering = add_mastering_tab(shared_data, _xml_cfg, JOINTS,
+                                           is_visible=lambda: _active_tab_name(tabs.value) == 'Mastering',
+                                           exec_fn=_exec)      # J5's freedrive wall off during a J6 face reading (2026-11-29)
         except Exception:
+            _mastering = None
             logger.exception("Mastering tab unavailable")
             ui.label("Mastering tab unavailable — see logs/gui.log").classes("text-negative")
+        # TEMPORARY (2026-11-29, the user: removed once the joint limits are decided): the stop survey — each joint
+        # pushed by hand onto its mechanical stops, read per arm (gui_stop_survey.py, robotics/stop_survey.py).
+        try:
+            from gui_stop_survey import add_stop_survey
+            add_stop_survey(shared_data, _xml_cfg, JOINTS,
+                            is_visible=lambda: _active_tab_name(tabs.value) == 'Mastering', exec_fn=_exec,
+                            face_ticked=lambda: _mastering is not None and any(
+                                cb.value for j, cb in _mastering["ticks"].items()
+                                if (_mastering["refs"][j] or {}).get("by") == "face"))
+        except Exception:
+            logger.exception("Stop survey unavailable")
+            ui.label("Stop survey unavailable — see logs/gui.log").classes("text-negative")
 
     # ─── Plots ────────────────────────────────────────────────
     with ui.tab_panel(tab_plots):

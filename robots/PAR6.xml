@@ -82,10 +82,17 @@
             <KPIQ>1.5</KPIQ> <!-- Kp value for Current loop of cascade PID controller -->
             <KP>0.12</KP> <!-- KP (Stiffness) value of joint space impedance PD controller -->
             <KD>0.002</KD> <!-- KD (Damping) value of joint space impedance PD controller -->
-            <joint_limit_negative>-2.952</joint_limit_negative> <!-- True Joint limits in radians. At this positions robot hits its mechanical limits / endstops-->
-            <joint_limit_positive>2.952</joint_limit_positive> <!-- True Joint limits in radians. At this positions robot hits its mechanical limits / endstops-->
-            <software_joint_limit_negative>-2.8647335</software_joint_limit_negative> <!-- Soft Joint limits in radians. These limits are imoposed on software to never actually touch the mechanical limits-->
-            <software_joint_limit_positive>2.8647335</software_joint_limit_positive> <!-- Soft Joint limits in radians. These limits are imoposed on software to never actually touch the mechanical limits-->
+            <!-- Joint limits, rad (2026-11-29, the user's decisions; one set for every PAR6). HARD (joint_limit_*) = the
+                 mechanical stop: the innermost stop measured over three mastered arms (Light Grey 1, Grey Carbon,
+                 Black Carbon) by the Mastering tab's stop survey, pushed by hand, to 0.1 deg. SOFT
+                 (software_joint_limit_*) = 5 deg inside it, rounded inward to a whole degree. Exceptions: J3 + is not a
+                 stop (chosen from the usable range: kept, 376); J5 is the tool's room (soft -96 / +91, hard kept at
+                 the Flange's homing spot); J6 has no stop (soft -10 / 370 after the cable check, hard 5 deg beyond). Before:
+                 J1 hard +-169.14 / soft +-164.14 deg. Readings: temp_data/stop_survey.json. -->
+            <joint_limit_negative>-2.9443704</joint_limit_negative> <!-- -168.7 deg: Light Grey 1's stop (-168.70; Grey -169.06, Black -168.97) -->
+            <joint_limit_positive>2.9565878</joint_limit_positive> <!-- 169.4 deg: Grey Carbon's stop (169.42; Light Grey 1 169.48, Black 170.00) -->
+            <software_joint_limit_negative>-2.8448867</software_joint_limit_negative> <!-- -163 deg -->
+            <software_joint_limit_positive>2.8623400</software_joint_limit_positive> <!-- 164 deg -->
             <tracking_limit_deg>5.0</tracking_limit_deg> <!-- safety monitor TRACKING limit, |commanded - measured| in EXEC; 0 = unchecked. PROVISIONAL 5 deg (2026-10-01, the check runs warn-only): not measured yet — measure like J4-J6 (api_tests/46) and set ~2x the peak. -->
             <hold_oscillation_ma>100</hold_oscillation_ma> <!-- safety monitor HOLD_OSCILLATION_WARNING: fast motor-current ripple (above 25 Hz, mA RMS) while commanded still, for 1.5 s (system.xml); 0 = unchecked. the J3 value; not measured on this joint (record it with api_tests/59 in its freedrive mode). -->
             <contact_torque_nm>0.60</contact_torque_nm> <!-- safety monitor CONTACT_WARNING: the external torque estimate (momentum observer) minus the baseline taken at rest before the move, Nm; 0 = unchecked. 2x the moving p99 measured by api_tests/76 (2026-10-17: clean windows — this joint moving, the others still — with the friction model of api_tests/77 live; 2026-10-16 before). Re-measure after a model / friction / gain change. -->
@@ -156,10 +163,12 @@
             <KPIQ>1.45</KPIQ>
             <KP>0.12</KP> 
             <KD>0.002</KD> 
-            <joint_limit_negative>-2.528</joint_limit_negative>
-            <joint_limit_positive>-0.025</joint_limit_positive>
-            <software_joint_limit_negative>-2.4407335</software_joint_limit_negative>
-            <software_joint_limit_positive>-0.1122665</software_joint_limit_positive>
+            <!-- Limits: see J1 (2026-11-29). Black Carbon's J2 range is 2.6 deg shorter than the others' at BOTH ends
+                 (its build, not its mastering), so it sets both. Before: hard -144.84 / -1.43, soft -139.84 / -6.43 deg. -->
+            <joint_limit_negative>-2.4766222</joint_limit_negative> <!-- -141.9 deg: Black Carbon's stop (-141.87; Light Grey 1 -143.42, Grey -143.58) -->
+            <joint_limit_positive>-0.0436332</joint_limit_positive> <!-- -2.5 deg: Black Carbon's stop (-2.47; Light Grey 1 -1.50, Grey -1.51) -->
+            <software_joint_limit_negative>-2.3736478</software_joint_limit_negative> <!-- -136 deg -->
+            <software_joint_limit_positive>-0.1396263</software_joint_limit_positive> <!-- -8 deg -->
             <tracking_limit_deg>5.0</tracking_limit_deg> <!-- safety monitor TRACKING limit, |commanded - measured| in EXEC; 0 = unchecked. PROVISIONAL 5 deg (2026-10-01, the check runs warn-only): not measured yet — measure like J4-J6 (api_tests/46) and set ~2x the peak. -->
             <hold_oscillation_ma>100</hold_oscillation_ma> <!-- safety monitor HOLD_OSCILLATION_WARNING: fast motor-current ripple (above 25 Hz, mA RMS) while commanded still, for 1.5 s (system.xml); 0 = unchecked. the J3 value; not measured on this joint (record it with api_tests/59 in its freedrive mode). -->
             <contact_torque_nm>2.97</contact_torque_nm> <!-- safety monitor CONTACT_WARNING: the external torque estimate (momentum observer) minus the baseline taken at rest before the move, Nm; 0 = unchecked. 2x the moving p99 measured by api_tests/76 (2026-10-17: clean windows — this joint moving, the others still — with the friction model of api_tests/77 live; 2026-10-16 before). Re-measure after a model / friction / gain change. [/0.9491: the torque scale of 78 20261017_164505] -->
@@ -230,10 +239,13 @@
             <KPIQ>1.45</KPIQ>
             <KP>0.12</KP>
             <KD>0.002</KD>
-            <joint_limit_negative>1.904</joint_limit_negative>
-            <joint_limit_positive>6.65</joint_limit_positive>
-            <software_joint_limit_negative>1.9912665</software_joint_limit_negative>
-            <software_joint_limit_positive>6.5627335</software_joint_limit_positive>
+            <!-- Limits: see J1 (2026-11-29). J3's hand readings stop 1.2-2.2 deg short of where its homing stops it
+                 (106.1-106.4 deg: the push force), so 114 keeps 7.6 deg from the homing stop. + is NOT a stop: the end of
+                 the usable range, kept (was 376.02). Before: hard 109.09 / 381.02, soft 114.09 / 376.02 deg. -->
+            <joint_limit_negative>1.8954276</joint_limit_negative> <!-- 108.6 deg: Black Carbon's stop (108.56; Grey 108.00, Light Grey 1 107.40) -->
+            <joint_limit_positive>6.65</joint_limit_positive> <!-- 381.02 deg: unchanged (not measured: no stop there) -->
+            <software_joint_limit_negative>1.9896753</software_joint_limit_negative> <!-- 114 deg -->
+            <software_joint_limit_positive>6.5624380</software_joint_limit_positive> <!-- 376 deg -->
             <tracking_limit_deg>5.0</tracking_limit_deg> <!-- safety monitor TRACKING limit, |commanded - measured| in EXEC; 0 = unchecked. PROVISIONAL 5 deg (2026-10-01, the check runs warn-only): not measured yet — measure like J4-J6 (api_tests/46) and set ~2x the peak. -->
             <hold_oscillation_ma>100</hold_oscillation_ma> <!-- safety monitor HOLD_OSCILLATION_WARNING: fast motor-current ripple (above 25 Hz, mA RMS) while commanded still, for 1.5 s (system.xml); 0 = unchecked. MEASURED on J3 (api_tests/59, 2026-10-06): buzzing ~230 mA, quiet <= 25 mA once settled. -->
             <contact_torque_nm>1.49</contact_torque_nm> <!-- safety monitor CONTACT_WARNING: the external torque estimate (momentum observer) minus the baseline taken at rest before the move, Nm; 0 = unchecked. 2x the moving p99 measured by api_tests/76 (2026-10-17: clean windows — this joint moving, the others still — with the friction model of api_tests/77 live; 2026-10-16 before). Re-measure after a model / friction / gain change. -->
@@ -304,10 +316,11 @@
             <KPIQ>1.2</KPIQ>
             <KP>0.12</KP>
             <KD>0.002</KD>
-            <joint_limit_negative>-2.702</joint_limit_negative>
-            <joint_limit_positive>2.642</joint_limit_positive>
-            <software_joint_limit_negative>-2.6147335</software_joint_limit_negative>
-            <software_joint_limit_positive>2.5547335</software_joint_limit_positive>
+            <!-- Limits: see J1 (2026-11-29). Before: hard -154.81 / 151.38, soft -149.81 / 146.38 deg. -->
+            <joint_limit_negative>-2.7104963</joint_limit_negative> <!-- -155.3 deg: Light Grey 1's stop (-155.31; Grey -155.68, Black -155.78) -->
+            <joint_limit_positive>2.6284659</joint_limit_positive> <!-- 150.6 deg: Grey Carbon's stop (150.63; Black 150.74, Light Grey 1 150.86) -->
+            <software_joint_limit_negative>-2.6179939</software_joint_limit_negative> <!-- -150 deg -->
+            <software_joint_limit_positive>2.5307274</software_joint_limit_positive> <!-- 145 deg -->
             <tracking_limit_deg>3.0</tracking_limit_deg> <!-- safety monitor TRACKING limit, |commanded - measured| in EXEC; 0 = unchecked (2x the 1.39 deg measured at 100% EXEC, api_tests/46 2026-09-30). Re-measure after changing speeds. -->
             <hold_oscillation_ma>100</hold_oscillation_ma> <!-- safety monitor HOLD_OSCILLATION_WARNING: fast motor-current ripple (above 25 Hz, mA RMS) while commanded still, for 1.5 s (system.xml); 0 = unchecked. the J3 value; not measured on this joint (record it with api_tests/59 in its freedrive mode). -->
             <contact_torque_nm>0.49</contact_torque_nm> <!-- safety monitor CONTACT_WARNING: the external torque estimate (momentum observer) minus the baseline taken at rest before the move, Nm; 0 = unchecked. 2x the moving p99 measured by api_tests/76 (2026-10-17: clean windows — this joint moving, the others still — with the friction model of api_tests/77 live; 2026-10-16 before). Re-measure after a model / friction / gain change. -->
@@ -378,10 +391,15 @@
             <KPIQ>1.2</KPIQ>
             <KP>0.12</KP>
             <KD>0.002</KD>
-            <joint_limit_negative>-2.244</joint_limit_negative>
-            <joint_limit_positive>2.262</joint_limit_positive>
-            <software_joint_limit_negative>-1.73</software_joint_limit_negative>
-            <software_joint_limit_positive>1.6</software_joint_limit_positive>
+            <!-- Limits: see J1 (2026-11-29). SOFT = the room for EVERY tool (the user): -96 keeps the MSG (150 mm rail,
+                 small motor) 6.4 mm from wrist 1 at the worst J6 angle by its collision model (contact at -100.6),
+                 +91 12.8 mm. A bigger tool will narrow it in its own gripper XML (to be built). HARD unchanged: the
+                 Flange's homing spot (~+-129); the J6 face reading presses J5 to its MSG surface at about -119, so a
+                 hard limit near the soft one would clear the homing (BEYOND_ENDSTOP). Before: soft -99.12 / 91.67 deg. -->
+            <joint_limit_negative>-2.244</joint_limit_negative> <!-- -128.57 deg (unchanged) -->
+            <joint_limit_positive>2.262</joint_limit_positive> <!-- 129.60 deg (unchanged) -->
+            <software_joint_limit_negative>-1.6755161</software_joint_limit_negative> <!-- -96 deg -->
+            <software_joint_limit_positive>1.5882496</software_joint_limit_positive> <!-- 91 deg -->
             <tracking_limit_deg>2.5</tracking_limit_deg> <!-- safety monitor TRACKING limit, |commanded - measured| in EXEC; 0 = unchecked (2x the 1.09 deg measured). Re-measure after changing speeds. -->
             <hold_oscillation_ma>100</hold_oscillation_ma> <!-- safety monitor HOLD_OSCILLATION_WARNING: fast motor-current ripple (above 25 Hz, mA RMS) while commanded still, for 1.5 s (system.xml); 0 = unchecked. the J3 value; not measured on this joint (record it with api_tests/59 in its freedrive mode). -->
             <contact_torque_nm>0.30</contact_torque_nm> <!-- safety monitor CONTACT_WARNING: the external torque estimate (momentum observer) minus the baseline taken at rest before the move, Nm; 0 = unchecked. 2x the moving p99 measured by api_tests/76 (2026-10-17: clean windows — this joint moving, the others still — with the friction model of api_tests/77 live; 2026-10-16 before). Re-measure after a model / friction / gain change. -->
@@ -453,15 +471,17 @@
             <KP>0.012</KP> 
             <KD>0.002</KD> 
             <!-- J6 has NO mechanical endstop (it is homed on a Hall sensor), so its "hard" limit is not
-                 an endstop: it is the wind-up boundary the joint must never reach. It was +/-6.2831,
-                 which put the soft upper limit (7.14) OUTSIDE it. Now the soft range +/- 5 degrees, the
-                 same margin as every other joint (2026-09-30). The soft range itself is unchanged.
-                 NOTE: the J6 range is also tool-dependent - each gripper XML carries <qlim_deg> - and
-                 today only EXEC/IK read that; RTI and JOG use these values. See TODO/safety_stack_research.md. -->
-            <joint_limit_negative>-0.9372665</joint_limit_negative>
-            <joint_limit_positive>7.2272665</joint_limit_positive>
-            <software_joint_limit_negative>-0.85</software_joint_limit_negative>
-            <software_joint_limit_positive>7.14</software_joint_limit_positive>
+                 an endstop: it is the cable wind-up boundary the joint must never reach (HARD_LIMIT in the
+                 passive modes, its freedrive wall), the soft range +/- 5 degrees (2026-09-30).
+                 2026-11-29 (the user): soft -20 / 380 deg FOR NOW (200 deg each way from its standby 180; the proposal
+                 was 0 / 360), to be checked on the arm against the cable. 2026-11-30 (the user, after that check on
+                 the arm): soft -10 / 370 (190 deg each way), hard 5 deg beyond (-15 / 375). Before: soft -48.70 /
+                 409.09, hard -53.70 / 414.09 deg. Every tool uses these values today (robots/PAR6.py ignores the
+                 gripper XMLs' <qlim_deg>); a per-tool J6 range is to be built. -->
+            <joint_limit_negative>-0.2617994</joint_limit_negative> <!-- -15 deg -->
+            <joint_limit_positive>6.5449847</joint_limit_positive> <!-- 375 deg -->
+            <software_joint_limit_negative>-0.1745329</software_joint_limit_negative> <!-- -10 deg -->
+            <software_joint_limit_positive>6.4577182</software_joint_limit_positive> <!-- 370 deg -->
             <tracking_limit_deg>2.0</tracking_limit_deg> <!-- safety monitor TRACKING limit, |commanded - measured| in EXEC; 0 = unchecked (2x the 0.87 deg measured). Re-measure after changing speeds. -->
             <hold_oscillation_ma>100</hold_oscillation_ma> <!-- safety monitor HOLD_OSCILLATION_WARNING: fast motor-current ripple (above 25 Hz, mA RMS) while commanded still, for 1.5 s (system.xml); 0 = unchecked. the J3 value; not measured on this joint (record it with api_tests/59 in its freedrive mode). -->
             <contact_torque_nm>0.34</contact_torque_nm> <!-- safety monitor CONTACT_WARNING: the external torque estimate (momentum observer) minus the baseline taken at rest before the move, Nm; 0 = unchecked. 2x the moving p99 measured by api_tests/76 (2026-10-17: clean windows — this joint moving, the others still — with the friction model of api_tests/77 live; 2026-10-16 before). Re-measure after a model / friction / gain change. -->
