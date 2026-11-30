@@ -37,12 +37,12 @@ def run():
         return
 
     prepare_exec(robot, args)
-    goto_start(robot, args)                       # J1 starts at 90 deg (START_POSE_DEG)
+    goto_start(robot, args)                       # J1 starts at 0 deg (START_POSE_DEG, the standby pose)
 
     start = [float(v) for v in robot.get_joints()]
     j1 = start[0]
     near, far = list(start), list(start)
-    far[0] = j1 + args.span                        # +span is within J1's ~+74 deg headroom
+    far[0] = j1 + args.span                        # +span is within J1's ~+164 deg headroom
 
     # Queue the whole sweep up front (async): a back-and-forth on J1 so the arm is MOVING
     # (exec_samples_remaining > 0) throughout your kill window. Each leg is many seconds of

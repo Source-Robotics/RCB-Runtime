@@ -270,6 +270,44 @@ def handle_home():         _exec(lambda r: r.home(), "home")
 def handle_enter_exec():   _exec(lambda r: r.enter_exec_mode(), "enter_exec_mode")
 def handle_exit_exec():    _exec(lambda r: r.enter_idle_mode(), "enter_idle_mode")
 
+
+# Named poses (2026-11-30, robotics/named_poses.py, TODO/named_poses_plan.md): the top row's "Go to". The list is the
+# robot XML's, read like the rest of this page (_xml_cfg); the move itself is the executor's move_to_named_pose.
+GO_TO_SPEED_PCT = 20.0          # % of the joint speed limits: a pose move from the dashboard is never a fast one
+
+
+def _named_poses_deg():
+    from robotics.named_poses import named_poses_deg
+    try:
+        return named_poses_deg(_xml_cfg or {})
+    except (KeyError, TypeError, ValueError):
+        return {}
+
+
+async def handle_go_to_pose(name):
+    """Move the arm to a named pose: asks first (the target in degrees), then EXEC if needed + the move at
+    GO_TO_SPEED_PCT. Needs the arm homed, as every absolute move does."""
+    pose = _named_poses_deg().get(name)
+    if pose is None:
+        ui.notify(f"This robot has no named pose {name!r}.", type="warning")
+        return
+    if shared_data.homed_state.get() != "HOMED":
+        ui.notify("The robot is NOT HOMED, so it cannot be moved to a pose. Home it first.", type="negative",
+                  timeout=10000)
+        return
+    pretty = ", ".join(f"{v:.1f}" for v in pose)
+    if not await _fw_confirm(f"Move the arm to {name}?",
+                             f"Target (degrees): {pretty}\nSpeed: {GO_TO_SPEED_PCT:.0f} % of the joint limits.\n\n"
+                             "The arm will move. Make sure its path is clear.",
+                             ok_text="MOVE", color="primary"):
+        return
+
+    def _go(r):
+        if (r.get_status() or {}).get("mode") != "EXEC":
+            r.enter_exec_mode(wait=True)
+        r.move_to_named_pose(name, speed=GO_TO_SPEED_PCT)
+    _exec(_go, f"move_to_named_pose({name})")
+
 def handle_clear_errors():
     """Signal RTI to wipe the error latch. Any still-active errors re-latch next tick.
 
@@ -660,6 +698,15 @@ with ui.card().classes("w-full mb-2"):
         _owned_btns.append(ui.button("Home",        icon="home",        on_click=handle_home).props("color=primary outline size=sm"))
         _owned_btns.append(ui.button("Enter EXEC",  icon="play_circle", on_click=handle_enter_exec).props("color=secondary outline size=sm"))
         _owned_btns.append(ui.button("Exit EXEC",   icon="stop_circle", on_click=handle_exit_exec).props("color=grey outline size=sm"))
+        _pose_names = list(_named_poses_deg())
+        if _pose_names:
+            # the robot XML's named poses (2026-11-30): pick one, Go to asks first, then moves at GO_TO_SPEED_PCT
+            _pose_pick = ui.select(_pose_names, value=_pose_names[0]).props("dense outlined options-dense") \
+                .classes("w-36").tooltip("A named pose of this robot (standby: where it waits; park: where it rests "
+                                         "switched off; dh_reference; master: the calibration screws)")
+            _owned_btns.append(ui.button("Go to", icon="near_me",
+                                         on_click=lambda: handle_go_to_pose(_pose_pick.value))
+                               .props("color=primary outline size=sm"))
         ui.button("Clear Errors", icon="cancel",        on_click=handle_clear_errors).props("color=negative outline size=sm")
         ui.separator().props("vertical")
         # Display only (_ANGLE_UNIT): not an owned command, so never greyed.

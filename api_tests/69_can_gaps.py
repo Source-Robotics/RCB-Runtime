@@ -54,7 +54,7 @@ execution time on the ticks around it, and a FIRST-SORT label (the numbers decid
   read early    none of these: the reply came as usual and RTI's read was earlier than usual
 
 The robot must be ENABLED and homed, in IDLE or EXEC; J1 needs +/-25 deg of room (the start pose of the other tests:
-J1 90 deg). The script takes control without forcing, switches the telemetry recipe for the run and restores it,
+J1 0 deg). The script takes control without forcing, switches the telemetry recipe for the run and restores it,
 and leaves the arm in IDLE. Ctrl+C stops the arm. Nothing is analysed on the Pi while the arm is enabled (the
 analysis would slow RTI's loop): the raw recording is saved, then `--reanalyse` with the arm disabled.
 

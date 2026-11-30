@@ -176,7 +176,9 @@ class PAR6(DHRobot):
 
         # Configurations
         self.qr = np.array([0, pi, -pi/2, 0, 0, 0]) # robot arm horizontal (max reach and motor load)
-        self.qs = np.array([0, -pi/2, pi, 0, 0, pi]) # robot arm standby pose
+        # the DH reference pose (robots/PAR6.xml <pose name="dh_reference">); was labelled "standby" — the standby pose is
+        # [0, -105, 165, 0, -40, 180] deg since 2026-11-30 (robots/PAR6.xml, robotics/named_poses.py)
+        self.qs = np.array([0, -pi/2, pi, 0, 0, pi])
         self.qz = np.zeros(6) # zero joint angle configuration
         self.addconfiguration("qr", self.qr)
         self.addconfiguration("qs", self.qz)

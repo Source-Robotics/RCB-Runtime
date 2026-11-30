@@ -75,6 +75,8 @@ ALWAYS_OPEN = frozenset({
     "get_versions",
     # The session motion settings in force (2026-11-22, review P8): a read — moves nothing, changes nothing.
     "get_motion_settings",
+    # The robot's named poses (2026-11-30, robotics/named_poses.py): a read of the robot XML — moves nothing.
+    "get_named_poses",
     # Every drive's parameters (2026-11-16): a read, paced in RTI's poll slot — moves nothing, changes nothing.
     "read_drive_parameters", "get_drive_parameters",
     # "Which arm is this?" (2026-11-17): a short tune through one motor — moves nothing.
@@ -188,6 +190,7 @@ COMMAND_RULES = {
     "set_sound":     (IMMEDIATE, None, None, False),
     "get_versions":      (IMMEDIATE, None, None, False),   # utility/versions.py (2026-10-21)
     "get_motion_settings": (IMMEDIATE, None, None, False),  # the session's speed / blend / profile / ... (review P8)
+    "get_named_poses":   (IMMEDIATE, None, None, False),   # standby, park, ... (robotics/named_poses.py, 2026-11-30)
     # IK only, moves nothing — any mode, any state, homed or not (`near` defaults to the measured
     # joints, which only picks WHICH solution is returned, never whether one exists).
     "is_reachable":   (IMMEDIATE, None, None, False),

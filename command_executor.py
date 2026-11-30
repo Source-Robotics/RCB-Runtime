@@ -459,6 +459,14 @@ def _handle_get_motion_settings(args, cid, conn):
     reply(conn, {"id": cid, "status": "ok", "data": _motion_settings()})
 
 
+def _handle_get_named_poses(args, cid, conn):
+    """get_named_poses — the robot's named poses, {name: [deg, one per joint]} in robotics/named_poses.ORDER (standby,
+    park, dh_reference, master, then any other <pose>), from the robot XML read at start (2026-11-30). Open to every
+    client; moves nothing. move_to_named_pose() is the client's: this table + move_joints."""
+    from robotics.named_poses import named_poses_deg
+    reply(conn, {"id": cid, "status": "ok", "data": named_poses_deg(cfg)})
+
+
 def _claim_control(conn, force=False):
     """Take or refresh ownership. Returns (ok, message_if_refused). A client that loses control here (a forced or an
     idle takeover) has its collision-detection change undone (2026-10-24), outside the lock: that sends to RTI."""
@@ -3288,6 +3296,7 @@ IMMEDIATE_HANDLERS = {
     "set_sound":        _handle_set_sound,
     "get_versions":     _handle_get_versions,          # every part's version (2026-10-21)
     "get_motion_settings": _handle_get_motion_settings,  # the session's motion settings (review P8, 2026-11-22)
+    "get_named_poses":  _handle_get_named_poses,       # standby, park, dh_reference, master (2026-11-30)
     "set_log_level":    _handle_set_log_level,
     "capture_telemetry": _handle_capture_telemetry,
     "stop_capture": _handle_stop_capture,

@@ -54,7 +54,7 @@ One line per sender and set; then each joint's mean over the senders, relative t
 
 The robot must be ENABLED and homed; the arm moves J1 only by default (`--joints 1,4,5,6` allowed — J2 / J3 are not,
 as every servo test). The planner is not involved: RTI streams are bounded by the soft joint limits and the RTI limits,
-so put the arm where J1 has room (the start pose of the other tests: J1 90 deg). Ctrl+C stops the arm.
+so put the arm where J1 has room (the start pose of the other tests: J1 0 deg). Ctrl+C stops the arm.
 
     python3 api_tests/68_rti_feedforward.py --selftest           # the analysis on synthetic data
     python3 api_tests/68_rti_feedforward.py                      # dry run: the plan

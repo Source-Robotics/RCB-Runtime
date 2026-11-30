@@ -74,7 +74,8 @@ MIN_K_SIGNAL_NM = 0.4                     # a joint's scale is trusted only wher
 K_RANGE = (0.8, 1.2)                      # a scale outside this is a measurement problem, never applied
 MOVE_SPEED = 10                           # EXEC moves between poses, percent
 FORCE_SPEED = 20                          # the force check's path, percent
-# The candidate poses (deg) around the api_tests' start pose: J2 / J3 / J4 / J5 on these values, J1 / J6 at the start's.
+# The candidate poses (deg) around the api_tests' start pose: J2 / J3 / J4 / J5 on these values, J1 / J6 at the start's
+# (J5's values are absolute: they were chosen around the old start's J5 -30; the standby start has -40 since 2026-11-30).
 GRID = {2: (-105.0, -90.0, -75.0), 3: (165.0, 195.0, 225.0), 4: (0.0, 90.0, -90.0),
         5: (-30.0, -55.0, -80.0, 30.0, 55.0, 80.0)}
 SCALED_TAGS = ("friction_coulomb_nm", "friction_viscous_nm_s", "friction_load_per_nm", "contact_torque_nm",

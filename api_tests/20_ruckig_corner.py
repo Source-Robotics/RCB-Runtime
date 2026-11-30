@@ -121,6 +121,8 @@ def square_waypoints(side_mm, plane):
     loop = [(mid, 0.0), (s, 0.0), (s, s), (0.0, s), (0.0, 0.0), (mid, 0.0)]
 
     def target(u, v):
+        if plane == "yz":       # vertical, across the arm: the old 'xz' turned with the start pose's J1 (90 -> 0)
+            return SE3.Trans(0.0, -u, v) * pose0
         return (SE3.Trans(u, 0.0, v) if plane == "xz" else SE3.Trans(u, v, 0.0)) * pose0
 
     solver = SeededIKPathSolver(robot, 6, solver="pinocchio", config=DEFAULT_IK_CONFIG,
@@ -151,8 +153,8 @@ def square_waypoints(side_mm, plane):
 def _assert_within_joint_limits(waypoints, shape):
     """Reject an out-of-travel shape HERE, before a single command is sent.
 
-    A zigzag marches (teeth+1) x deg along the first axis, and J0 only has ~74 deg of
-    headroom from START. Without this the planner would reject a move mid-chain, the arm
+    A zigzag marches (teeth+1) x deg along the first axis, and J0 has ~164 deg of
+    headroom from START (J1 0 since 2026-11-30; ~74 deg when it started at 90). Without this the planner would reject a move mid-chain, the arm
     would stop somewhere unplanned, and the run would look like a blending failure when
     it is really a reachability one. Fail loudly, at the shape, naming the joint.
     """
@@ -246,8 +248,10 @@ def run():
     p.add_argument("--side-mm", type=float, default=80.0,
                    help="square side length in mm (--square). Bigger = more edge bow "
                         "(~2.5mm at 60mm, ~8.9mm at 100mm on this arm).")
-    p.add_argument("--plane", default="xz", choices=["xz", "xy"],
-                   help="plane of the square (--square): xz = vertical, xy = horizontal")
+    p.add_argument("--plane", default="yz", choices=["yz", "xz", "xy"],
+                   help="plane of the square (--square): yz = vertical, across the arm (the default); xz = vertical, "
+                        "along the arm; xy = horizontal. Since 2026-11-30 the start pose faces +X (J1 0): yz is the "
+                        "old default xz turned with it — xz now runs radially and an 80 mm square leaves the reach.")
     p.add_argument("--jerk", type=float, default=None,
                    help="percent of the default jerk budget (3x the accel limit). Lower = "
                         "gentler. THIS is the knob that no other blend mode has.")

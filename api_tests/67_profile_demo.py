@@ -3,8 +3,8 @@
 
 Every step runs twice: first with profile="ruckig" (the EXEC default since 2026-10-11), then the same moves with
 profile="trapezoid" (the default before), so the two can be seen and heard side by side. All moves start and end at
-the standard start pose (_common.START_POSE_DEG: J1 90, J2 -105, J3 165, J4 0, J5 -30, J6 180 deg); the arm goes
-there first at 20 %.
+the standard start pose (_common.START_POSE_DEG = the standby pose since 2026-11-30: J1 0, J2 -105, J3 165, J4 0,
+J5 -40, J6 180 deg; it was J1 90, J5 -30); the arm goes there first at 20 %.
 
   0  one small J1 move with NO profile named: shows which profile the executor really uses by default
   1  J1 alone +20 deg and back at 100 %   — the measured case: listen for J1 ringing after the trapezoid's stops
@@ -44,10 +44,11 @@ STEPS = {
     2: ("all six joints together, and back, 60 %",
         "both stay on the straight line in joint space; ruckig starts and stops softer",
         [("joints", rel([15, 5, -8, 20, -15, 30]), {"speed": 60}), ("joints", START, {"speed": 60})]),
-    3: ("a straight TCP line, 80 mm sideways (+X) and back, 50 %",
-        "the tool stays on the line either way; here ruckig is even a little FASTER (planned 3.8 vs 4.5 s): along a "
-        "line it is time-optimal, the trapezoid keeps its fixed ramp fraction",
-        [("line", (0.08, 0.0, 0.0), {"speed": 50}), ("line", (-0.08, 0.0, 0.0), {"speed": 50})]),
+    # sideways = across the arm: -Y since the start pose faces +X (2026-11-30; it was +X with J1 at 90)
+    3: ("a straight TCP line, 80 mm sideways (-Y) and back, 50 %",
+        "the tool stays on the line either way; here ruckig is even a little FASTER (planned 3.8 vs 4.5 s from the "
+        "old start pose): along a line it is time-optimal, the trapezoid keeps its fixed ramp fraction",
+        [("line", (0.0, -0.08, 0.0), {"speed": 50}), ("line", (0.0, 0.08, 0.0), {"speed": 50})]),
     # A gentle corner on purpose: the speed carried through a corner shrinks with how sharply the direction changes
     # (the planner allows one tick's worth of acceleration for the turn) — here ~13 deg/s of a ~27 deg/s leg, for both.
     4: ("a blended path: J1 to +15, then on to +30 while J5 turns 4 deg — through that corner WITHOUT stopping "

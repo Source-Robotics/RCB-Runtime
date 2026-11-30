@@ -125,8 +125,10 @@ def run():
     p.add_argument("--wrist-deg", type=float, default=0.0,
                    help="absolute wrist angle for the Cartesian linear probe. "
                         "0 deg makes J4/J6 coaxial; use e.g. 0.5 if exact zero is too spicy.")
-    p.add_argument("--linear-axis", default="x", choices=["x", "y", "z"],
-                   help="world-frame direction for the Cartesian line from the singular pose.")
+    p.add_argument("--linear-axis", default="y", choices=["x", "y", "z"],
+                   help="world-frame direction for the Cartesian line from the singular pose. Default y = across "
+                        "the arm, the direction the wrist singularity loses (since 2026-11-30 the start pose faces +X, "
+                        "J1 0; it was x with J1 at 90).")
     p.add_argument("--linear-mm", type=float, default=20.0,
                    help="Cartesian line distance in millimetres from the singular pose.")
     p.add_argument("--linear-hardware-ack", "--cartesian-hardware-ack",

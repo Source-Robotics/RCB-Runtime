@@ -20,8 +20,22 @@ What changed in each version of the RCB runtime. The newest version is at the to
   against the soft and hard limits, for this arm and for every arm surveyed. While a joint with a mechanical stop is
   picked its freedrive wall is off; J6 has no stop and is read where its cable starts to pull. Nothing moves the arm.
   The section goes once the limits are decided.
+- Named poses: `get_named_poses()` lists the joint angles the robot can be sent to by name, and
+  `move_to_named_pose(name, **options)` moves there like `move_joints()`. A PAR6 has `standby` [0, −105, 165, 0, −40,
+  180]° (where it waits and where homing ends), `park` [0, −134, 116, 0, −30, 180]° (where it rests switched off),
+  `dh_reference` [0, −90, 180, 0, 0, 180]° and `master` [90, −90, 180, 0, 0, 180]° (its calibration screws). They come
+  from the robot XML: a new `<poses>` block, `<park_pose>` and the joints' `<calibration_screw_rad>`; the validator
+  warns about a pose outside the soft limits. The dashboard's top row has a **Go to** for them (it asks first and moves
+  at 20 % of the joint speed limits).
 
 ### Changed
+
+- PAR6's homing ends at the standby pose [0, −105, 165, 0, −40, 180]° (was [90, −126.05, 140.6, 0, −28.6, 180]°). J1
+  turns about 168° from its homing endstop at the end, over 3 s, so homing takes about 1 s longer.
+- PAR6's park pose is [0, −134, 116, 0, −30, 180]° (was [0, −90, 180, 0, 0, 180]°, now `dh_reference`): folded just
+  inside J2's and J3's soft limits, so with the motors off J2 and J3 settle onto their stops. The dashboard's "Move to
+  park pose" before flashing goes there.
+- The api_tests' start pose is the standby pose [0, −105, 165, 0, −40, 180]° (was [90, −105, 165, 0, −30, 180]°).
 
 - PAR6's joint limits, measured on three arms with the stop survey. Soft limits (degrees): J1 −163 / 164
   (was ±164.14), J2 −136 / −8 (−139.84 / −6.43), J3 114 / 376 (114.09 / 376.02), J4 −150 / 145 (−149.81 / 146.38),

@@ -584,8 +584,8 @@ def run_session(args, cfg, gain_sets, set_order):
             print("\nNOT ENOUGH ROOM from this pose:")
             for pr in problems:
                 print(f"  {pr}")
-            print("Move the arm to a free working pose first — e.g. where homing leaves it (J1 90, J2 -106, J3 163, "
-                  "J4 0, J5 -29, J6 180 deg) — or lower --amp-scale. Nothing moved.")
+            print("Move the arm to a free working pose first — e.g. where homing leaves it, the standby pose (J1 0, J2 -105, "
+                  "J3 165, J4 0, J5 -40, J6 180 deg) — or lower --amp-scale. Nothing moved.")
             return 2, None
         if not args.go:
             print("DRY RUN: re-run with --go to execute. Nothing moved.")

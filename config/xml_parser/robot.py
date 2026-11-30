@@ -363,6 +363,45 @@ def _first_run_moves(joints) -> list:
     return out
 
 
+_POSE_RESERVED = frozenset({"park", "master"})      # = robotics.named_poses.RESERVED: their sources are elsewhere
+
+
+def _parse_poses(poses_elem: ET.Element | None, joint_num: int) -> dict[str, list[float]]:
+    """<poses><pose name="standby">rad ...</pose></poses> -> {name: [rad, one per joint]} (2026-11-30,
+    robotics/named_poses.py). A pose without a lower-case name (letters, digits, "_"), with a reserved name ("park",
+    "master"), a repeated name, a value that is not a number or not one per joint is dropped with a warning."""
+    out: dict[str, list[float]] = {}
+    if poses_elem is None:
+        return out
+    for el in poses_elem.findall('pose'):
+        name = (el.get('name') or '').strip()
+        if not name or not (name[0].isalpha() and name.isascii() and name.replace('_', 'a').isalnum()
+                            and name == name.lower()):
+            logger.warning("robot XML <pose name=%r>: a name is lower-case letters, digits and _ — ignored", name)
+            continue
+        if name in _POSE_RESERVED:
+            logger.warning("robot XML <pose name=%r>: %s comes from %s — ignored", name, name,
+                           "<park_pose>" if name == "park" else "the joints' <calibration_screw_rad>")
+            continue
+        if name in out:
+            logger.warning("robot XML <pose name=%r> appears twice — the second is ignored", name)
+            continue
+        try:
+            values = [float(v) for v in (el.text or '').split()]
+        except ValueError:
+            logger.warning("robot XML <pose name=%r> is not a list of numbers — ignored", name)
+            continue
+        if len(values) != joint_num:
+            logger.warning("robot XML <pose name=%r> has %d values but the robot has %d joints — ignored",
+                           name, len(values), joint_num)
+            continue
+        if not all(math.isfinite(v) for v in values):
+            logger.warning("robot XML <pose name=%r> has a value that is not a finite number — ignored", name)
+            continue
+        out[name] = values
+    return out
+
+
 def _apply_gripper_home_offsets(cfg: dict, gripper_elem: ET.Element, gripper_name: str) -> None:
     """The active gripper's <arm_joint_home_offsets> replace the robot XML's home offset of the joints flagged
     home_offset_gripper_dependent (and are listed in cfg['gripper_home_offset_joints']); a value that is not a
@@ -650,6 +689,12 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
                 logger.warning(
                     "robot XML <park_pose> has %d values but the robot has %d "
                     "joints — ignored", len(values), cfg['joint_num'])
+
+    # ---- optional named poses (2026-11-30, robotics/named_poses.py) ----
+    # <poses><pose name="standby">rad ...</pose></poses>: where the arm can be sent by name (move_to_named_pose). Like
+    # the park pose, a malformed one is dropped with a warning: it must not become a move command, nor stop the start.
+    # "park" and "master" come from <park_pose> and <calibration_screw_rad>, so a <pose> with either name is ignored.
+    cfg['poses'] = _parse_poses(root.find('poses'), cfg['joint_num'])
 
     # ---- optional homing sequence file ----
     homing_config_tag = root.find('homing_config')

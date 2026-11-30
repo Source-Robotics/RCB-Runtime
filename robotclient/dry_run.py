@@ -454,6 +454,9 @@ class DryRunRobotClient(RobotClient):
         joint_num = int(config["joint_num"])
         if initial_deg.shape != (joint_num,):
             raise ValueError(f"start_joints needs exactly {joint_num} joint angles in degrees")
+        # the named poses, from the same robot XML command_executor serves them from (2026-11-30)
+        from robotics.named_poses import named_poses_deg
+        self._named_poses = named_poses_deg(config)
 
         robot = create_robot(system["active_robot"], config.get("gripper_name", ""))
         attach_pinocchio(robot)
@@ -1041,6 +1044,11 @@ class DryRunRobotClient(RobotClient):
         d = self._defaults
         return {"speed": float(d.speed), "blend": float(d.blend), "profile": d.profile, "ik_solver": d.ik_solver,
                 "completion_policy": d.completion_policy}
+
+    def get_named_poses(self) -> dict:
+        """As the robot's (2026-11-30): its named poses from the robot XML, {name: [deg, one per joint]}.
+        move_to_named_pose() is the live client's: this table + this client's move_joints()."""
+        return {k: list(v) for k, v in self._named_poses.items()}
 
     def wait(self, predicate: Callable[[dict], bool], timeout: float | None = None, what: str = 'wait') -> None:
         del timeout

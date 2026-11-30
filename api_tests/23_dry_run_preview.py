@@ -68,12 +68,19 @@ def save_preview(path, preview):
 
 
 
+def _at(d1=0.0, d2=0.0):
+    """START_POSE_DEG with J1 / J2 offset (deg). The examples were absolute angles around a start pose at J1 90 / J5 -30
+    until 2026-11-30; from the new start (J1 0 / J5 -40) they would have swept J1 ~90 deg — so they are offsets now."""
+    q = [float(v) for v in START_POSE_DEG]
+    q[0] += d1
+    q[1] += d2
+    return q
+
+
 def _mixed(robot):
     robot.set_profile("toppra")
-    robot.move_joints(92.0, -105.0, 165.0, 0.0, -30.0, 180.0,
-                      speed=10.0, blend=2.0, blend_mode="zone")
-    robot.move_joints(92.0, -103.0, 165.0, 0.0, -30.0, 180.0,
-                      speed=10.0, blend=0.0, blend_mode="zone")
+    robot.move_joints(*_at(2.0), speed=10.0, blend=2.0, blend_mode="zone")
+    robot.move_joints(*_at(2.0, 2.0), speed=10.0, blend=0.0, blend_mode="zone")
     robot.gripper_close()
     robot.move_linear_rel_world(0.001, 0.0, 0.0, speed=5.0, samples=4)
 
@@ -93,12 +100,7 @@ def _j1_trapezoid(robot):
         blend=0.0,
     )
 
-JOINT_SQUARE_TARGETS = (
-    [94.0, -105.0, 165.0, 0.0, -30.0, 180.0],
-    [94.0, -101.0, 165.0, 0.0, -30.0, 180.0],
-    [90.0, -101.0, 165.0, 0.0, -30.0, 180.0],
-    [90.0, -105.0, 165.0, 0.0, -30.0, 180.0],
-)
+JOINT_SQUARE_TARGETS = (_at(4.0), _at(4.0, 4.0), _at(0.0, 4.0), _at())   # a 4 deg J1 / J2 square, back to the start
 
 COMPARE_PROFILES = ("trapezoid", "quintic", "s_curve", "toppra", "ruckig")
 
@@ -177,14 +179,11 @@ def _timeline_demo(robot):
     robot.set_profile("trapezoid")
     robot.set_joint_speed(12.0)
     robot.set_digital_output(2, True)
-    robot.move_joints(94.0, -105.0, 165.0, 0.0, -30.0, 180.0,
-                      speed=12.0, blend=0.0)
-    robot.move_joints(98.0, -102.0, 165.0, 0.0, -30.0, 180.0,
-                      speed=12.0, blend=0.0)
+    robot.move_joints(*_at(4.0), speed=12.0, blend=0.0)
+    robot.move_joints(*_at(8.0, 3.0), speed=12.0, blend=0.0)
     robot.delay(0.75)
     robot.gripper_close()
-    robot.move_joints(90.0, -105.0, 165.0, 0.0, -30.0, 180.0,
-                      speed=12.0, blend=0.0)
+    robot.move_joints(*_at(), speed=12.0, blend=0.0)
 
 
 EXAMPLES = {

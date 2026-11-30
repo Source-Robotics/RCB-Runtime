@@ -4313,6 +4313,70 @@ class RobotClient:
             angles_deg = tuple(angles_deg[0])
         return self._queued("move_joints", [float(a) for a in angles_deg], timeout, options)
 
+    def move_to_named_pose(self, name: str, timeout: float | None = None, **options: Any) -> str:
+        """Move every joint to one of the robot's named poses, in joint space.
+
+        Reads the pose's joint angles from the robot with `get_named_poses()`,
+        then moves there exactly like `move_joints()`: all joints start and arrive
+        together. A PAR6 has `"standby"`, where it waits and where homing ends,
+        `"park"`, where it rests when switched off, `"dh_reference"` and
+        `"master"`, the pose its calibration screws pin.
+
+        Args:
+            name: The pose's name, as `get_named_poses()` lists it.
+            timeout: Seconds to wait for the move to finish, in sync mode only;
+                `None` (the default) waits as long as the move takes.
+            **options: Settings for this move only, overriding the defaults:
+                `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
+                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
+                `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
+                `singularity_strategy`, `samples` and `dry_run`. A setting left out
+                takes its default. `ik_solver`, `singularity_strategy` and `samples`
+                have no effect on a joint move. See Per-move settings.
+
+        Returns:
+            The command id. The call returns once the robot has accepted the move;
+            call `wait_idle()` to wait until it has finished. In sync mode the call
+            returns when the move has finished.
+
+        Raises:
+            CommandRejected: The robot refused the move, for example outside EXEC
+                mode, before homing or with an invalid argument. In sync mode also
+                when the move fails after it was accepted. Also when the robot's
+                software is older than this command (no `get_named_poses`).
+            RobotTimeout: The robot did not answer within 5 s. In sync mode also
+                when the move did not finish within `timeout`.
+            RobotConnectionError: The client is not connected.
+            ValueError: The robot has no pose of that name. Nothing moves.
+
+        Errors:
+            JOINT_LIMIT: A joint of the pose is outside its joint's limits.
+            ZONE_LIMIT: The path would enter a safety zone.
+            ZONE_CHECK_UNAVAILABLE: Safety zones are active, but the robot model
+                to check them is missing.
+            SELF_COLLISION: The path would bring two parts of the arm too close.
+            DURATION_INFEASIBLE: `duration` is shorter than the limits allow.
+            INVALID_DURATION: `duration` is not a finite number of seconds above 0.
+            TOPPRA_UNAVAILABLE: `profile="toppra"`, but that planner is missing.
+            TOPPRA_INFEASIBLE: `profile="toppra"` found no timing within the
+                limits.
+            ACCEL_LIMIT_VIOLATION: The planned motion would exceed an
+                acceleration limit.
+            VELOCITY_LIMIT_VIOLATION: The planned motion would exceed a joint's
+                speed limit.
+
+        See also:
+            `get_named_poses()`, `move_joints()`
+
+        Examples:
+            >>> robot.move_to_named_pose("standby", speed=20)
+            >>> robot.wait_idle()
+        """
+        poses = self.get_named_poses()
+        if name not in poses:
+            raise ValueError(f"no named pose {name!r}: this robot has {', '.join(poses) or 'none'}")
+        return self.move_joints(*poses[name], timeout=timeout, **options)
+
     def move_pose(self, x: float, y: float, z: float, rx: float, ry: float, rz: float, timeout: float | None = None, *, angle_unit: str = "rad", **options: Any) -> str:
         """Move the tool to a pose, with the joints moving in joint space.
 
@@ -7105,6 +7169,34 @@ class RobotClient:
             100.0
         """
         return self._immediate("get_motion_settings")
+
+    def get_named_poses(self) -> dict:
+        """Read the robot's named poses: joint angles it can be sent to by name.
+
+        The robot's configuration names them. A PAR6 has `"standby"`, where it
+        waits and where homing ends, `"park"`, where it rests when switched off
+        (folded, so the arm settles onto its stops), `"dh_reference"`, the pose of
+        the robot's kinematic model and figures, and `"master"`, the pose its
+        calibration screws pin. They are listed in that order, then any other
+        name. Nothing moves.
+
+        Returns:
+            A dict from each pose's name to its joint angles in degrees, J1 first:
+            a list with one angle per joint.
+
+        Raises:
+            CommandRejected: The robot's software is older than this command.
+            RobotTimeout: The robot did not answer within 5 s.
+            RobotConnectionError: The client is not connected.
+
+        See also:
+            `move_to_named_pose()`
+
+        Examples:
+            >>> robot.get_named_poses()["standby"]
+            [0.0, -105.0, 165.0, 0.0, -40.0, 180.0]
+        """
+        return self._immediate("get_named_poses")
 
     def set_log_level(self, name: str, level: str) -> Any:
         """Set the level of one of the robot's loggers, without a restart.

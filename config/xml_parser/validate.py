@@ -206,6 +206,31 @@ def _check_soft_limits(cfg: dict, jn: int, lim_neg: np.ndarray | None, lim_pos: 
                 )
 
 
+def _check_named_poses(cfg: dict, jn: int, issues: list[str]) -> None:
+    """Every named pose (robotics/named_poses.py: <poses>, <park_pose>, the calibration screws) inside the soft limits
+    (2026-11-30): a move to a pose outside them is refused (JOINT_LIMIT), so move_to_named_pose could never reach it."""
+    from robotics.named_poses import named_poses_rad
+    soft_neg = _cfg_array(cfg, "software_joint_limit_negative")
+    soft_pos = _cfg_array(cfg, "software_joint_limit_positive")
+    if soft_neg is None or soft_pos is None or len(soft_neg) != jn or len(soft_pos) != jn:
+        return
+    try:
+        poses = named_poses_rad(cfg)
+    except (KeyError, TypeError, ValueError):
+        return
+    for name, q in poses.items():
+        if len(q) != jn:
+            continue
+        # a joint whose soft limits are themselves broken (missing, or negative >= positive) is skipped: its ERROR /
+        # WARNING above already says so, and every pose would read "outside" it
+        out = [i + 1 for i in range(jn) if not np.isnan(soft_neg[i]) and not np.isnan(soft_pos[i])
+               and soft_neg[i] < soft_pos[i] and not (soft_neg[i] <= q[i] <= soft_pos[i])]
+        if out:
+            issues.append(
+                f"[WARNING] named pose {name!r}: joint(s) {out} outside the software limits — a move to it is refused"
+            )
+
+
 def _check_loop_timing(cfg: dict, issues: list[str]) -> None:
     """RTI_loop_time must exist and look like a loop period."""
     dt = cfg.get("delta_t")
@@ -282,6 +307,7 @@ def validate_robot_config(cfg: dict) -> tuple[bool, list[str]]:
     _check_drive_speed_cap(cfg, issues)
     lim_neg, lim_pos = _check_hard_limits(cfg, jn, issues)
     _check_soft_limits(cfg, jn, lim_neg, lim_pos, issues)
+    _check_named_poses(cfg, jn, issues)
     _check_loop_timing(cfg, issues)
     _check_gripper(cfg, issues)
     return _log_issues(issues), issues

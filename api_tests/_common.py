@@ -24,16 +24,21 @@ _profile_changed = False
 # reproducible — the same command gives different results from different poses, which
 # has silently invalidated predictions more than once. Always begin from here.
 #
-# Properties (measured):
-#   TCP           : x=0mm, y=203mm, z=299mm  (x=0, so +/-X is a clean lateral line)
-#   Jacobian cond : ~33  (well conditioned; nowhere near the 1000 warn threshold)
-#   joint margins : >= 34.8 deg from the nearest limit (tightest is J2)
+# Since 2026-11-30 it IS the robot's standby pose (robots/PAR6.xml <pose name="standby">, where homing ends; the user:
+# "switch to standby", TODO/named_poses_plan.md; dummy_test_scripts/test_named_poses.py checks the two agree). It was
+# [90, -105, 165, 0, -30, 180]: J1 now 0 (the arm faces +X, so +X is radial and +/-Y the lateral line), J5 -40.
 #
-# It also reaches the wrist singularity cleanly by moving J5 alone:
+# Properties (computed on the model, 2026-11-30):
+#   TCP           : x=244mm, y=0mm, z=216mm with the MSG gripper (Flange: 198 / 0 / 291) — y=0, so +/-Y is a clean
+#                   lateral line
+#   Jacobian cond : ~26  (well conditioned; nowhere near the 1000 warn threshold)
+#   joint margins : >= 31 deg from the nearest soft limit (tightest is J2); J5 56 deg from its limit, 40 from 0
+#
+# It also reaches the wrist singularity cleanly by moving J5 alone (J1 does not change these):
 #   J5 =  2.0 deg -> condition  ~474   (approaching)
 #   J5 =  0.5 deg -> condition ~1896   (near-singular; matches TODO/singularity.md §3.6)
 #   J5 =  0.0 deg -> condition ~1e17   (EXACT singularity: J4/J6 coaxial)
-START_POSE_DEG = [90.0, -105.0, 165.0, 0.0, -30.0, 180.0]
+START_POSE_DEG = [0.0, -105.0, 165.0, 0.0, -40.0, 180.0]
 
 
 def parser(description):

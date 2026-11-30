@@ -170,7 +170,7 @@ def main():
                         "splice of 100 commands into the move already running.")
     p.add_argument("--arc-deg", type=float, default=25.0,
                    help="radius of the J0/J1 arc in degrees (--stream). Sized to stay well "
-                        "inside the joint limits from START_POSE (J0 65..115, J1 -105..-55).")
+                        "inside the joint limits from START_POSE (J0 -25..25, J1 -105..-55).")
     p.add_argument("--no-splice", action="store_true",
                    help="baseline: same path, same gaps, blending OFF — every waypoint "
                         "runs to a full stop. Run this first to feel the difference.")
@@ -244,14 +244,15 @@ def main():
         send = lambda wp: robot.move_joints(wp, **kw)
     elif args.cartesian:
         s = args.leg_mm / 1000.0
-        # world-frame relative legs in the XZ plane: sweep +X, step +Z, sweep -X, ...
-        legs = [((s if i % 2 == 0 else -s), 0.0, s * 0.2) for i in range(args.legs)]
+        # world-frame relative legs in the YZ plane, across the arm (the start pose faces +X since 2026-11-30; this was
+        # the XZ plane with J1 at 90, and +X now runs radially out of reach): sweep -Y, step +Z, sweep +Y, ...
+        legs = [(0.0, (-s if i % 2 == 0 else s), s * 0.2) for i in range(args.legs)]
         print(f"\nStreaming {len(legs)} CARTESIAN legs ({args.leg_mm:.0f}mm), one every "
               f"{args.gap:.2f}s — {mode}")
         print("  Cartesian speed is capped at 20% by the planner, so these moves are LONG "
               "(~3s each) — hence the bigger --gap.")
         for i, leg in enumerate(legs):
-            print(f"  [{i + 1}] dx={leg[0] * 1000:+.0f}mm dz={leg[2] * 1000:+.0f}mm")
+            print(f"  [{i + 1}] dy={leg[1] * 1000:+.0f}mm dz={leg[2] * 1000:+.0f}mm")
         send = lambda leg: robot.move_linear_rel_world(leg[0], leg[1], leg[2],
                                                        samples=args.samples, **kw)
     else:
