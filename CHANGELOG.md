@@ -27,6 +27,15 @@ What changed in each version of the RCB runtime. The newest version is at the to
   from the robot XML: a new `<poses>` block, `<park_pose>` and the joints' `<calibration_screw_rad>`; the validator
   warns about a pose outside the soft limits. The dashboard's top row has a **Go to** for them (it asks first and moves
   at 20 % of the joint speed limits).
+- `start_drive_capture(drive, signals, divider, trigger, level, pretrigger, timeout)` and `get_drive_capture()`: one
+  recording inside a drive at its control loop's rate (6250 Hz on a joint's drive, 1024 samples) of any three of its
+  signals — currents and their setpoint, the voltages applied, speed, position error and more — started now or by a
+  signal rising or falling through a level. The robot sets it up and reads it out paced between its status requests,
+  so its control loop does not slow down (about 4 s to read back). It moves nothing and works in any mode; while it
+  runs, that drive does not record its own faults.
+- `api_tests/83_current_loop.py`: one joint's current loop measured on the arm, with the arm disabled — a step of
+  d-axis current (no torque) recorded inside the drive at several loop bandwidths: rise time, overshoot, ringing, and
+  the resistance, inductance and loop delay as the drive sees them.
 
 ### Changed
 
@@ -42,6 +51,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
   J5 −96 / 91 (−99.12 / 91.67), J6 −10 / 370 (−48.70 / 409.09). The hard limits are the measured mechanical stops
   (J3 + and J5 unchanged, J6 5° beyond its soft range). A move, jog or stream to a pose outside the new soft limits is
   refused (`JOINT_LIMIT`), and a joint left outside them can only move back in.
+- `set_pid_gains()`: a changed `KPIQ` or `KIIQ` now goes to both of the drive's current loops (the torque current's
+  and the d-axis one). Before, only the torque current's loop got it; the other ran on the gains saved in the drive.
+  What the robot sends at its start is unchanged.
 
 ### Fixed
 

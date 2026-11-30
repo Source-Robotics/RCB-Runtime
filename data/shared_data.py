@@ -863,6 +863,10 @@ def setup(joints: int = 6, force_reinit: bool = False):
                         ("drive_params_read", 5), ("drive_params_time", joint_num + 1),
                         # a drive's own recording of its fault (utility/drive_capture.py, 2026-11-17)
                         ("drive_capture", 3 * 1024), ("drive_capture_meta", 12),
+                        # one capture ON DEMAND (utility/drive_capture.py request(), 2026-11-30: loop tuning): the
+                        # samples as the drive sent them, and [seq, state, request, node, count, trigger index, divider,
+                        # loop rate Hz, signal ids A / B / C, trigger, level, pre-trigger, lost, Unix time it ended]
+                        ("drive_scope", 3 * 1024), ("drive_scope_meta", 16),
                         # the gripper drive's tool id against the gripper XML's (utility/drive_checks.py, 2026-11-17):
                         # [the drive's (-1 not known), the XML's (-1 none declared), TOOL_STATES code]
                         ("gripper_tool", 3),

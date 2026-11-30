@@ -771,6 +771,7 @@ RTI_ANSWER_CODES = {
     "play_sound": ("RTI_REFUSED",),
     "play_tune": ("RTI_REFUSED",),
     "read_drive_parameters": ("RTI_REFUSED",),
+    "start_drive_capture": ("RTI_REFUSED",),
     "reload_filters": ("RTI_REFUSED",),
     "reload_recipes": ("RTI_REFUSED",),
     "reload_zones": ("RTI_REFUSED",),
@@ -1526,6 +1527,73 @@ def _handle_get_drive_parameters(args, cid, conn):
         "read": {"state": _DRIVE_READ_STATES.get(int(prog[0]), "idle"), "done": int(prog[1]), "total": int(prog[2]),
                  "drive": label_of.get(reading) if reading >= 0 else None},
         "drives": drives}})
+
+
+_drive_capture_seq = [0]        # the number given to each on-demand drive capture (start_drive_capture)
+
+
+def _handle_start_drive_capture(args, cid, conn):
+    """start_drive_capture drive [signals, divider, trigger, level, pretrigger, timeout_s] — ONE capture inside a
+    drive, at its control loop's rate (utility/drive_capture.py request(); 2026-11-30, TODO/gains_tuning_plan.md T0):
+    three signals (SIGNAL_TABLE names; the first is the trigger's channel), control loops per sample, the trigger
+    ("now", or "rising" / "falling" through `level`, in the first signal's raw int16 units), samples kept from before
+    it, and how long to wait for the trigger. RTI sets it up and reads it out paced in the poll slot (the frames per
+    tick unchanged; ~4 s for 1024 samples); get_drive_capture reports the state and the samples. That drive's own
+    fault capture is off meanwhile. Open to every client, any mode; moves nothing. -> {request}."""
+    from utility.drive_capture import LENGTH, SIGNAL_TABLE, TRIGGER_NAMES
+    cmd = "start_drive_capture"
+    if not 1 <= len(args) <= 7:
+        return _bad_args(cid, conn, cmd, f"{cmd} takes a drive and up to six settings, got {len(args)} argument(s)")
+    signals = args[1] if len(args) > 1 and args[1] is not None else ["iq_setpoint", "iq", "velocity_16"]
+    divider = args[2] if len(args) > 2 and args[2] is not None else 1
+    trigger = args[3] if len(args) > 3 and args[3] is not None else "now"
+    level = args[4] if len(args) > 4 and args[4] is not None else 0
+    pretrigger = args[5] if len(args) > 5 and args[5] is not None else 0
+    timeout_s = args[6] if len(args) > 6 and args[6] is not None else 10.0
+
+    def whole(v, lo, hi):
+        return not isinstance(v, bool) and isinstance(v, int) and lo <= v <= hi
+
+    try:
+        node = _arg_drive(args[0])
+    except ValueError as e:
+        return _bad_args(cid, conn, cmd, f"{cmd}: {args[0]!r} — expected {e}")
+    if (not isinstance(signals, (list, tuple)) or len(signals) != 3
+            or not all(isinstance(x, str) and x in SIGNAL_TABLE for x in signals)):
+        return _bad_args(cid, conn, cmd, f"{cmd}: signals {signals!r} — expected three of {', '.join(SIGNAL_TABLE)}")
+    if not whole(divider, 1, 65535):
+        return _bad_args(cid, conn, cmd, f"{cmd}: divider {divider!r} — expected a whole number 1..65535")
+    if not isinstance(trigger, str) or trigger not in TRIGGER_NAMES:
+        return _bad_args(cid, conn, cmd, f"{cmd}: trigger {trigger!r} — expected one of {', '.join(TRIGGER_NAMES)}")
+    if not whole(level, -32768, 32767):
+        return _bad_args(cid, conn, cmd, f"{cmd}: level {level!r} — expected a whole number -32768..32767")
+    if not whole(pretrigger, 0, LENGTH - 1):
+        return _bad_args(cid, conn, cmd, f"{cmd}: pretrigger {pretrigger!r} — expected a whole number 0..{LENGTH - 1}")
+    if (isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s != timeout_s
+            or not 0.1 <= timeout_s <= 120.0):
+        return _bad_args(cid, conn, cmd, f"{cmd}: timeout {timeout_s!r} — expected 0.1..120 seconds")
+    _drive_capture_seq[0] = (_drive_capture_seq[0] % 1_000_000) + 1
+    req = _drive_capture_seq[0]
+    ids = [SIGNAL_TABLE[x][0] for x in signals]
+    _answered(conn, cid, _fmt_command(cmd, args),
+              f"drive_capture:{node}:{ids[0]}:{ids[1]}:{ids[2]}:{divider}:{TRIGGER_NAMES[trigger]}:{level}:"
+              f"{pretrigger}:{int(round(timeout_s * 1000))}:{req}", data={"request": req})
+
+
+def _handle_get_drive_capture(args, cid, conn):
+    """get_drive_capture — the on-demand capture as RTI published it (shared memory; utility/drive_capture.py
+    scope_report): its state (idle / arming / waiting / reading / done / timeout / failed), the request's number, the
+    drive, and — when it is done — the three channels in their units with each sample's time (0 at the trigger). Open
+    to every client; moves nothing (2026-11-30)."""
+    from utility.drive_capture import scope_report
+    if args:
+        return _bad_args(cid, conn, "get_drive_capture", f"get_drive_capture takes no argument, got {len(args)}")
+    rep = scope_report(shared_data.rti["drive_scope"], shared_data.rti["drive_scope_meta"])
+    label_of = {node: label for label, node in _drive_nodes()}
+    rep["drive"] = label_of.get(rep.pop("node"), None) if rep["state"] != "idle" else None
+    ended = rep.pop("ended")
+    rep["ended_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ended)) if ended > 0 else None
+    reply(conn, {"id": cid, "status": "ok", "data": rep})
 
 
 def _arg_number_value(number, value):
@@ -3283,6 +3351,8 @@ IMMEDIATE_HANDLERS = {
     "get_hardware":     _handle_get_hardware,          # the first-run check's data (2026-10-18)
     "read_drive_parameters": _handle_read_drive_parameters,   # every drive's parameters (2026-11-16)
     "get_drive_parameters": _handle_get_drive_parameters,
+    "start_drive_capture": _handle_start_drive_capture,       # one capture inside a drive, on demand (2026-11-30)
+    "get_drive_capture": _handle_get_drive_capture,
     "write_drive_parameter": _handle_write_drive_parameter,
     "save_drive_config":    _handle_save_drive_config,
     "save_drive_parameter_to_xml": _handle_save_drive_parameter_to_xml,

@@ -79,6 +79,9 @@ ALWAYS_OPEN = frozenset({
     "get_named_poses",
     # Every drive's parameters (2026-11-16): a read, paced in RTI's poll slot — moves nothing, changes nothing.
     "read_drive_parameters", "get_drive_parameters",
+    # One capture inside a drive, on demand (2026-11-30, loop tuning): its recorder set up and read out, paced in RTI's
+    # poll slot — moves nothing, changes no setting that acts on the motor.
+    "start_drive_capture", "get_drive_capture",
     # "Which arm is this?" (2026-11-17): a short tune through one motor — moves nothing.
     "identify_arm",
     # make-it-safer — anyone, always, no exceptions
@@ -168,6 +171,8 @@ COMMAND_RULES = {
     "get_hardware":      (IMMEDIATE, None, None, False),   # utility/hardware_report.py (2026-10-18)
     "read_drive_parameters": (IMMEDIATE, None, None, False),   # utility/drive_params.py (2026-11-16)
     "get_drive_parameters": (IMMEDIATE, None, None, False),
+    "start_drive_capture": (IMMEDIATE, None, None, False),     # utility/drive_capture.py request() (2026-11-30)
+    "get_drive_capture":   (IMMEDIATE, None, None, False),
     # Writing them (2026-11-16, the user's decisions): a drive-only value into the drive's RAM, and the drive's whole
     # working config into its flash — only with the arm DISABLED; an RTI-sent value into the robot / gripper XML (the
     # next start uses it; set_pid_gains applies it live) — any mode. Owned: they change the robot.

@@ -6559,6 +6559,157 @@ class RobotClient:
         """
         return self._immediate("get_drive_parameters", [] if drive is None else [drive])
 
+    def start_drive_capture(self, drive: int, signals: Sequence[str] = ("iq_setpoint", "iq", "velocity_16"),
+                            divider: int = 1, trigger: str = "now", level: int = 0, pretrigger: int = 0,
+                            timeout: float = 10.0, wait_armed: bool = True) -> int:
+        """Start one recording inside a drive, at its control loop's rate.
+
+        A drive can record three of its internal signals in its own control loop
+        (6250 times a second on a joint's drive), 1024 samples: what a step in
+        current, speed or position really does, far finer than the robot's 4 ms
+        tick shows. The robot sets the recording up and reads it out paced between
+        its regular status requests, so its control loop does not slow down;
+        reading 1024 samples back takes about 4 s. Read the result with
+        `get_drive_capture()`. It moves nothing and works in any mode. Only one
+        such capture runs at a time, and while it does, that drive does not record
+        its own faults.
+
+        Args:
+            drive: The drive: 1 to the number of joints for a joint, one more for
+                a CAN gripper.
+            signals: Three signals, the first is also the trigger's:
+                `"iq"` and `"id"` (the measured q and d currents, mA),
+                `"iq_setpoint"` (the current asked for, mA),
+                `"iq_setpoint_loop"` (the same without the anti-cogging part, mA),
+                `"cogging_ff"` (the anti-cogging part, mA),
+                `"velocity"` (ticks/s, at most ±32767) and `"velocity_16"`
+                (ticks/s in steps of 16, for higher speeds),
+                `"position"` (ticks) and `"position_error"` (setpoint minus
+                position, ticks),
+                `"uq_mV"` (the q voltage asked for), `"uq_applied"` and
+                `"ud_applied"` (the q and d voltages applied, mV),
+                `"vbus_10mV"` (the supply voltage, mV),
+                `"electrical_angle"` and `"encoder"` (0 to 16383 counts),
+                `"sense1"` and `"sense2"` (the two current sensors, ADC counts)
+                and `"loop_time_us"` (the control loop's run time, microseconds).
+            divider: Control loops per sample, 1 to 65535: 1 records 0.16 s at
+                6250 Hz, 4 records 0.66 s at 1562 Hz.
+            trigger: `"now"` records from now. `"rising"` or `"falling"` waits
+                until the first signal passes `level` in that direction.
+            level: The trigger's level, a whole number in the first signal's own
+                counts: mA, ticks/s, ticks, mV; for `"velocity_16"` ticks/s
+                divided by 16, for `"vbus_10mV"` mV divided by 10.
+            pretrigger: Samples kept from before the trigger, 0 to 1023.
+            timeout: Seconds to wait for the trigger once the drive is armed,
+                0.1 to 120; the recording's own time is added. Then the capture
+                ends as `"timeout"`.
+            wait_armed: Return only once the drive has the settings and waits for
+                its trigger, so the next call can be the step to record: about
+                0.1 s, or up to 5 s more while the robot reads every drive's
+                parameters (that read goes first). `False` returns as soon as
+                the robot has taken it.
+
+        Returns:
+            The capture's number: `get_drive_capture()` reports it as `request`.
+
+        Raises:
+            CommandRejected: The robot refused it: a wrong argument, or RTI refused
+                it or did not answer within 1 s (`Errors:`).
+            RobotTimeout: The robot did not answer within 5 s, or, with
+                `wait_armed`, the drive was not armed after 10 s.
+            RobotConnectionError: The client is not connected.
+
+        Errors:
+            BAD_ARGS: `drive` is not one of this robot's drives, `signals` is not
+                three of the names above, or a number is out of its range.
+            RTI_REFUSED: RTI refused it: a capture is already running, that
+                drive's own recording of a fault is still being read, or the
+                robot is in FLASHING. The message says why.
+            RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
+                responding. The command may still have taken effect.
+
+        See also:
+            `get_drive_capture()`, `read_drive_parameters()`
+
+        Examples:
+            >>> robot.start_drive_capture(1, ("iq_setpoint", "iq", "velocity_16"))
+            >>> capture = robot.get_drive_capture(wait=True)
+            >>> capture["state"], capture["count"]
+            ('done', 1024)
+        """
+        data = self._immediate("start_drive_capture", [drive, list(signals), divider, trigger, level, pretrigger,
+                                                       timeout])
+        request = int((data or {}).get("request", 0))
+        if wait_armed:
+            deadline = time.monotonic() + 10.0
+            while True:
+                c = self.get_drive_capture()
+                if c.get("request") == request and c.get("state") != "arming":
+                    break
+                if time.monotonic() > deadline:
+                    raise RobotTimeout("start_drive_capture: the drive was not armed after 10 s")
+                time.sleep(0.02)
+        return request
+
+    def get_drive_capture(self, wait: bool = False, timeout: float = 30.0) -> dict:
+        """Return the capture started with `start_drive_capture()`.
+
+        Nothing is recorded or read from the drive now: this returns what the
+        robot has published. It moves nothing.
+
+        Args:
+            wait: Wait until the capture has ended: done, given up, or failed.
+            timeout: Seconds to wait with `wait`. Add the capture's own `timeout`
+                and about 4 s for reading the samples back.
+
+        Returns:
+            A dict:
+            `state`: `"idle"` (none yet), `"arming"` (the settings are on their
+                way), `"waiting"` (armed: waiting for its trigger, or recording),
+                `"reading"` (the samples are being read back), `"done"`,
+                `"timeout"` (the trigger never came, or the drive did not
+                answer) or `"failed"` (the drive had no samples).
+            `request`: the capture's number, as `start_drive_capture()` returned.
+            `drive`: `"J1"` ... or `"gripper"`; `None` when idle.
+            `signals` and `units`: the three signals' names and units.
+            `divider`, `loop_rate_hz` and `sample_s` (seconds between samples).
+            `trigger`, `level`, `pretrigger`: as asked.
+            `count`: samples recorded; `trigger_index`: the trigger's sample, or
+                -1; `lost`: samples that did not arrive (each repeats the one
+                before).
+            `ended_utc`: when it ended, an ISO 8601 UTC time, or `None`.
+            `seq`: a counter that goes up each time a capture ends.
+            Only when `state` is `"done"`:
+            `channels`: three lists, one per signal, in its unit.
+            `time_s`: each sample's time in seconds, 0 at the trigger (at the
+                first sample when there was none).
+
+        Raises:
+            CommandRejected: The robot refused it: it takes no argument.
+            RobotTimeout: The robot did not answer within 5 s, or, with `wait`,
+                the capture had not ended after `timeout`.
+            RobotConnectionError: The client is not connected.
+
+        Errors:
+            BAD_ARGS: An argument was sent; the command takes none.
+
+        See also:
+            `start_drive_capture()`
+
+        Examples:
+            >>> capture = robot.get_drive_capture(wait=True)
+            >>> capture["signals"], capture["sample_s"]
+            (['iq_setpoint', 'iq', 'velocity_16'], 0.00016)
+        """
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            c = self._immediate("get_drive_capture")
+            if not wait or c.get("state") in ("idle", "done", "timeout", "failed"):
+                return c
+            if time.monotonic() > deadline:
+                raise RobotTimeout(f"get_drive_capture: the capture had not ended after {timeout:g} s")
+            time.sleep(0.1)
+
     def write_drive_parameter(self, drive: int, number: int, value: float) -> None:
         """Write one of a drive's own settings into the drive.
 

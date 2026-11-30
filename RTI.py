@@ -821,8 +821,11 @@ def main():
                            drive_param_catalogue())
     scheduled_state["params"] = param_read
     # A drive's own recording of its fault (utility/drive_capture.py, 2026-11-17): armed at start, read after a fault
+    # ... and ONE capture on demand (2026-11-30, drive_capture:..., the executor's start_drive_capture): loop tuning
     drive_capture = DriveCapture(shared_data.rti["drive_capture"], shared_data.rti["drive_capture_meta"],
-                                 shared_data.rti["node_error_bits"], range(joint_num + (1 if active_CAN_gripper else 0)))
+                                 shared_data.rti["node_error_bits"], range(joint_num + (1 if active_CAN_gripper else 0)),
+                                 scope_samples=shared_data.rti["drive_scope"],
+                                 scope_meta=shared_data.rti["drive_scope_meta"])
     scheduled_state["capture"] = drive_capture
     # Sound through the motors (utility/sound.py, 2026-11-17): system.xml <sound>; homing done, an error, identify,
     # programs' tones — each switched on / off
@@ -883,6 +886,19 @@ def main():
             _tool_state["key"] = key
             _apply_base_warnings()
     CAPTURE_ARM_TICK = 3100              # the drives' fault captures armed (utility/drive_capture.py)
+
+    def _send_current_gains_both_axes(nodes):
+        """The current gains in force to BOTH current loops of each joint in `nodes` (2026-11-30,
+        TODO/gains_tuning_plan.md T0): parameters 11 / 12 set the d and the q loop alike, where the config burst's
+        current-gains frame sets the q loop only — the d loop runs on whatever the drive has saved (it cannot even be
+        read back). Paced through the capture queue, one frame in a free poll slot: no burst grows.
+        Called ONLY when set_pid_gains CHANGES a joint's KPIQ / KIIQ (loop tuning: api_tests/83 measures the d loop
+        as the stand-in for the q loop). NOT at start or after a reconnect yet: that would replace every drive's
+        saved d-loop gains with the XML's at each start — a change of how the arm runs that waits for the tuned
+        gains (the plan's T8). Firmware 110."""
+        for i in nodes:
+            drive_capture.send_parameter(i, 11, float(motor_KPIQ[i]))
+            drive_capture.send_parameter(i, 12, float(motor_KIIQ[i]))
 
     SOUND_BOOT_TICK = 3200               # the boot chime: the robot is ready (after the drive checks at 3000)
     _sound_err_prev = [0.0]
@@ -1958,6 +1974,42 @@ def main():
         param_read.add(node, [number])
         log_handler.info("parameter %d of node %d written: %d (in its RAM; read back now)", number, node, value)
 
+    def _handle_drive_capture(cmd_msg, cmd_dict):
+        """drive_capture:<node>:<a>:<b>:<c>:<divider>:<trigger>:<level>:<pretrigger>:<timeout ms>:<request> — ONE
+        capture on demand inside drive <node> (utility/drive_capture.py request(); 2026-11-30, loop tuning): three
+        signal numbers (a is the trigger's channel), control loops per sample, trigger 1 now / 3 rising / 4 falling
+        through <level>, samples kept from before it; given up <timeout ms> + the recording's own time after now.
+        Paced in the poll slot like a parameter read; that drive's fault capture is off meanwhile. Any mode but a
+        maintenance one; moves nothing."""
+        from utility.drive_capture import LENGTH as _CAP_LEN, LOOP_RATES as _CAP_RATES
+        parts = cmd_msg.split(":")
+        try:
+            node, a, b, c, divider, trigger, level, pre, timeout_ms, req = (int(x) for x in parts[1:11])
+        except ValueError:
+            node = None
+        if node is None or len(parts) != 11:
+            _refused(log_handler, "drive_capture: %r is not <node>:<a>:<b>:<c>:<divider>:<trigger>:<level>:"
+                                  "<pretrigger>:<timeout ms>:<request>", cmd_msg)
+            return
+        if st.current_mode in MAINTENANCE_MODES:
+            _refused(log_handler, "drive_capture refused: %s", _MAINTENANCE_NO_CAN)
+            return
+        if node not in range(joint_num + (1 if active_CAN_gripper else 0)):
+            _refused(log_handler, "drive_capture refused: no drive %d here", node)
+            return
+        if (not all(0 <= x <= 18 for x in (a, b, c)) or not 1 <= divider <= 65535 or trigger not in (1, 3, 4)
+                or not -32768 <= level <= 32767 or not 0 <= pre < _CAP_LEN or not 0 < timeout_ms <= 120000):
+            _refused(log_handler, "drive_capture refused: a value is out of range in %r", cmd_msg)
+            return
+        rate = _CAP_RATES.get(getattr(Motor[node], "product_id", None) or 1, 6250.0)
+        ticks = int((timeout_ms / 1000.0 + _CAP_LEN * divider / rate) / delta_t) + 25
+        why = drive_capture.request(node, (a, b, c), divider, trigger, level, pre, ticks, req)
+        if why:
+            _refused(log_handler, "drive_capture refused: %s", why)
+            return
+        log_handler.info("drive capture on node %d: signals %d / %d / %d, every %d loop(s), trigger %d at %d, %d "
+                         "samples before it (request %d)", node, a, b, c, divider, trigger, level, pre, req)
+
     def _handle_gripper_change(cmd_msg, cmd_dict):
         """gripper_change:1 | gripper_change:0 — the Change-gripper mode (TODO/live_gripper_swap_plan.md P1, 2026-11-17,
         user: the arm disabled and holding while the gripper is swapped).
@@ -2561,6 +2613,7 @@ def main():
             return
         _joint = int(cmd_dict.get("joint", -1))
         if 0 <= _joint < joint_num:
+            _iq_before = (float(motor_KPIQ[_joint]), float(motor_KIIQ[_joint]))
             if "KPP"     in cmd_dict: motor_KPP[_joint]            = float(cmd_dict["KPP"])
             if "KPV"     in cmd_dict: motor_KPV[_joint]            = float(cmd_dict["KPV"])
             if "KIV"     in cmd_dict: motor_KIV[_joint]            = float(cmd_dict["KIV"])
@@ -2573,6 +2626,8 @@ def main():
             if "vlim"    in cmd_dict: motor_voltage_limit[_joint]  = read_XML2.clamp_voltage_limit(
                                                                          cmd_dict["vlim"])
             _reload_motor_config(num_repeats=2, motor_index=_joint)
+            if (float(motor_KPIQ[_joint]), float(motor_KIIQ[_joint])) != _iq_before:
+                _send_current_gains_both_axes((_joint,))     # changed current gains go to the d loop too (11 / 12)
         elif _joint == joint_num and active_CAN_gripper:
             if "KPP"     in cmd_dict: st.gripper_KPP            = float(cmd_dict["KPP"])
             if "KPV"     in cmd_dict: st.gripper_KPV            = float(cmd_dict["KPV"])
@@ -3123,6 +3178,7 @@ def main():
         "sound":             _handle_sound,
         "sound_set":         _handle_sound_set,
         "write_param":       _handle_write_param,
+        "drive_capture":     _handle_drive_capture,          # one capture on demand (2026-11-30, loop tuning)
         "save_drive":        _handle_save_drive,
         "tool_id":           _handle_tool_id,
         "gripper_change":    _handle_gripper_change,
