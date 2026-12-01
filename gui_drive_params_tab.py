@@ -17,8 +17,8 @@ from __future__ import annotations
 import math
 import time
 
-from utility.drive_params import (ASKED, NO_ANSWER, NOT_READ, PID_KEYS, READ, SLOTS, UNKNOWN, XML_KEYS, catalogue, fmt,
-                                  grouped, kind)
+from utility.drive_params import (ASKED, JOINTS_ONLY, NO_ANSWER, NOT_READ, PID_KEYS, READ, SLOTS, UNKNOWN, XML_KEYS,
+                                  catalogue, fmt, grouped, kind)
 
 AUTO_KEY = "rcb.driveParams.autoRead"           # the browser's localStorage key of the auto-read switch
 
@@ -38,7 +38,7 @@ def drives(joint_num: int, has_gripper: bool) -> list:
 def xml_value(xml_cfg: dict, number: int, node: int, joint_num: int):
     """The robot / gripper XML's value of a parameter RTI sends (XML_KEYS), or None."""
     key = XML_KEYS.get(number)
-    if key is None or not xml_cfg:
+    if key is None or not xml_cfg or (node >= joint_num and number in JOINTS_ONLY):
         return None
     try:
         if node < joint_num:
@@ -87,8 +87,8 @@ def ages(times, cols, now=None) -> str:
 def editor_actions(number: int, node: int, joint_num: int, enabled: bool) -> dict:
     """Which of the editor's buttons a parameter / drive gets, and why some are off: {"live", "xml", "write", "save",
     "hint"}. RTI-sent: live (joints only: set_pid_gains has no gripper) + xml; drive-only: write (arm disabled);
-    save (arm disabled) for every drive."""
-    k = kind(number)
+    save (arm disabled) for every drive. The JOINTS_ONLY values (the speed estimate) are drive-only on the gripper."""
+    k = kind(number, gripper=node >= joint_num)
     out = {"live": k == "rti" and node < joint_num, "xml": k == "rti", "write": k == "drive" and not enabled,
            "save": not enabled, "hint": ""}
     if k == "rti":
@@ -162,7 +162,8 @@ def add_drive_params_tab(shared_data, joint_num: int, has_gripper: bool, xml_cfg
         acts = editor_actions(int(number), node, joint_num, enabled)
         now = current(node, int(number))
         e_now.set_text(f"now: {fmt(int(number), now) if now is not None else 'not read'}")
-        for b, on in ((b_live, acts["live"]), (b_xml, acts["xml"]), (b_write, kind(int(number)) == "drive")):
+        for b, on in ((b_live, acts["live"]), (b_xml, acts["xml"]),
+                      (b_write, kind(int(number), gripper=node >= joint_num) == "drive")):
             b.set_visibility(on)
         b_write.set_enabled(acts["write"])
         b_save.set_enabled(acts["save"])

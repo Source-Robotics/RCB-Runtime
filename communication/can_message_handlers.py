@@ -129,8 +129,13 @@ def handle_motor_reconnect(
     gripper_KPV=None, gripper_KIV=None,
     gripper_KPP=None,
     limits_in_force=None,
+    motor_speed_estimate_hz=None,
 ):
     """Reload motor/gripper config when a CAN node recovers after being stale.
+
+    motor_speed_estimate_hz (2026-12-01, TODO/gains_tuning_plan.md T8): the speed estimate in force per joint (Hz, NaN
+    = not sent). A rebooted drive is back at its own estimate: it is sent BEFORE the gains, and the current gains go to
+    both current loops after them (_reload_motor).
 
     limits_in_force (2026-11-18, TODO/review_2026-11-18.md B2): {node: (velocity limit, current limit)} — the last
     limits RTI SENT that node (RTI.py records every Send_Limits). The reload re-sends those, not the robot XML's: a
@@ -178,7 +183,7 @@ def handle_motor_reconnect(
                     vel[i], cur[i] = sent
                 _reload_motor(i, shared_data, Motor, joint_num, motor_watchdog_rate, vel,
                               cur, motor_KPP, motor_KP, motor_KD, motor_KPIQ, motor_KIIQ, motor_KPV,
-                              motor_KIV, motor_voltage_limit)
+                              motor_KIV, motor_voltage_limit, motor_speed_estimate_hz)
             else:
                 g_vel, g_cur = gripper_velocity_limit, gripper_Ilim
                 sent = (limits_in_force or {}).get(i)
@@ -206,6 +211,40 @@ def send_brake_on_idle(Motor, nodes):
 
 
 BRAKE_SENDS = 3
+
+
+# The drive's speed estimate and both of its current loops (2026-12-01, TODO/gains_tuning_plan.md T8; firmware 110).
+# Parameter 51 = the speed estimate's bandwidth (Hz; the drive's RAM). 11 / 12 = the current loop's Kp / Ki on BOTH
+# axes — the config burst's current-gains frame (Send_Current_Gains) sets the torque (q) axis only; the d axis, which
+# holds the d current at 0 against the motor's own coupling at speed, otherwise runs on whatever the drive saved
+# (it cannot be read back).
+PARAM_SPEED_ESTIMATE = 51
+PARAM_CURRENT_KP, PARAM_CURRENT_KI = 11, 12
+
+
+def send_speed_estimates(Motor, nodes, speed_estimate_hz):
+    """The speed estimate (parameter 51) to each joint in `nodes` that has one (`speed_estimate_hz[i]`; NaN / None = not
+    sent, the drive keeps its own). Sent BEFORE the joint's gains wherever both go — start, reconnect, set_pid_gains:
+    a fast current loop on the drive's default estimate oscillates (J5 on the arm, 2026-11-30). One frame each, no
+    answer: the start-up drive check reads it back. -> how many were sent."""
+    sent = 0
+    if speed_estimate_hz is None:
+        return sent
+    for i in nodes:
+        v = speed_estimate_hz[i]
+        if v is None or not math.isfinite(float(v)):
+            continue
+        Motor[i].Send_Parameter(PARAM_SPEED_ESTIMATE, int(v))
+        sent += 1
+    return sent
+
+
+def send_current_gains_both_axes(Motor, nodes, KPIQ, KIIQ):
+    """The current gains in force to BOTH current loops of each joint in `nodes` (parameters 11 / 12, two frames per
+    joint, no answer: the start-up drive check reads them back)."""
+    for i in nodes:
+        Motor[i].Send_Parameter(PARAM_CURRENT_KP, float(KPIQ[i]))
+        Motor[i].Send_Parameter(PARAM_CURRENT_KI, float(KIIQ[i]))
 
 
 # The drives' identity for recognising the arm (2026-11-16, robotics/homing_arms.recognise_boards): parameter 86 = the
@@ -315,8 +354,12 @@ def _read_param_for_node(motors, communication, node_id, number, timeout_s, retr
 
 
 def _reload_motor(i, shared_data, Motor, joint_num, motor_watchdog_rate, motor_velocity_limit, motor_Ilim,
-                  motor_KPP, motor_KP, motor_KD, motor_KPIQ, motor_KIIQ, motor_KPV, motor_KIV, motor_voltage_limit):
-    """Re-send one joint's config after it recovered (handle_motor_reconnect's storm guard decides when)."""
+                  motor_KPP, motor_KP, motor_KD, motor_KPIQ, motor_KIIQ, motor_KPV, motor_KIV, motor_voltage_limit,
+                  motor_speed_estimate_hz=None):
+    """Re-send one joint's config after it recovered (handle_motor_reconnect's storm guard decides when): its speed
+    estimate FIRST (T8: a rebooted drive is back at its own, and the gains may be a fast current loop's), the config,
+    then the current gains to both current loops."""
+    send_speed_estimates(Motor, (i,), motor_speed_estimate_hz)
     load_motor_configs(Motor,
                        joint_num=joint_num,
                        watchdog_rate=motor_watchdog_rate,
@@ -330,6 +373,7 @@ def _reload_motor(i, shared_data, Motor, joint_num, motor_watchdog_rate, motor_v
                        num_repeats=2,
                        motor_index=i,
                        voltage_limit=motor_voltage_limit)
+    send_current_gains_both_axes(Motor, (i,), motor_KPIQ, motor_KIIQ)   # the d loop too (T8)
     send_brake_on_idle(Motor, (i,))      # a rebooted drive restores its SAVED brake-or-coast (firmware 110)
     request_board_ids(Motor, (i,))       # a swapped drive reports its own board (2026-11-16): read at the next homing
     write_motor_config_to_shared(

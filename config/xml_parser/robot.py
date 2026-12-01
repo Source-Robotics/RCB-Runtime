@@ -240,6 +240,27 @@ def _voltage_limit_or_default(value: float | np.ndarray) -> float | np.ndarray:
 HOLD_OSC_DEFAULT_MA = 100.0      # api_tests/59 on PAR6 J3: buzzing ~230 mA, quiet <= 25 mA (2026-10-06)
 
 
+def _speed_estimate_hz(values: Iterable[float | None]) -> list[float]:
+    """<speed_estimate_hz> per joint (2026-12-01, TODO/gains_tuning_plan.md T8): the bandwidth of the drive's speed
+    estimate (its parameter 51), sent by RTI BEFORE the joint's gains at every start and reconnect — a fast current
+    loop is tuned together with it (J4 / J5 on PAR6: 500 Hz with 40 Hz; with the drive's own 60 Hz it oscillates).
+    Missing -> NaN: not sent, the drive keeps its own (a robot XML from before T8 runs as it did). Not a whole number
+    in the firmware's range -> NaN with a warning."""
+    from utility.drive_params import SPEED_EST_MAX_HZ, SPEED_EST_MIN_HZ
+    out = []
+    for i, v in enumerate(values):
+        v = float(v) if v is not None else float("nan")
+        if not math.isfinite(v):
+            out.append(float("nan"))
+        elif v == int(v) and SPEED_EST_MIN_HZ <= v <= SPEED_EST_MAX_HZ:
+            out.append(v)
+        else:
+            logger.warning("robot XML joint %d <speed_estimate_hz> = %s is not a whole number %d-%d Hz — not sent (the "
+                           "drive keeps its own)", i, v, SPEED_EST_MIN_HZ, SPEED_EST_MAX_HZ)
+            out.append(float("nan"))
+    return out
+
+
 def _hold_osc_ma(values: Iterable[float | None]) -> list[float]:
     """<hold_oscillation_ma> per joint: missing -> HOLD_OSC_DEFAULT_MA (a robot XML from before the check still gets
     it), 0 -> that joint unchecked, outside [0, 5000] -> the default with a warning."""
@@ -563,6 +584,8 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
         'motor_KPIQ':             get_all_values(joints, 'KPIQ'),
         'motor_KP':               get_all_values(joints, 'KP'),
         'motor_KD':               get_all_values(joints, 'KD'),
+        # The drive's speed estimate, Hz (parameter 51; 2026-12-01, T8): sent before the gains; NaN = not sent
+        'motor_speed_estimate_hz': _speed_estimate_hz(get_all_values(joints, 'speed_estimate_hz')),
         'motor_encoder':          get_all_values(joints, 'encoder'),
         'joint_limit_negative':             get_all_values(joints, 'joint_limit_negative'),
         'joint_limit_positive':             get_all_values(joints, 'joint_limit_positive'),

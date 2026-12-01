@@ -49,9 +49,10 @@ def float_parameters() -> frozenset:
 
 
 # The robot XML key (without its motor_ / gripper_ prefix) of each value RTI sends every drive (load_motor_configs):
-# the dashboard shows the XML's value next to the drive's.
+# the dashboard shows the XML's value next to the drive's. 51, the speed estimate (2026-12-01, TODO/gains_tuning_plan.md
+# T8): the joints only — RTI sends it from the robot XML's <speed_estimate_hz> before their gains (JOINTS_ONLY).
 XML_KEYS = {8: "KPP", 9: "KPV", 10: "KIV", 11: "KPIQ", 12: "KIIQ", 13: "KP", 14: "KD", 15: "velocity_limit",
-            16: "Ilim", 17: "voltage_limit"}
+            16: "Ilim", 17: "voltage_limit", 51: "speed_estimate_hz"}
 
 # Writing (2026-11-16, the user's decisions): the values RTI sends are applied live (set_pid_gains, its key names) and
 # saved to the robot / gripper XML (its tag names) — never written to the drive alone, RTI would overwrite them at the
@@ -60,16 +61,21 @@ XML_KEYS = {8: "KPP", 9: "KPV", 10: "KIV", 11: "KPIQ", 12: "KIIQ", 13: "KP", 14:
 # and build, pole pairs, Kt, the measured current-sense zeros and trims, calibration runs, the scope, status bits, the
 # gripper's mode / stroke, brake on idle: RTI asserts brake at every start).
 PID_KEYS = {8: "KPP", 9: "KPV", 10: "KIV", 11: "KPIQ", 12: "KIIQ", 13: "KP", 14: "KD", 15: "vel_lim", 16: "Ilim",
-            17: "vlim"}
+            17: "vlim", 51: "speed_est"}
 XML_TAGS = {8: "KPP", 9: "KPV", 10: "KIV", 11: "KPIQ", 12: "KIIQ", 13: "KP", 14: "KD", 15: "Velocity_limit",
-            16: "Ilim", 17: "voltage_limit"}
-INT_XML = frozenset({15, 16, 17})              # written as whole numbers (ticks/s, mA, mV)
+            16: "Ilim", 17: "voltage_limit", 51: "speed_estimate_hz"}
+INT_XML = frozenset({15, 16, 17, 51})          # written as whole numbers (ticks/s, mA, mV, Hz)
+# RTI sends these to the JOINTS only (not in the gripper XML): on the gripper's drive they stay drive-only values.
+JOINTS_ONLY = frozenset({51})
+# The speed estimate's range (parameter 51, Hz): the firmware's.
+SPEED_EST_MIN_HZ, SPEED_EST_MAX_HZ = 10, 312
 DRIVE_EDITABLE = (76, 77, 49, 50, 51, 64, 74, 75, 58, 90, 91, 2, 3, 4, 5, 19, 81, 37, 38, 53, 46)
 
 
-def kind(number: int) -> str:
-    """"rti" (RTI sends it from the XML), "drive" (drive-only, editable) or "read-only"."""
-    if number in XML_KEYS:
+def kind(number: int, gripper: bool = False) -> str:
+    """"rti" (RTI sends it from the XML), "drive" (drive-only, editable) or "read-only". `gripper`: the gripper's drive,
+    which is not sent the JOINTS_ONLY values (there they are drive-only)."""
+    if number in XML_KEYS and not (gripper and number in JOINTS_ONLY):
         return "rti"
     return "drive" if number in DRIVE_EDITABLE else "read-only"
 
@@ -105,11 +111,11 @@ def xml_set_value(text: str, tag: str, value_text: str, joint_id: int | None = N
 # The dashboard's groups, in this order; a number in none of them goes to "Other".
 GROUPS = [
     ("Identity and build", [86, 87, 84, 85, 23, 1, 78, 83]),
-    ("Gains and limits (RTI sends these from the robot XML)", [8, 9, 10, 11, 12, 13, 14, 15, 16, 17]),
+    ("Gains and limits (RTI sends these from the robot XML)", [8, 9, 10, 11, 12, 51, 13, 14, 15, 16, 17]),
     ("Behaviour", [18, 91, 92, 93, 90]),
     ("Watchdog", [6, 7, 2, 3, 4, 5, 19]),
     ("Motor model and current sensing", [76, 77, 20, 58, 21, 22, 40, 41, 42, 46, 47, 48, 59, 60, 61, 62, 63, 88, 89]),
-    ("Control loops and estimates", [49, 50, 51, 64, 74, 75, 65, 71, 72]),
+    ("Control loops and estimates", [49, 50, 64, 74, 75, 65, 71, 72]),
     ("Encoder and anti-cogging", [53, 52, 54, 55, 56, 57, 37, 38, 43, 44, 45]),
     ("Status and sound", [79, 80, 81, 82]),
     ("Scope (capture)", [24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 39, 34, 35, 36]),

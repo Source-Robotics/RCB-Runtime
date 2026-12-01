@@ -35,13 +35,15 @@ import numpy as np
 
 from utility import loop_analysis as la
 from utility import loop_tuning as lt
-from utility.drive_params import XML_KEYS
+from utility.drive_params import SPEED_EST_MAX_HZ, SPEED_EST_MIN_HZ, XML_KEYS
 from utility.loop_analysis import current_bandwidth, current_pi_gains
 
-# (the drive's parameter number, set_pid_gains' name, what it is)
-GAINS = ((11, "KPIQ", "Current loop Kp"), (12, "KIIQ", "Current loop Ki"), (9, "KPV", "Speed loop Kp"),
-         (10, "KIV", "Speed loop Ki"), (8, "KPP", "Position loop Kp"), (13, "KP", "PD mode: stiffness"),
-         (14, "KD", "PD mode: damping"), (17, "vlim", "Voltage limit, mV"))
+# (the drive's parameter number, set_pid_gains' name, what it is). The speed estimate (51) since T8 (2026-12-01): RTI
+# sends it from the robot XML before the gains, set_pid_gains' speed_est changes it — so an Apply of a fast current loop
+# and its estimate reaches the drive in ONE command, and Back / Save treat them as one tune.
+GAINS = ((11, "KPIQ", "Current loop Kp"), (12, "KIIQ", "Current loop Ki"), (51, "speed_est", "Speed estimate, Hz"),
+         (9, "KPV", "Speed loop Kp"), (10, "KIV", "Speed loop Ki"), (8, "KPP", "Position loop Kp"),
+         (13, "KP", "PD mode: stiffness"), (14, "KD", "PD mode: damping"), (17, "vlim", "Voltage limit, mV"))
 GAIN_KEYS = tuple(key for _n, key, _t in GAINS)
 HOLD_REF_MAX_MA = 20.0          # a joint's quiet-hold reference is never taken above this (a quiet hold is 1-10 mA rms)
 HOLD_WINDOW_S = 0.3             # the watcher's window
@@ -51,7 +53,6 @@ NOT_WATCHED = ("THE HOLD IS NOT WATCHED here (no access to RTI's shared memory):
                "gains back yourself if it buzzes")
 REST_MODES = ("IDLE", "ACTIVE_ERROR")      # the modes in which a joint is commanded still (a disabled arm is in one)
 MOVE_MODES = ("EXEC", "JOG", "RTI", "SOFT_RTI")   # moving or holding under control: judged with the motion guard's limit
-SPEED_PLL_MIN, SPEED_PLL_MAX = 10, 312     # the firmware's range for parameter 51, Hz
 MAX_RUNS = 60
 UNUSUAL_FACTOR = 3.0            # a new value above this many times the XML's is asked about first
 DEFAULT_SWEEP = "now,160,250,350,500"
@@ -314,7 +315,6 @@ class TunerModel:
         self.facts: dict | None = None         # ... in plain units (utility/loop_tuning.joint_facts)
         self.read_seq = 0                      # goes up with every read of the selected joint
         self.tuned: set = set()                # the joints that hold gains that are not the XML's (as last read)
-        self.speed_pll_before: dict = {}       # {joint: the speed estimate's Hz before this tuner changed it}
         self.hold_ref: dict = {}               # {joint: its quiet hold's motor-current rms, mA}
         self.hold_rms = np.full(self.joint_num, float("nan"))
         self.hold_hist: collections.deque = collections.deque(maxlen=240)     # (time, rms) of the selected joint
@@ -445,9 +445,8 @@ class TunerModel:
         return sorted(self.tuned.copy())
 
     def watched_joints(self) -> list:
-        """The joints the watcher judges: those holding gains that are not the XML's, or a speed estimate this tuner
-        changed."""
-        return sorted(self.tuned.copy() | set(self.speed_pll_before.copy()))
+        """The joints the watcher judges: those holding gains (a speed estimate included) that are not the XML's."""
+        return sorted(self.tuned.copy())
 
     def touch(self):
         """A page shows the tuner now (the hold is sampled while one does, or while a joint is tuned)."""
@@ -582,9 +581,8 @@ class TunerModel:
                 self._auto_revert(j, float(rms[j - 1]))
 
     def _auto_revert(self, joint, rms):
-        """The watcher found joint's hold oscillating: the XML's gains back, at once (and the speed estimate, when this
-        tuner changed it and the arm is disabled). Skipped when an action has the client (that action watches the hold
-        itself; the next window looks again)."""
+        """The watcher found joint's hold oscillating: the XML's gains (its speed estimate included) back, at once.
+        Skipped when an action has the client (that action watches the hold itself; the next window looks again)."""
         if not self.lock.acquire(blocking=False):
             return
         try:
@@ -596,10 +594,7 @@ class TunerModel:
             self._read_locked(robot, joint)
             self._release(robot)
             self.say(f"J{joint}: THE HOLD OSCILLATED — motor current {rms:.0f} mA rms (it holds at "
-                     f"{self.hold_ref_of(joint):.1f}). The XML's gains were put back"
-                     + ("." if joint not in self.speed_pll_before else
-                        f"; its speed estimate is STILL changed (it was {self.speed_pll_before[joint]:g} Hz: a drive's "
-                        "own value is written only with the arm disabled)."), "negative")
+                     f"{self.hold_ref_of(joint):.1f}). The XML's gains were put back.", "negative")
         except Exception as e:                                 # noqa: BLE001
             self._drop_client()
             self.say(f"J{joint}'s hold oscillates and the XML's gains could NOT be put back ({type(e).__name__}: {e}). "
@@ -685,6 +680,13 @@ class TunerModel:
                 raise Refused(f"{key!r} is not a gain of this page.")
             if v is not None and (not math.isfinite(float(v)) or float(v) < 0.0):
                 raise Refused(f"{key}: a number, 0 or above.")
+        est = values.get("speed_est")
+        if est is not None:
+            if float(est) != int(est) or not SPEED_EST_MIN_HZ <= float(est) <= SPEED_EST_MAX_HZ:
+                raise Refused(f"The speed estimate: a whole number of Hz, {SPEED_EST_MIN_HZ} to {SPEED_EST_MAX_HZ}.")
+            if "speed_est" not in self.xml_of() and not same(est, gains_of(self.params).get("speed_est")):
+                raise Refused(f"The robot XML sets no speed estimate for J{self.joint}: add <speed_estimate_hz> to that "
+                              "joint first (RTI sends it from there; the tuner puts back only what the XML holds).")
         with self._action("apply") as robot:
             j = self.joint
             now = gains_of(lt.read_joint(robot, j))
@@ -717,14 +719,9 @@ class TunerModel:
             return result
 
     def _revert_locked(self, robot, joint) -> None:
-        """The XML's gains to a joint (the caller holds the lock); the speed estimate back too when this tuner changed
-        it and the arm is disabled (a drive's own values are written only then)."""
+        """The XML's gains to a joint (the caller holds the lock) — its speed estimate in the same command, so a fast
+        current loop never meets an estimate it was not tuned with (RTI sends the estimate first; any state)."""
         robot.set_pid_gains(joint, **self.xml_of(joint))
-        before = self.speed_pll_before.get(joint)
-        if before is not None and self.state()[0] == "DISABLED":
-            with contextlib.suppress(Exception):
-                robot.write_drive_parameter(joint, lt.P_SPEED_PLL, int(before))
-                self.speed_pll_before.pop(joint, None)
 
     def back_to_xml(self, joint=None) -> None:
         """The XML's gains back on a joint (the selected one by default)."""
@@ -749,8 +746,13 @@ class TunerModel:
                 self.say(f"J{j}: the drive holds the XML's values — nothing to save.")
                 return []
             saved = []
+            # The XML must never hold a fast current loop with an estimate it was not tuned with, even when a save
+            # fails halfway: a LOWER estimate is saved first, a higher one last (a lower estimate is the safe side).
+            xml_est = self.xml_of(j).get("speed_est")
+            est_first = "speed_est" in names and xml_est is not None and float(now["speed_est"]) < float(xml_est)
+            order = sorted(GAINS, key=lambda g: (0 if est_first else 2) if g[1] == "speed_est" else 1)
             try:
-                for num, key, _t in GAINS:
+                for num, key, _t in order:
                     if key in names:
                         robot.save_drive_parameter_to_xml(j, num, now[key])
                         self.xml_cfg[f"motor_{XML_KEYS[num]}"][j - 1] = now[key]     # this page's copy of the XML
@@ -765,44 +767,6 @@ class TunerModel:
                     self.say(f"J{j}: saved to the robot XML: {gains_text({k: now[k] for k in saved})} — RTI sends them "
                              "from its next start (they are in force now already).", "positive")
             return saved
-
-    def write_speed_pll(self, hz) -> str:
-        """The drive's speed estimate bandwidth (its parameter 51, Hz; the drive's memory: it is back at the drive's
-        saved value after a power-off, RTI never sends it). The arm DISABLED; the hold is watched right after, as with
-        gains. -> "written" or "oscillates"."""
-        hz = float(hz)
-        if hz != int(hz) or not SPEED_PLL_MIN <= hz <= SPEED_PLL_MAX:
-            raise Refused(f"The speed estimate: a whole number of Hz, {SPEED_PLL_MIN} to {SPEED_PLL_MAX}.")
-        with self._action("write") as robot:
-            j = self.joint
-            self._need_disabled(robot)
-            before = lt.read_joint(robot, j).get(lt.P_SPEED_PLL)
-            if before is None:
-                raise Refused(f"J{j}'s drive did not report its speed estimate (parameter 51).")
-            result = "written"
-            try:
-                robot.write_drive_parameter(j, lt.P_SPEED_PLL, int(hz))
-                self.speed_pll_before.setdefault(j, float(before))
-                self._sleep(lt.HOLD_GAIN_WAIT_S)
-                rms = self._hold_one(j, lt.HOLD_CHECK_S)
-                if lt.hold_oscillates(rms, self.hold_ref_of(j)):
-                    robot.write_drive_parameter(j, lt.P_SPEED_PLL, int(before))
-                    result = "oscillates"
-                    self.say(f"J{j}: THE HOLD OSCILLATES with the speed estimate at {hz:g} Hz — motor current {rms:.0f} "
-                             f"mA rms. {before:g} Hz is back.", "negative")
-                elif rms != rms:
-                    self.say(f"J{j}: speed estimate {before:g} -> {hz:g} Hz (in the drive's memory). {NOT_WATCHED}.",
-                             "warning")
-                else:
-                    self.say(f"J{j}: speed estimate {before:g} -> {hz:g} Hz (in the drive's memory); the hold is "
-                             f"quiet ({rms:.1f} mA rms).", "positive")
-            finally:
-                self._sleep(0.3)
-                params = self._read_locked(robot)
-                if same(params.get(lt.P_SPEED_PLL), self.speed_pll_before.get(j)):
-                    self.speed_pll_before.pop(j, None)
-                self._release(robot)
-            return result
 
     # ---- tests -------------------------------------------------------------------------------------------------------
     def _need_disabled(self, robot):
@@ -822,7 +786,7 @@ class TunerModel:
         speed estimate was changed here — an oscillating hold puts the XML's gains AND the speed estimate back at once
         (not the session's start: on the arm, J5 with a faster estimate kept oscillating with the XML's gains back),
         and a step is watched also without a gain change."""
-        own = bool(self.differs(joint, params)) or joint in self.speed_pll_before
+        own = bool(self.differs(joint, params))
         session = lt.CurrentLoopSession(robot, joint, params=params, hold_rms=self._hold_one, sleep=self._sleep,
                                         clock=self._clock, watch=own,
                                         back_fn=(lambda: self._revert_locked(robot, joint)) if own else None)
@@ -837,13 +801,13 @@ class TunerModel:
         params = self._read_locked(robot, joint)
         rms = self._hold_one(joint, lt.HOLD_CHECK_S)
         if (self.at_rest() and lt.hold_oscillates(rms, self.hold_ref_of(joint))
-                and (self.differs(joint, params) or joint in self.speed_pll_before)):
+                and self.differs(joint, params)):
             self._revert_locked(robot, joint)
             self._sleep(0.3)
             self._read_locked(robot, joint)
             self._release(robot)
-            self.say(f"J{joint}: the hold still oscillated after the test ({rms:.0f} mA rms): the XML's gains (and the "
-                     "speed estimate, when it was changed) were put back.", "negative")
+            self.say(f"J{joint}: the hold still oscillated after the test ({rms:.0f} mA rms): the XML's gains (its "
+                     "speed estimate included) were put back.", "negative")
 
     def _add_run(self, kind, joint, label, signals, units, x_ms, ys, row=None, note="", folder=None) -> dict:
         self._run_id += 1
@@ -1046,9 +1010,7 @@ class TunerModel:
                               note=note)
                 self.say(f"J{j}: THE MOTION TEST WAS STOPPED — J{j} buzzed ({guard.tripped:.0f} mA, the limit "
                          f"{guard.tripped_limit:.0f}). The XML's gains are back"
-                         + ("; the arm was DISABLED because the buzz went on" if guard.disabled else "")
-                         + (f"; its speed estimate is STILL {self.facts.get('speed_pll_hz') if self.facts else '?'} Hz "
-                            "(written only with the arm disabled)" if j in self.speed_pll_before else "") + ".",
+                         + ("; the arm was DISABLED because the buzz went on" if guard.disabled else "") + ".",
                          "negative")
                 return None
             if cap is None or cap.get("state") != "done":
@@ -1230,17 +1192,11 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                     apply_btn = ui.button("Apply", icon="bolt").props("color=primary size=sm")
                     reset_btn = ui.button("Reset the new values").props("flat size=sm")
                     save_btn = ui.button("Save to the XML…", icon="save").props("outline size=sm")
-                ui.label("A changed current gain goes to BOTH current loops (torque and field). The hold is watched "
-                         "right after an Apply: oscillating = the values from before go back at once.").classes(
-                    "text-xs text-gray-500")
-                with ui.row().classes("items-center gap-2 mt-1"):
-                    pll_in = ui.number("Speed estimate, Hz", min=SPEED_PLL_MIN, max=SPEED_PLL_MAX, step=1,
-                                       format="%d").props("dense outlined").classes("w-36")
-                    pll_btn = ui.button("Write to the drive").props("outline size=sm")
-                    pll_lbl = ui.label("").classes("text-xs text-gray-600")
-                ui.label("The drive's own speed filter (its parameter 51): higher = less lag for the speed loop, more "
-                         "noise. Arm disabled; in the drive's memory only (back at its saved value after a power-off)."
-                         ).classes("text-xs text-gray-500")
+                ui.label("A changed current gain goes to BOTH current loops (torque and field). The speed estimate "
+                         "(the drive's speed filter, 10-312 Hz: lower = smoother speed for the speed loop, more lag) "
+                         "goes in the same command, before the gains: a fast current loop is tuned WITH its estimate. "
+                         "The hold is watched right after an Apply: oscillating = the values from before go back at "
+                         "once.").classes("text-xs text-gray-500")
 
             with ui.card().classes("w-full"):
                 card_title("The hold", "The joint's motor current, its rms over 0.3 s. A hold that oscillates shows "
@@ -1400,8 +1356,6 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
             inputs[key].value = now.get(key)
         bw = model.bandwidth_of(now.get("KPIQ"))
         bw_in.value = None if bw is None else round(bw, 1)
-        if model.facts is not None and model.facts.get("speed_pll_hz") is not None:
-            pll_in.value = int(model.facts["speed_pll_hz"])
 
     def on_fill_bw():
         if bw_in.value is None:
@@ -1431,12 +1385,6 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                 ui.button("Save", on_click=lambda: dlg.submit(True)).props("color=primary")
         if await dlg:
             await act(model.save_to_xml)
-
-    async def on_pll():
-        if pll_in.value is None:
-            ui.notify("Type the speed estimate's Hz first", type="warning")
-            return
-        await act(model.write_speed_pll, pll_in.value)
 
     async def on_step():
         await act(model.current_step, float(step_ma.value or 0), str(step_label.value or "").strip())
@@ -1492,7 +1440,6 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
     reset_btn.on_click(fill_inputs)
     save_btn.on_click(on_save)
     bw_btn.on_click(on_fill_bw)
-    pll_btn.on_click(on_pll)
     step_btn.on_click(on_step)
     sweep_btn.on_click(on_sweep)
     stop_btn.on_click(on_stop)
@@ -1504,7 +1451,7 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
     auto_sw.on_value_change(lambda e: setattr(model, "auto_revert", bool(e.value)))
     table.on_select(on_select)
 
-    buttons = (read_btn, back_btn, apply_btn, save_btn, pll_btn, step_btn, sweep_btn, rec_btn, mot_btn, load_btn)
+    buttons = (read_btn, back_btn, apply_btn, save_btn, step_btn, sweep_btn, rec_btn, mot_btn, load_btn)
 
     def refresh():
         # messages first, whatever tab the page shows: "the XML's gains were put back" must reach a user who is jogging
@@ -1531,7 +1478,7 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
         stop_btn.set_enabled(busy == "sweep")
         disabled = state == "DISABLED"
         if not busy:
-            for b in (step_btn, sweep_btn, pll_btn):
+            for b in (step_btn, sweep_btn):
                 b.set_enabled(disabled)
             mot_btn.set_enabled(state == "ENABLED")
         # the joint, its gains
@@ -1555,12 +1502,11 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                                f"{f['bandwidth_hz']:.0f} Hz · current limit {f['ilim_ma']:.0f} mA · Id setpoint "
                                f"{f['id_setpoint_ma']:.0f} mA")
             bw_lbl.set_text("" if f is None else f"now {f['bandwidth_hz']:.0f} Hz")
-            pll_lbl.set_text("" if f is None or f.get("speed_pll_hz") is None else f"now {f['speed_pll_hz']:.0f} Hz")
             if model.params or first:
                 fill_inputs()
         tuned = model.tuned_joints()
-        banner.set_visibility(bool(tuned) or bool(model.speed_pll_before))
-        if tuned or model.speed_pll_before:
+        banner.set_visibility(bool(tuned))
+        if tuned:
             parts = []
             if model.joint in tuned:
                 names = model.differs()
@@ -1570,11 +1516,8 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
             if others:
                 parts.append(f"{', '.join(others)} also hold{'s' if len(others) == 1 else ''} gains of "
                              f"{'its' if len(others) == 1 else 'their'} own (select the joint to put them back)")
-            for j, before in sorted(model.speed_pll_before.items()):
-                parts.append(f"J{j}'s speed estimate was {before:g} Hz before")
-            banner_lbl.set_text(" · ".join(parts) + ". Gains last until RTI restarts, a speed estimate until the "
-                                                     "drive is switched off.")
-            back_btn.set_visibility(model.joint in tuned or model.joint in model.speed_pll_before)
+            banner_lbl.set_text(" · ".join(parts) + ". They last until RTI restarts.")
+            back_btn.set_visibility(model.joint in tuned)
         watched = model.watched_joints()
         tuned_lbl.set_text("Watching: " + (", ".join(f"J{j}" for j in watched) if watched else "no joint is tuned")
                            + ("" if model.at_rest() else " — moving: judged with the motion limit"))
@@ -1624,10 +1567,10 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
 
     ui.timer(0.5, refresh)
     return {"refresh": refresh, "inputs": inputs, "table": table, "plot": plot, "log": log, "joint": joint_sel,
-            "bandwidth": bw_in, "speed_pll": pll_in, "sweep_text": sweep_text, "sweep_kpv": sweep_kpv,
+            "bandwidth": bw_in, "sweep_text": sweep_text, "sweep_kpv": sweep_kpv,
             "record_divider": rec_div,
             "buttons": {"read": read_btn, "back": back_btn, "apply": apply_btn, "reset": reset_btn, "save": save_btn,
-                        "fill": bw_btn, "speed_pll": pll_btn, "step": step_btn, "sweep": sweep_btn, "stop": stop_btn,
+                        "fill": bw_btn, "step": step_btn, "sweep": sweep_btn, "stop": stop_btn,
                         "record": rec_btn, "motion": mot_btn, "load": load_btn, "clear": clear_btn,
                         "reference": ref_btn},
             "motion_distance": mot_dist, "motion_speed": mot_speed}

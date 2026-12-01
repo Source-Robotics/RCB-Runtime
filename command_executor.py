@@ -1615,7 +1615,7 @@ def _handle_write_drive_parameter(args, cid, conn):
     """write_drive_parameter drive number value — one drive-only parameter (utility/drive_params.DRIVE_EDITABLE) into
     the drive's RAM, read back after; only with the arm disabled (the rule; RTI checks again). Kept by the drive only
     after save_drive_config (2026-11-16)."""
-    from utility.drive_params import DRIVE_EDITABLE
+    from utility.drive_params import DRIVE_EDITABLE, JOINTS_ONLY
     if len(args) != 3:
         return _bad_args(cid, conn, "write_drive_parameter", f"write_drive_parameter needs drive, number, value; got "
                                                              f"{len(args)} argument(s)")
@@ -1628,6 +1628,10 @@ def _handle_write_drive_parameter(args, cid, conn):
         return _bad_args(cid, conn, "write_drive_parameter", f"parameter {number} is not one written to a drive here "
                                                              f"(the gains and limits RTI sends: set_pid_gains / "
                                                              f"save_drive_parameter_to_xml; the rest is read-only)")
+    if number in JOINTS_ONLY and node < JOINT_NUM:          # T8 (2026-12-01): RTI sends a joint's speed estimate
+        return _bad_args(cid, conn, "write_drive_parameter", f"parameter {number} of a joint is sent by RTI from the "
+                                                             f"robot XML: set_pid_gains (speed_est) changes it, "
+                                                             f"save_drive_parameter_to_xml keeps it")
     if float(value) != int(value) or not -2 ** 31 <= int(value) < 2 ** 31:
         return _bad_args(cid, conn, "write_drive_parameter", f"parameter {number} takes a whole number, not {value!r}")
     _answered(conn, cid, _fmt_command("write_drive_parameter", args), f"write_param:{node}:{number}:{int(value)}")
@@ -1646,11 +1650,13 @@ def _handle_save_drive_config(args, cid, conn):
 
 
 def _handle_save_drive_parameter_to_xml(args, cid, conn):
-    """save_drive_parameter_to_xml drive number value — one of the gains / limits RTI sends (8-17) into the robot XML's
-    joint (or the gripper XML), editing only that number in the text (every comment kept), after a copy of the file in
-    temp_data/xml_backups/; the file is parsed again and refused unless that one value changed. The next start uses it
-    (set_pid_gains applies a joint's live). Any mode (2026-11-16)."""
-    from utility.drive_params import XML_KEYS, XML_TAGS, xml_set_value, xml_text
+    """save_drive_parameter_to_xml drive number value — one of the gains / limits RTI sends (8-17; 51, a joint's speed
+    estimate, since T8 2026-12-01) into the robot XML's joint (or the gripper XML), editing only that number in the
+    text (every comment kept), after a copy of the file in temp_data/xml_backups/; the file is parsed again and refused
+    unless that one value changed. The next start uses it (set_pid_gains applies a joint's live). Any mode
+    (2026-11-16)."""
+    from utility.drive_params import (JOINTS_ONLY, SPEED_EST_MAX_HZ, SPEED_EST_MIN_HZ, XML_KEYS, XML_TAGS,
+                                      xml_set_value, xml_text)
     if len(args) != 3:
         return _bad_args(cid, conn, "save_drive_parameter_to_xml", f"save_drive_parameter_to_xml needs drive, number, "
                                                                    f"value; got {len(args)} argument(s)")
@@ -1662,7 +1668,14 @@ def _handle_save_drive_parameter_to_xml(args, cid, conn):
                                                                    f"expected {e}")
     if number not in XML_TAGS:
         return _bad_args(cid, conn, "save_drive_parameter_to_xml", f"parameter {number} is not one RTI sends from the "
-                                                                   f"XML (8-17)")
+                                                                   f"XML (8-17, 51)")
+    if number in JOINTS_ONLY and node >= JOINT_NUM:
+        return _bad_args(cid, conn, "save_drive_parameter_to_xml", f"parameter {number}: RTI sends it to the joints "
+                                                                   f"only — the gripper XML has no place for it")
+    if number in JOINTS_ONLY and (value != int(value) or not SPEED_EST_MIN_HZ <= value <= SPEED_EST_MAX_HZ):
+        return _bad_args(cid, conn, "save_drive_parameter_to_xml", f"parameter {number}: {value!r} — expected a whole "
+                                                                   f"number of Hz, {SPEED_EST_MIN_HZ} to "
+                                                                   f"{SPEED_EST_MAX_HZ}")
     if value < 0 or (number in (15, 16) and value <= 0):
         return _bad_args(cid, conn, "save_drive_parameter_to_xml", f"parameter {number}: {value!r} — expected "
                                                                    f"{'above 0' if number in (15, 16) else '0 or more'}")
@@ -3028,8 +3041,9 @@ def _hall_check_status(rti):
             "changes": int(rti["hall_check_changes"][0]), "edge_deg": edges}
 
 
-# Gains RTI's _handle_set_pid_gains reads off the command dict, per joint (or the gripper).
-_PID_GAIN_KEYS = ("KPP", "KPV", "KIV", "KPIQ", "KIIQ", "KP", "KD", "Ilim", "vel_lim", "vlim")
+# Gains RTI's _handle_set_pid_gains reads off the command dict, per joint (or the gripper). speed_est (2026-12-01,
+# TODO/gains_tuning_plan.md T8): the drive's speed estimate, Hz (parameter 51) — RTI sends it before the gains.
+_PID_GAIN_KEYS = ("KPP", "KPV", "KIV", "KPIQ", "KIIQ", "KP", "KD", "Ilim", "vel_lim", "vlim", "speed_est")
 
 
 def _pid_gains_problem(args):
@@ -3059,6 +3073,12 @@ def _pid_gains_problem(args):
         if key in gains and not 0 < gains[key] <= ceiling:
             return None, {}, (f"set_pid_gains: {key} {gains[key]:g}{unit} — more than 0 and at most J{joint + 1}'s "
                               f"limit in the robot XML ({ceiling:g}{unit})")
+    if "speed_est" in gains:
+        from utility.drive_params import SPEED_EST_MAX_HZ, SPEED_EST_MIN_HZ
+        v = gains["speed_est"]
+        if v != int(v) or not SPEED_EST_MIN_HZ <= v <= SPEED_EST_MAX_HZ:
+            return None, {}, (f"set_pid_gains: speed_est {v:g} — the drive's speed estimate, a whole number of Hz from "
+                              f"{SPEED_EST_MIN_HZ} to {SPEED_EST_MAX_HZ}")
     if unknown:
         return None, {}, f"set_pid_gains: unknown gain(s) {unknown} — known: {', '.join(_PID_GAIN_KEYS)}"
     if not gains:

@@ -65,7 +65,18 @@ What changed in each version of the RCB runtime. The newest version is at the to
   refused (`JOINT_LIMIT`), and a joint left outside them can only move back in.
 - `set_pid_gains()`: a changed `KPIQ` or `KIIQ` now goes to both of the drive's current loops (the torque current's
   and the d-axis one). Before, only the torque current's loop got it; the other ran on the gains saved in the drive.
-  What the robot sends at its start is unchanged.
+- The drive's speed estimate is now part of a joint's tune: a new `<speed_estimate_hz>` per joint in the robot XML
+  (the bandwidth of the speed the drive's velocity loop works on, 10-312 Hz; without it the drive keeps its own, as
+  before). The robot sends it at every start and after a drive reconnects, BEFORE the gains, and sends the current
+  gains to both current loops then too. `set_pid_gains()` takes it as `speed_est`, sent with the gains in the same
+  command; `save_drive_parameter_to_xml()` saves it (parameter 51); `write_drive_parameter()` no longer writes a
+  joint's (the gripper's still). The start-up drive check reports a joint that does not hold it and sends it again.
+- PAR6, J4 and J5: the current loop at 500 Hz (`KPIQ` 8.44772, `KIIQ` 0.55292, was 1.2 / 0.1, ~71 Hz) with a 40 Hz
+  speed estimate — measured in motion on the arm: 12-21 % less tracking error, 2-3x the torque-current noise. The
+  other joints keep their gains and state the drive's own 60 Hz estimate. That faster loop with a 60 Hz estimate
+  oscillates: change the two together.
+- The loop tuner: the speed estimate is a row of the gains (Apply, Back to the XML's gains and Save treat it with them,
+  in any state); its separate "Write to the drive" button is gone.
 
 ### Fixed
 

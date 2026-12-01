@@ -3993,10 +3993,11 @@ class RobotClient:
         """Set the control gains and limits of one joint's drive.
 
         The robot stores the values given and at once sends that drive its whole
-        configuration again: its watchdog, its current, velocity and voltage
-        limits and every gain. Values not named keep theirs. The values last
-        until the robot software restarts; nothing is saved to the robot's
-        configuration.
+        configuration again: its speed estimate first, then its watchdog, its
+        current, velocity and voltage limits and every gain. Values not named
+        keep theirs. The values last until the robot software restarts; nothing
+        is saved to the robot's configuration (`save_drive_parameter_to_xml()`
+        does that).
 
         Args:
             joint: The joint's drive: 1 for J1 up to the number of joints (6 for
@@ -4009,14 +4010,21 @@ class RobotClient:
                 (the current limit, in milliamperes), `vel_lim` (the motor's
                 velocity limit, in encoder ticks per second) and `vlim` (the voltage
                 limit, in millivolts: 0 uses the supply voltage, and any other value
-                below 6000 mV is raised to 6000 mV).
+                below 6000 mV is raised to 6000 mV), and `speed_est` (the bandwidth
+                of the drive's speed estimate, a whole number of hertz from 10 to
+                312: lower smooths the speed the velocity loop works on and lets
+                it take a faster current loop, and adds lag). The current loop's
+                gains go to both of its axes (torque and field current). A fast
+                current loop is tuned together with a speed estimate: give the two
+                in one call, so they reach the drive together.
 
         Defaults:
             From the robot's configuration file (`robots/<robot>.xml`), read each
             time the robot software starts. PAR6's J1, for example: KPP 88, KPV
             0.078, KIV 0.00012, KPIQ
             1.5, KIIQ 0.1, KP 0.12, KD 0.002, Ilim 2400 mA, vel_lim 88000 ticks/s,
-            vlim 6000 mV.
+            vlim 6000 mV, speed_est 60 Hz. A joint whose configuration sets no
+            speed estimate keeps the drive's own until `speed_est` is given.
 
         Returns:
             `None`: the robot sends no data back.
@@ -4035,7 +4043,8 @@ class RobotClient:
             BAD_ARGS: `joint` is out of range, a gain's name is unknown, a value is
                 not a finite number, a gain is negative, `Ilim` or `vel_lim` is
                 not above 0 or is above that joint's limit in the robot's
-                configuration, or no gain is given.
+                configuration, `speed_est` is not a whole number from 10 to 312,
+                or no gain is given.
             REJECTED: The robot is homing, or the Hall sensor check, a freed joint
                 or a joint test runs: each relies on the joint's current limit,
                 which this command sets.
@@ -6714,15 +6723,16 @@ class RobotClient:
         """Write one of a drive's own settings into the drive.
 
         For the settings only the drive holds, which the robot never sends it:
-        its motor model (R, L), its control loops' bandwidths and speed estimate,
-        the commutation delay, the position input filter, the integral deadband,
+        its motor model (R, L), its control loops' bandwidths, the gripper
+        drive's speed estimate (a joint's is sent by the robot), the commutation
+        delay, the position input filter, the integral deadband,
         the Id setpoint, Rstint, the thermistor, the watchdog fallback, the
         heartbeat, the sound limit, and the anti-cogging, encoder-table and
         switching-zero switches (`get_drive_parameters()` lists their numbers).
         The value goes into the drive's working memory and is read back at once;
         it is lost at the drive's next power-off unless `save_drive_config()`
-        stores it. Only with the arm disabled. The gains and limits the robot
-        sends are set with `set_pid_gains()` and
+        stores it. Only with the arm disabled. The gains, limits and joints'
+        speed estimates the robot sends are set with `set_pid_gains()` and
         `save_drive_parameter_to_xml()` instead.
 
         Args:
@@ -6806,8 +6816,9 @@ class RobotClient:
         """Save one of the gains or limits the robot sends to its config file.
 
         For the values the robot sends every drive from its configuration at
-        start: the gains (8 to 14) and the velocity, current and voltage limits
-        (15 to 17). The value is written into that joint's entry in the robot's
+        start: the gains (8 to 14), the velocity, current and voltage limits
+        (15 to 17), and a joint's speed estimate (51, in hertz; the gripper's
+        file has none). The value is written into that joint's entry in the robot's
         XML file, or the gripper's file, changing only that number: every
         comment stays. A copy of the file is kept in `temp_data/xml_backups/`
         first, and the file is read again to check that only that value
@@ -6817,9 +6828,9 @@ class RobotClient:
         Args:
             drive: 1 to the number of joints for a joint, one more for a CAN
                 gripper.
-            number: The parameter's number, 8 to 17.
+            number: The parameter's number, 8 to 17 or 51.
             value: Its new value, in the drive's own units as in the file. The
-                limits are written as whole numbers.
+                limits and the speed estimate are written as whole numbers.
 
         Returns:
             A dict: `file` (the file's name), `key` (the configuration key, for
@@ -6829,14 +6840,15 @@ class RobotClient:
         Raises:
             CommandRejected: The robot refused it: another client holds control,
                 no such drive, a parameter it does not send, a value below 0 (or
-                0 for the velocity and current limits), or the file could not be
-                changed (`Errors:`).
+                0 for the velocity and current limits; a speed estimate not a whole
+                number from 10 to 312), or the file could not be changed
+                (`Errors:`).
             RobotTimeout: The robot did not answer within 5 s.
             RobotConnectionError: The client is not connected.
 
         Errors:
-            BAD_ARGS: No such drive, a parameter not sent from the file, or a value
-                out of range.
+            BAD_ARGS: No such drive, a parameter not sent from the file (51 for
+                the gripper), or a value out of range.
             INTERNAL: The file could not be written, or reading it again found
                 another change; the file is then put back as it was.
 

@@ -117,6 +117,7 @@ from config.networking import RT_CPU_CORE, zmq_listener, zmq_answer_sender_setup
 from communication.can_message_handlers import receive_and_process_can_messages, handle_polling_and_overrides, update_can_connection_status, drain_can_discard
 from communication.can_message_handlers import send_gripper_commands, load_motor_configs, load_gripper_configs, handle_motor_reconnect, write_motor_config_to_shared, write_gripper_config_to_shared, GRIPPER_IDLE_PACK_REPEATS
 from communication.can_message_handlers import send_brake_on_idle, fetch_board_ids, board_ids_of, reask_board_ids
+from communication.can_message_handlers import send_speed_estimates, send_current_gains_both_axes
 from utility.drive_params import ParamRead, catalogue as drive_param_catalogue
 from utility.drive_capture import DriveCapture
 # Loaded here, at start: the drive checks import it inside functions that first run IN a tick (250 / 3000 and a gripper
@@ -461,6 +462,9 @@ def main():
     motor_KPIQ            = cfg['motor_KPIQ']
     motor_KP              = cfg['motor_KP']
     motor_KD              = cfg['motor_KD']
+    # The drive's speed estimate in force, Hz per joint (parameter 51; robot XML <speed_estimate_hz>, NaN = not sent;
+    # set_pid_gains' speed_est changes it). Sent BEFORE the gains at every start and reconnect (2026-12-01, T8).
+    motor_speed_estimate_hz = [float(v) for v in cfg.get('motor_speed_estimate_hz', [float("nan")] * joint_num)]
     motor_encoder         = cfg['motor_encoder']
     master_position       = cfg['master_position']
     gear_ratio            = cfg['gear_ratio']
@@ -890,15 +894,24 @@ def main():
     def _send_current_gains_both_axes(nodes):
         """The current gains in force to BOTH current loops of each joint in `nodes` (2026-11-30,
         TODO/gains_tuning_plan.md T0): parameters 11 / 12 set the d and the q loop alike, where the config burst's
-        current-gains frame sets the q loop only — the d loop runs on whatever the drive has saved (it cannot even be
-        read back). Paced through the capture queue, one frame in a free poll slot: no burst grows.
-        Called ONLY when set_pid_gains CHANGES a joint's KPIQ / KIIQ (loop tuning: api_tests/83 measures the d loop
-        as the stand-in for the q loop). NOT at start or after a reconnect yet: that would replace every drive's
-        saved d-loop gains with the XML's at each start — a change of how the arm runs that waits for the tuned
-        gains (the plan's T8). Firmware 110."""
+        current-gains frame sets the q loop only. Paced through the capture queue, one frame in a free poll slot: no
+        burst grows. Here when set_pid_gains CHANGES a joint's KPIQ / KIIQ; at the start (directly, before the loop)
+        and after a reconnect (communication/can_message_handlers._reload_motor) since T8 (2026-12-01). Firmware 110."""
         for i in nodes:
             drive_capture.send_parameter(i, 11, float(motor_KPIQ[i]))
             drive_capture.send_parameter(i, 12, float(motor_KIIQ[i]))
+
+    def _queue_speed_estimates_and_current_loops(nodes):
+        """T8 (2026-12-01, the user): the speed estimate of every joint in `nodes` that has one, THEN both current loops'
+        gains, all through the capture queue (one frame every other free poll slot, in this order: the estimates go
+        out first, ~8 ms apart). After each pass of the tick-50 / 150 / 300 block — which sends the gains but not the
+        estimate, and must not change — and when the start-up check finds a joint without them: a drive that powered
+        up after the boot config would otherwise run its gains (J4 / J5: a 500 Hz current loop) on its own estimate,
+        which oscillates. A drive that has them already gets the same values again (nothing changes)."""
+        for i in nodes:
+            if math.isfinite(motor_speed_estimate_hz[i]):
+                drive_capture.send_parameter(i, 51, int(motor_speed_estimate_hz[i]))
+        _send_current_gains_both_axes(nodes)
 
     SOUND_BOOT_TICK = 3200               # the boot chime: the robot is ready (after the drive checks at 3000)
     _sound_err_prev = [0.0]
@@ -952,13 +965,14 @@ def main():
         RTI sent (from the start-up read; skipped when a homing ran meanwhile — its current limit is the homing's), and
         each is the product its XML's <driver_type> declares. Once, at DRIVE_CHECKS_TICK. A gains mismatch is a
         warning; a product mismatch a hard error re-raised every tick (the arm cannot be enabled)."""
-        from utility.drive_checks import (BRAKE, BRAKE_ON_IDLE, GAIN_NAMES, gains_mismatches, product_mismatch,
-                                          sent_values)
+        from utility.drive_checks import (BRAKE, BRAKE_ON_IDLE, GAIN_NAMES, SPEED_AND_CURRENT, gains_mismatches,
+                                          product_mismatch, sent_values)
         from utility.drive_params import READ, SLOTS
         vals, states = shared_data.rti["drive_params"], shared_data.rti["drive_params_state"]
         nodes = [(f"J{j + 1}", j, sent_values(motor_KPP[j], motor_KPV[j], motor_KIV[j], motor_KPIQ[j], motor_KIIQ[j],
                                               motor_KP[j], motor_KD[j], motor_velocity_limit[j], motor_Ilim[j],
-                                              motor_voltage_limit[j], brake=BRAKE), cfg['motor_driver_type'][j])
+                                              motor_voltage_limit[j], brake=BRAKE,
+                                              speed_estimate=motor_speed_estimate_hz[j]), cfg['motor_driver_type'][j])
                  for j in range(joint_num)]
         if active_CAN_gripper:
             nodes.append(("GRIPPER", joint_num, sent_values(st.gripper_KPP, st.gripper_KPV, st.gripper_KIV,
@@ -984,6 +998,9 @@ def main():
                     if any(n == BRAKE_ON_IDLE for n, _v, _h in bad):     # coasting when idle: J2 / J3 would drop
                         send_brake_on_idle(Motor, (node,))                 # (review D12) — sent again at once
                         log_startup.warning("%s: brake on idle sent again", label)
+                    if node < joint_num and any(n in SPEED_AND_CURRENT for n, _v, _h in bad):
+                        _queue_speed_estimates_and_current_loops((node,))  # T8: a fast current loop needs both
+                        log_startup.warning("%s: the speed estimate and both current loops' gains sent again", label)
             product_id = getattr(Motor[node], "product_id", None)
             if product_id is None:
                 unnamed.append(label)
@@ -1077,7 +1094,21 @@ def main():
     # un-configure an already-armed node.
     BOOT_CONFIG_PACE_S = 0.0005
 
+    # T8 (2026-12-01, the user; TODO/gains_tuning_plan.md): each joint's speed estimate (robot XML <speed_estimate_hz>)
+    # BEFORE its gains — a fast current loop on the drive's own estimate oscillates —, and after the config the current
+    # gains to BOTH current loops (the config's frame sets the torque axis only). Twice, like the config's passes: no
+    # frame is answered; the start-up drive check (DRIVE_CHECKS_TICK) reads them back.
+    for _pass in range(2):
+        send_speed_estimates(Motor, range(joint_num), motor_speed_estimate_hz)
+        time.sleep(BOOT_CONFIG_PACE_S)
     _reload_motor_config(num_repeats=2, pace_s=BOOT_CONFIG_PACE_S)
+    for _pass in range(2):
+        send_current_gains_both_axes(Motor, range(joint_num), motor_KPIQ, motor_KIIQ)
+        time.sleep(BOOT_CONFIG_PACE_S)
+    log_startup.info("speed estimate sent before the gains: %s (robot XML <speed_estimate_hz>; '-' = not sent, the "
+                     "drive keeps its own); the current gains on both current loops of every joint",
+                     ", ".join(f"J{j + 1} {motor_speed_estimate_hz[j]:.0f} Hz"
+                               if math.isfinite(motor_speed_estimate_hz[j]) else f"J{j + 1} -" for j in range(joint_num)))
     # Every joint brakes when idle (2026-11-15): firmware 110 restores a SAVED brake-or-coast at power-up; RTI asserts
     # brake in RAM here and after each reconnect (send_brake_on_idle's docstring). A separate call, not part of
     # _reload_motor_config, whose tick-50/150/300 use must not change.
@@ -1958,7 +1989,7 @@ def main():
     def _handle_write_param(cmd_msg, cmd_dict):
         """write_param:<node>:<number>:<value> — write one drive-only parameter into the drive's RAM (utility/drive_params
         DRIVE_EDITABLE; 2026-11-16), then read it back. Only with the arm disabled; kept only after save_drive."""
-        from utility.drive_params import DRIVE_EDITABLE
+        from utility.drive_params import DRIVE_EDITABLE, JOINTS_ONLY
         parts = cmd_msg.split(":")
         try:
             node, number, value = int(parts[1]), int(parts[2]), int(parts[3])
@@ -1967,6 +1998,9 @@ def main():
             return
         why = _drive_write_refusal(node) or (None if number in DRIVE_EDITABLE else
                                               f"parameter {number} is not one the dashboard writes")
+        if not why and number in JOINTS_ONLY and node < joint_num:          # T8 (2026-12-01)
+            why = (f"RTI sends the joints' parameter {number} from the robot XML: set_pid_gains (speed_est) changes "
+                   "it, save_drive_parameter_to_xml keeps it")
         if why:
             _refused(log_handler, "write_param refused: %s", why)
             return
@@ -2625,6 +2659,10 @@ def main():
             if "vel_lim" in cmd_dict: motor_velocity_limit[_joint] = float(cmd_dict["vel_lim"])
             if "vlim"    in cmd_dict: motor_voltage_limit[_joint]  = read_XML2.clamp_voltage_limit(
                                                                          cmd_dict["vlim"])
+            if "speed_est" in cmd_dict: motor_speed_estimate_hz[_joint] = float(cmd_dict["speed_est"])
+            # T8: the estimate in force BEFORE the config, in the same tick (a 500 Hz current loop and the estimate it
+            # was tuned with arrive together; 1 frame, none when the joint has no estimate)
+            send_speed_estimates(Motor, (_joint,), motor_speed_estimate_hz)
             _reload_motor_config(num_repeats=2, motor_index=_joint)
             if (float(motor_KPIQ[_joint]), float(motor_KIIQ[_joint])) != _iq_before:
                 _send_current_gains_both_axes((_joint,))     # changed current gains go to the d loop too (11 / 12)
@@ -3748,6 +3786,10 @@ def main():
             _reload_motor_config()
             _reload_gripper_config()
             st.startup_motor_reconfig += 1
+        # T8 (2026-12-01, the user): NOT part of the block above (which stays exactly as it is) — after each of its
+        # passes, every joint's speed estimate and then both current loops' gains, queued (paced).
+        if _tick in (50, 150, 300):
+            _queue_speed_estimates_and_current_loops(range(joint_num))
 
         # ==========================================================================
         # OPTION B — read first, send early (TODO/can_tx_timing_plan.md §9; system.xml <can_read_first>, ON by default).
@@ -4170,6 +4212,7 @@ def main():
                 gripper_KPV=st.gripper_KPV, gripper_KIV=st.gripper_KIV,
                 gripper_KPP=st.gripper_KPP,
                 limits_in_force=_limits_in_force,
+                motor_speed_estimate_hz=motor_speed_estimate_hz,
             )
             # a drive whose board-id request was lost (a full CAN queue after the arm was unplugged, 2026-11-28) is
             # asked again every 2 s — the arm check, mastering and the dashboard's arm-changed banner need its id
