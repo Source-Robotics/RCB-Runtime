@@ -15,6 +15,13 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Added
 
+- For simulators: `robots/PAR6_actuators.json` holds each joint's actuator values in joint units — torque and speed
+  limits, the drive's gains, the rotor's inertia at the joint, friction — generated from the robot XML by
+  `tools/make_actuator_file.py` (run it again after changing gains, limits or friction; `--check` compares).
+  `sim/actuator_model.py` models the drive's loops and the friction from that file. On a PC with MuJoCo,
+  `tools/mujoco_arm.py` loads the description package's scene with those values (`check`), and replays a recording
+  of `api_tests/66_tracking.py` in it, reporting per joint and per phase of the motion how far the simulated arm is
+  from the measured one (`replay`, `sim/replay.py`). Nothing changes on the robot.
 - Mastering tab, **Stop survey** (temporary, for deciding the joint limits): pick a joint and an end, push the joint
   by hand onto its mechanical stop and Read. The reading is kept per arm (`temp_data/stop_survey.json`) and shown
   against the soft and hard limits, for this arm and for every arm surveyed. While a joint with a mechanical stop is
