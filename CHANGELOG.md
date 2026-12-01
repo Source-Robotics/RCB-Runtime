@@ -36,6 +36,14 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - `api_tests/83_current_loop.py`: one joint's current loop measured on the arm, with the arm disabled — a step of
   d-axis current (no torque) recorded inside the drive at several loop bandwidths: rise time, overshoot, ringing, and
   the resistance, inductance and loop delay as the drive sees them.
+- The **loop tuner**: a dashboard tab, and the same page on its own port (`tools/loop_tuner.py`, 8083), for tuning
+  one joint's control loops on the arm while the robot software runs. It shows each gain as the robot's configuration
+  has it and as the drive holds it, applies new values (a current-loop bandwidth in Hz is turned into both gains),
+  puts the configuration's values back, and saves a tune to the robot's configuration. It plots a current step, an
+  automatic sweep of current-loop bandwidths, and a recording of any three of a drive's signals during a jog or a
+  move, with runs overlaid, and keeps every run in `temp_data/joint_tune/`. While a joint holds gains that are not
+  the configuration's, its hold is watched in the motor current: if it starts to oscillate, the previous gains are
+  put back at once. How to use it: `docs/loop_tuner.md`.
 
 ### Changed
 

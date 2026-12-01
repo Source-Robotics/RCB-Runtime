@@ -1,0 +1,1374 @@
+"""The loop tuner (2026-11-30, TODO/gains_tuning_plan.md; user: "Pid loop tuner standalone tool in the rcb runtime"): one
+joint's control loops seen and tuned ON THE ARM, with the runtime UP — as a page of its own (tools/loop_tuner.py, port
+8083) and as the dashboard's "Loop tuner" tab. Both show the SAME state: one TunerModel per process.
+
+What it does:
+  gains     the XML's value, what the drive holds now and a new value for the current loop (Kp / Ki, or a bandwidth in
+            Hz turned into both from the drive's stored R and L), the speed loop, the position loop, the PD mode and
+            the voltage limit. "Apply" sends the changed ones (set_pid_gains: until RTI restarts), "Back to the XML's
+            gains" undoes them, "Save to the XML" keeps them (from the next start).
+  the hold  the joint's motor current's rms, live (RTI's shared memory, every tick): a joint whose hold starts to
+            oscillate with new gains is put back AT ONCE — after an Apply to the values from before, and by a watcher
+            that runs as long as any joint holds gains that are not the XML's (it puts the XML's back).
+  tests     a current step (a d-axis step recorded inside the drive at 6250 Hz: no torque; the arm DISABLED), the
+            automatic sweep of current-loop bandwidths with its stop rules (what api_tests/83_current_loop.py does,
+            the same code: utility/loop_tuning.py), and a plain recording of any three of the drive's signals, started
+            now or by a signal passing a level (any state: for a jog or a program's move).
+  plots     every run's three signals over time, runs overlaid; a table of each run's numbers; saved runs loaded again.
+Every run is saved under temp_data/joint_tune/.
+
+The page functions are at the end (add_loop_tuner); everything above them works without a browser and is what the
+net tests (dummy_test_scripts/test_loop_tuner.py).
+"""
+from __future__ import annotations
+
+import collections
+import contextlib
+import math
+import os
+import threading
+import time
+
+import numpy as np
+
+from utility import loop_tuning as lt
+from utility.drive_params import XML_KEYS
+from utility.loop_analysis import current_bandwidth, current_pi_gains
+
+# (the drive's parameter number, set_pid_gains' name, what it is)
+GAINS = ((11, "KPIQ", "Current loop Kp"), (12, "KIIQ", "Current loop Ki"), (9, "KPV", "Speed loop Kp"),
+         (10, "KIV", "Speed loop Ki"), (8, "KPP", "Position loop Kp"), (13, "KP", "PD mode: stiffness"),
+         (14, "KD", "PD mode: damping"), (17, "vlim", "Voltage limit, mV"))
+GAIN_KEYS = tuple(key for _n, key, _t in GAINS)
+HOLD_REF_MAX_MA = 20.0          # a joint's quiet-hold reference is never taken above this (a quiet hold is 1-10 mA rms)
+HOLD_WINDOW_S = 0.3             # the watcher's window
+SHM_RETRY_S = 10.0              # a failed attach to RTI's shared memory is tried again after this long
+NOT_WATCHED = ("THE HOLD IS NOT WATCHED here (no access to RTI's shared memory): listen to the joint, and put the "
+               "gains back yourself if it buzzes")
+REST_MODES = ("IDLE", "ACTIVE_ERROR")      # the modes in which a joint is commanded still (a disabled arm is in one)
+SPEED_PLL_MIN, SPEED_PLL_MAX = 10, 312     # the firmware's range for parameter 51, Hz
+MAX_RUNS = 60
+UNUSUAL_FACTOR = 3.0            # a new value above this many times the XML's is asked about first
+DEFAULT_SWEEP = "now,160,250,350,500"
+DEFAULT_RECORD = ("iq_setpoint", "iq", "velocity_16")
+STEP_UNITS = ("mA", "mV", "mA")
+# The plot's colours: the eight categorical hues of the dataviz reference palette for a light surface (validated there
+# for colour-blind separation), in their fixed order. A run's colour is its number's slot; a ninth is never invented.
+SERIES_COLOURS = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647")
+GRID_COLOUR = "#e7e7e7"
+CRITICAL_COLOUR = "#dc3c3d"      # a status colour: the level above which a hold counts as oscillating
+STEP_VIEW_MS = (-3.0, 40.0)      # a current step's plot opens on this part of the recording
+SIGNAL_TEXT = {"id": "d current", "ud_applied": "d voltage applied", "iq": "torque current (q)",
+               "iq_setpoint": "torque current asked", "velocity": "speed", "velocity_16": "speed",
+               "position": "position", "position_error": "position error", "uq_applied": "q voltage applied",
+               "vbus_10mV": "supply voltage"}
+
+
+class Refused(Exception):
+    """Something the tuner will not do now; the text is for the user."""
+
+
+def same(a, b) -> bool:
+    """Two gain values that are the same value (a drive answers in 32-bit floats: 0.078 comes back 0.07800000161)."""
+    if a is None or b is None:
+        return a is None and b is None
+    return math.isclose(float(a), float(b), rel_tol=2e-5, abs_tol=1e-9)
+
+
+def gains_of(params: dict) -> dict:
+    """{set_pid_gains name: value} of a drive's parameters as read (None: not answered)."""
+    return {key: (None if params.get(num) is None else float(params[num])) for num, key, _t in GAINS}
+
+
+def xml_gains(xml_cfg: dict, joint: int) -> dict:
+    """{set_pid_gains name: the robot XML's value} for a joint (1-based); a value the configuration lacks is left
+    out."""
+    out = {}
+    for num, key, _t in GAINS:
+        try:
+            v = float(xml_cfg[f"motor_{XML_KEYS[num]}"][joint - 1])
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+        if math.isfinite(v):
+            out[key] = v
+    return out
+
+
+def differing(now: dict, xml: dict) -> list:
+    """The names whose value in force is not the XML's."""
+    return [k for k in GAIN_KEYS if k in xml and now.get(k) is not None and not same(now[k], xml[k])]
+
+
+def unusual(values: dict, xml: dict, bandwidth_of=None) -> list:
+    """What to ask about before sending new gains — a typing slip is the usual cause: a value more than UNUSUAL_FACTOR
+    times the XML's (not the current loop's two, whose range is judged by the bandwidth: above BW_MAX)."""
+    out = []
+    for key in GAIN_KEYS:
+        v, x = values.get(key), xml.get(key)
+        if v is None:
+            continue
+        if key == "KPIQ" and bandwidth_of is not None:
+            bw = bandwidth_of(v)
+            if bw is not None and bw > lt.BW_MAX * 1.001:
+                out.append(f"KPIQ {float(v):.6g} is a current loop of {bw:.0f} Hz (the sweep goes to {lt.BW_MAX:g})")
+        elif key not in ("KPIQ", "KIIQ") and x is not None and x > 0 and float(v) > UNUSUAL_FACTOR * x * (1 + 1e-9):
+            out.append(f"{key} {float(v):.6g} is {float(v) / x:.1f} x the XML's {x:.6g}")
+    return out
+
+
+def gains_text(values: dict) -> str:
+    """'KPIQ 6.03, KPV 0.04' — values as short text, in the table's order."""
+    return ", ".join(f"{k} {float(values[k]):.6g}" for k in GAIN_KEYS if k in values)
+
+
+def fmt(v, digits=6) -> str:
+    """A value for the page: '' for none / not a number, else up to `digits` significant digits."""
+    if v is None:
+        return ""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    return "" if not math.isfinite(f) else f"{f:.{digits}g}"
+
+
+def joint_of_folder(name: str):
+    """The joint in a saved run's folder name ('20261130_201500_J5_current' -> 5), or None."""
+    for part in os.path.basename(name.rstrip("/")).split("_"):
+        if len(part) >= 2 and part[0] == "J" and part[1:].isdigit():
+            return int(part[1:])
+    return None
+
+
+def table_row(run: dict) -> dict:
+    """One run as a row of the results table."""
+    row = run.get("row") or {}
+    step, fit = row.get("step") or {}, row.get("fit") or {}
+    ok = run["kind"] == "step" and "error" not in step and row.get("state") == "done"
+    gains = ""
+    if row.get("kp") is not None:
+        gains = f"Kp {fmt(row['kp'], 4)}  Ki {fmt(row.get('ki'), 4)}"
+        if row.get("kpv") is not None:
+            gains += f"  KPV {fmt(row['kpv'], 4)}"
+    out = {"id": run["id"], "utc": run["utc"], "joint": f"J{run['joint']}", "label": run["label"], "gains": gains,
+           "bw": fmt(row.get("bandwidth_hz"), 3), "est": fmt(row.get("speed_pll_hz"), 3), "rise": "", "over": "",
+           "settle": "", "ripple": "", "iq": "",
+           "hold": fmt(row.get("hold_current_rms_ma"), 3), "fit": "", "note": run.get("note", "")}
+    if ok:
+        out.update({"rise": f"{step['rise_ms']:.2f}", "over": f"{step['overshoot_pct']:.1f}",
+                    "settle": f"{step['settle_ms']:.1f}", "ripple": f"{step['ripple_rms']:.1f}",
+                    "iq": f"±{fmt(row.get('iq_rest_rms_ma'), 2)} / {fmt(row.get('iq_peak_dev_ma'), 2)}"})
+        if "error" not in fit and fit:
+            out["fit"] = f"{fit['r_ohm']:.2f} Ω  {fit['l_h'] * 1e3:.2f} mH"
+    elif run["kind"] == "step" and step.get("error"):
+        out["note"] = (out["note"] + " " + step["error"]).strip()
+    return out
+
+
+def _points(x, y) -> list:
+    return [[round(float(a), 4), round(float(b), 3)] for a, b in zip(x, y)]
+
+
+def drawn_runs(runs) -> tuple:
+    """(the runs the plot draws, how many visible ones it leaves out). Runs are overlaid only when they recorded the
+    same three signals — the newest visible run decides — and each run has ONE colour, fixed by its number (the same
+    whatever else is drawn or hidden): going from the newest back, a run whose colour is already taken is left out, so
+    never more than eight are drawn and no two share a colour."""
+    shown = [r for r in runs if r.get("visible") and r.get("x") is not None]
+    if not shown:
+        return [], 0
+    signals = shown[-1]["signals"]
+    taken, drawn = set(), []
+    for r in reversed(shown):
+        slot = run_colour_slot(r)
+        if r["signals"] == signals and slot not in taken:
+            taken.add(slot)
+            drawn.append(r)
+    drawn.reverse()
+    return drawn, len(shown) - len(drawn)
+
+
+def run_colour_slot(run) -> int:
+    return (int(run["id"]) - 1) % len(SERIES_COLOURS)
+
+
+def plot_options(runs) -> dict:
+    """The plot of the visible runs (drawn_runs): three stacked graphs, one per signal, each with its own scale, over
+    the same time axis; runs overlaid, a run's three lines in its one colour. A current step opens zoomed on the step
+    (STEP_VIEW_MS; the slider shows the whole recording). {} when there is nothing to draw."""
+    drawn, left_out = drawn_runs(runs)
+    if not drawn:
+        return {}
+    newest = drawn[-1]
+    signals, units = newest["signals"], newest["units"]
+    series = []
+    for r in drawn:
+        name = f"#{r['id']} {r['label']}"
+        colour = SERIES_COLOURS[run_colour_slot(r)]
+        for k in range(3):
+            series.append({"name": name, "type": "line", "xAxisIndex": k, "yAxisIndex": k, "showSymbol": False,
+                           "lineStyle": {"width": 2, "color": colour, "join": "round", "cap": "round"},
+                           "itemStyle": {"color": colour}, "data": _points(r["x"], r["ys"][k])})
+    is_step = newest["kind"] == "step"
+    x_name = "ms from the step's start" if is_step else "ms from the trigger"
+    title = f"J{newest['joint']}" + (f"  ({left_out} more run(s) not drawn: other signals, or more than eight)"
+                                      if left_out else "")
+    grid = [{"left": 86, "right": 26, "top": 70, "height": "24%"}, {"left": 86, "right": 26, "top": "40%", "height": "22%"},
+            {"left": 86, "right": 26, "top": "68%", "bottom": 78}]
+    hair = {"lineStyle": {"color": GRID_COLOUR, "width": 1, "type": "solid"}}
+    view = {"startValue": STEP_VIEW_MS[0], "endValue": STEP_VIEW_MS[1]} if is_step else {}
+    return {
+        "animation": False,
+        "title": {"text": title, "left": "center", "textStyle": {"fontSize": 13}},
+        "legend": {"type": "scroll", "top": 26, "left": 10, "right": 10},
+        "tooltip": {"trigger": "axis", "axisPointer": {"type": "cross"}},
+        "axisPointer": {"link": [{"xAxisIndex": "all"}]},
+        "toolbox": {"right": 14, "feature": {"dataZoom": {"yAxisIndex": "none"}, "restore": {}, "saveAsImage": {}}},
+        "grid": grid,
+        "xAxis": [{"type": "value", "gridIndex": 0, "axisLabel": {"show": False}, "scale": True, "splitLine": hair},
+                  {"type": "value", "gridIndex": 1, "axisLabel": {"show": False}, "scale": True, "splitLine": hair},
+                  {"type": "value", "gridIndex": 2, "name": x_name, "nameLocation": "middle", "nameGap": 28,
+                   "scale": True, "splitLine": hair}],
+        "yAxis": [{"type": "value", "gridIndex": k, "scale": True, "nameLocation": "middle", "nameGap": 58,
+                   "splitLine": hair, "name": f"{SIGNAL_TEXT.get(signals[k], signals[k])} [{units[k]}]"}
+                  for k in range(3)],
+        "dataZoom": [{"type": "inside", "xAxisIndex": [0, 1, 2], "zoomOnMouseWheel": True, "moveOnMouseMove": True,
+                      "moveOnMouseWheel": False, **view},
+                     {"type": "slider", "xAxisIndex": [0, 1, 2], "left": 86, "right": 26, "bottom": 14, "height": 20,
+                      **view}],
+        "series": series,
+    }
+
+
+def hold_plot_options(history, reference) -> dict:
+    """The small graph of the hold: the motor current's rms over the last minute (240 windows of 0.3 s), and the level
+    at which it counts as oscillating."""
+    if not history:
+        return {}
+    t0 = history[-1][0]
+    data = [[round(t - t0, 2), round(v, 2)] for t, v in history if v == v]
+    limit = max(lt.HOLD_FACTOR * reference, reference + lt.HOLD_MARGIN_MA) if reference == reference else None
+    line = {"name": "rms", "type": "line", "showSymbol": False, "data": data,
+            "lineStyle": {"width": 2, "color": SERIES_COLOURS[0]}, "itemStyle": {"color": SERIES_COLOURS[0]}}
+    if limit is not None:
+        line["markLine"] = {"silent": True, "symbol": "none", "lineStyle": {"type": "dashed", "color": CRITICAL_COLOUR},
+                            "label": {"formatter": "oscillating", "position": "insideEndTop", "color": "#555"},
+                            "data": [{"yAxis": round(limit, 1), "name": "oscillating"}]}
+    hair = {"lineStyle": {"color": GRID_COLOUR, "width": 1, "type": "solid"}}
+    return {"animation": False, "grid": {"left": 44, "right": 12, "top": 22, "bottom": 22},
+            "tooltip": {"trigger": "axis"},
+            "xAxis": {"type": "value", "min": -72, "max": 0, "axisLabel": {"formatter": "{value} s"}, "splitLine": hair},
+            "yAxis": {"type": "value", "min": 0, "name": "mA rms", "nameGap": 6, "splitLine": hair,
+                      "max": (None if limit is None else max(round(limit * 1.2, 0), 10))},
+            "series": [line]}
+
+
+class TunerModel:
+    """The tuner's state and actions, without a page (see the module text). One per process: every page shows it.
+    Every use of the RobotClient is under `lock`; an action marks `busy` while it runs (a second one is refused).
+    For tests: `robot` (a stand-in client), `current` (the motor-current array), `state_fn() -> (state, mode)`."""
+
+    def __init__(self, xml_cfg, joint_num=6, out_root=None, robot=None, shared=None, current=None, state_fn=None,
+                 sleep=time.sleep, clock=time.monotonic, host="127.0.0.1", port=29000, watcher=True):
+        self.xml_cfg, self.joint_num = xml_cfg, int(joint_num)
+        self.out_root = out_root or os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp_data", "joint_tune")
+        self.host, self.port = host, int(port)
+        self.lock = threading.RLock()
+        self._busy_lock = threading.Lock()
+        self._data_lock = threading.Lock()     # the messages and the hold's history: appended by one thread, read by another
+        self._shm_lock = threading.Lock()      # the first attach to RTI's shared memory
+        self._robot, self._own_robot = robot, robot is None
+        self._shared, self._current, self._state_fn = shared, current, state_fn
+        self._sleep, self._clock = sleep, clock
+        self.joint = 1
+        self.params: dict = {}                 # the selected joint's drive parameters as last read
+        self.facts: dict | None = None         # ... in plain units (utility/loop_tuning.joint_facts)
+        self.read_seq = 0                      # goes up with every read of the selected joint
+        self.tuned: set = set()                # the joints that hold gains that are not the XML's (as last read)
+        self.speed_pll_before: dict = {}       # {joint: the speed estimate's Hz before this tuner changed it}
+        self.hold_ref: dict = {}               # {joint: its quiet hold's motor-current rms, mA}
+        self.hold_rms = np.full(self.joint_num, float("nan"))
+        self.hold_hist: collections.deque = collections.deque(maxlen=240)     # (time, rms) of the selected joint
+        self.auto_revert = True
+        self.busy = ""
+        self.stop_requested = False
+        self.runs: list = []
+        self.runs_rev = 0
+        self._run_id = 0
+        self.log: collections.deque = collections.deque(maxlen=60)            # (seq, UTC text, level, text)
+        self.msg_seq = 0
+        self._last_page = 0.0
+        self.hold_error = ""                   # why the hold cannot be watched ("" = it is)
+        self._shm_tried = -1e9
+        self._watch_said = -1e9
+        self._stop = threading.Event()
+        self._watcher = None
+        if watcher:
+            self._watcher = threading.Thread(target=self._watch, name="loop-tuner-hold", daemon=True)
+            self._watcher.start()
+
+    # ---- the robot, its state ----------------------------------------------------------------------------------------
+    def _client(self):
+        if self._robot is not None and self._own_robot and not getattr(self._robot, "connected", True):
+            self._drop_client()                                # the executor restarted: connect again
+        if self._robot is None:
+            from robotclient import RobotClient
+            robot = RobotClient(sync=True, name="loop tuner")
+            robot.connect(self.host, self.port)
+            self._robot = robot
+        return self._robot
+
+    def _drop_client(self):
+        if self._own_robot and self._robot is not None:
+            with contextlib.suppress(Exception):
+                self._robot.disconnect()
+            self._robot = None
+
+    def _shm(self):
+        """RTI's shared memory (attached once; a failed try — no runtime on this computer, or a layout that is not
+        the running RTI's — is not repeated for SHM_RETRY_S, and `hold_error` says why)."""
+        if self._shared is None:
+            with self._shm_lock:                               # a second caller waits for the first attach
+                if self._shared is None:
+                    if self._clock() - self._shm_tried < SHM_RETRY_S:
+                        raise RuntimeError(self.hold_error or "shared memory not attached")
+                    self._shm_tried = self._clock()
+                    try:
+                        from data import shared_data
+                        shared_data.setup()
+                    except Exception as e:                     # noqa: BLE001 — said on the page, tried again later
+                        self.hold_error = f"{type(e).__name__}: {e}"
+                        raise
+                    self._shared = shared_data
+                    self.hold_error = ""
+        return self._shared
+
+    def _motor_current(self):
+        if self._current is None:
+            try:
+                self._current = self._shm().motor["motor_current"]
+            except Exception as e:                             # noqa: BLE001 — no hold monitor here; the page says so
+                self.hold_error = self.hold_error or f"{type(e).__name__}: {e}"
+                return None
+        return self._current
+
+    def state(self) -> tuple:
+        """(robot state, mode) as RTI publishes them: ("DISABLED", "IDLE"); ("?", "?") without a runtime."""
+        if self._state_fn is not None:
+            return self._state_fn()
+        try:
+            shm = self._shm()
+            return str(shm.robot_state.get() or "?"), str(shm.robot_mode.get() or "?")
+        except Exception:                                      # noqa: BLE001 — hold_error says why
+            return "?", "?"
+
+    def at_rest(self) -> bool:
+        """The joints are commanded still (IDLE or an error's hold: a disabled arm is in one of them) — only then does
+        a restless motor current mean an oscillating hold; in a jog or a program it is the motion."""
+        return self.state()[1] in REST_MODES
+
+    def say(self, text, level="info"):
+        with self._data_lock:
+            self.msg_seq += 1
+            self.log.append((self.msg_seq, time.strftime("%H:%M:%S", time.gmtime()), level, str(text)))
+
+    def messages(self) -> list:
+        """The messages so far, oldest first: (number, UTC time, level, text)."""
+        with self._data_lock:
+            return list(self.log)
+
+    def hold_history(self) -> list:
+        """(time, rms) of the selected joint's motor current, window after window."""
+        with self._data_lock:
+            return list(self.hold_hist)
+
+    def tuned_joints(self) -> list:
+        """The joints that hold gains that are not the XML's, in order."""
+        return sorted(self.tuned.copy())
+
+    def watched_joints(self) -> list:
+        """The joints the watcher judges: those holding gains that are not the XML's, or a speed estimate this tuner
+        changed."""
+        return sorted(self.tuned.copy() | set(self.speed_pll_before.copy()))
+
+    def touch(self):
+        """A page shows the tuner now (the hold is sampled while one does, or while a joint is tuned)."""
+        self._last_page = self._clock()
+
+    def page_active(self) -> bool:
+        return self._clock() - self._last_page < 5.0
+
+    def close(self):
+        self._stop.set()
+        self._drop_client()
+
+    @contextlib.contextmanager
+    def _action(self, name):
+        """One action at a time: marks `busy`, holds the client's lock, gives the client."""
+        with self._busy_lock:
+            if self.busy:
+                raise Refused(f"Wait: '{self.busy}' is still running.")
+            self.busy = name
+            self.stop_requested = False
+        try:
+            with self.lock:
+                yield self._client()
+        except (Refused, lt.HoldOscillates, ValueError):
+            raise
+        except Exception as e:
+            if type(e).__name__ in ("RobotConnectionError", "RobotTimeout", "ConnectionError", "OSError",
+                                    "ConnectionRefusedError", "BrokenPipeError"):
+                self._drop_client()                            # the next action connects again
+            raise
+        finally:
+            self.busy = ""
+
+    @staticmethod
+    def _release(robot):
+        with contextlib.suppress(Exception):                   # not holding control is fine
+            robot.release_control()
+
+    # ---- the hold ----------------------------------------------------------------------------------------------------
+    def _hold_one(self, joint, seconds=lt.HOLD_CHECK_S) -> float:
+        current = self._motor_current()
+        if current is None:
+            return float("nan")
+        return lt.hold_current_rms(joint, seconds, current=current, sleep=self._sleep, clock=self._clock)
+
+    def _hold_all(self, seconds) -> np.ndarray:
+        current = self._motor_current()
+        if current is None:
+            return np.full(self.joint_num, float("nan"))
+        rows = []
+        t_end = self._clock() + seconds
+        while self._clock() < t_end:
+            rows.append([float(current[i]) for i in range(self.joint_num)])
+            self._sleep(0.004)
+        return np.std(np.array(rows), axis=0) if len(rows) > 5 else np.full(self.joint_num, float("nan"))
+
+    def hold_ref_of(self, joint) -> float:
+        """The joint's quiet-hold reference, mA rms (HOLD_REF_MAX_MA until it has been measured)."""
+        return float(self.hold_ref.get(joint, HOLD_REF_MAX_MA))
+
+    def hold_limit(self, joint) -> float:
+        """The rms above which the joint's hold counts as oscillating."""
+        ref = self.hold_ref_of(joint)
+        return max(lt.HOLD_FACTOR * ref, ref + lt.HOLD_MARGIN_MA)
+
+    def take_hold_reference(self, joint=None) -> float:
+        """Measure how quiet the joint holds NOW and keep it as its reference (never above HOLD_REF_MAX_MA: a joint
+        that is restless already must not make the watcher blind)."""
+        j = self.joint if joint is None else int(joint)
+        rms = self._hold_one(j, HOLD_WINDOW_S)
+        self.hold_ref[j] = min(rms, HOLD_REF_MAX_MA) if rms == rms else HOLD_REF_MAX_MA
+        return self.hold_ref[j]
+
+    def _watch(self):
+        """The watcher's thread: the motor currents' rms, window after window, while a page shows the tuner or a joint
+        is tuned; a tuned joint whose hold oscillates (the arm at rest, nothing else running) gets the XML's gains
+        back."""
+        while not self._stop.is_set():
+            try:
+                if self._motor_current() is None or not (self.watched_joints() or self.page_active()):
+                    self._stop.wait(0.5)
+                    continue
+                rms = self._hold_all(HOLD_WINDOW_S)
+                self.hold_rms = rms
+                with self._data_lock:
+                    self.hold_hist.append((time.time(), float(rms[self.joint - 1])))
+                self._judge(rms)
+            except Exception as e:                             # noqa: BLE001 — the watcher never dies
+                if time.monotonic() - self._watch_said > 60.0:
+                    self._watch_said = time.monotonic()
+                    self.say(f"The hold watcher: {type(e).__name__}: {e}", "warning")
+                self._stop.wait(1.0)
+
+    def _judge(self, rms) -> None:
+        """One window's verdict: with auto-revert on, nothing running and the arm at rest, every watched joint whose
+        motor current's rms says "oscillating" gets the XML's gains (and its speed estimate) back."""
+        if self.auto_revert and not self.busy and self.at_rest():
+            for j in self.watched_joints():
+                if lt.hold_oscillates(float(rms[j - 1]), self.hold_ref_of(j)):
+                    self._auto_revert(j, float(rms[j - 1]))
+
+    def _auto_revert(self, joint, rms):
+        """The watcher found joint's hold oscillating: the XML's gains back, at once (and the speed estimate, when this
+        tuner changed it and the arm is disabled). Skipped when an action has the client (that action watches the hold
+        itself; the next window looks again)."""
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self.busy:
+                return
+            robot = self._client()
+            self._revert_locked(robot, joint)
+            self._sleep(0.3)
+            self._read_locked(robot, joint)
+            self._release(robot)
+            self.say(f"J{joint}: THE HOLD OSCILLATED — motor current {rms:.0f} mA rms (it holds at "
+                     f"{self.hold_ref_of(joint):.1f}). The XML's gains were put back"
+                     + ("." if joint not in self.speed_pll_before else
+                        f"; its speed estimate is STILL changed (it was {self.speed_pll_before[joint]:g} Hz: a drive's "
+                        "own value is written only with the arm disabled)."), "negative")
+        except Exception as e:                                 # noqa: BLE001
+            self._drop_client()
+            self.say(f"J{joint}'s hold oscillates and the XML's gains could NOT be put back ({type(e).__name__}: {e}). "
+                     "Press 'Back to the XML's gains', or restart the runtime.", "negative")
+        finally:
+            self.lock.release()
+
+    # ---- reading, gains ----------------------------------------------------------------------------------------------
+    def xml_of(self, joint=None) -> dict:
+        return xml_gains(self.xml_cfg, self.joint if joint is None else joint)
+
+    def _read_locked(self, robot, joint=None) -> dict:
+        """Read a joint's drive (the caller holds the lock). The selected joint's values are kept for the page; any
+        joint's 'tuned' mark is renewed; its hold reference is measured the first time."""
+        j = self.joint if joint is None else int(joint)
+        params = lt.read_joint(robot, j)
+        if differing(gains_of(params), self.xml_of(j)):
+            self.tuned.add(j)
+        else:
+            self.tuned.discard(j)
+        if j not in self.hold_ref:
+            self.take_hold_reference(j)
+        if j == self.joint:
+            self.params = params
+            try:
+                self.facts = lt.joint_facts(params)
+            except ValueError as e:
+                self.facts = None
+                self.say(f"J{j}: {e} — is the drive answering, with firmware 110?", "warning")
+            self.read_seq += 1
+        return params
+
+    def select(self, joint) -> None:
+        """Another joint: read its drive."""
+        joint = int(joint)
+        if not 1 <= joint <= self.joint_num:
+            raise Refused(f"This robot has joints 1 to {self.joint_num}.")
+        with self._action("read") as robot:
+            self.joint = joint
+            self.params, self.facts = {}, None
+            with self._data_lock:
+                self.hold_hist.clear()
+            self._read_locked(robot)
+
+    def read(self) -> None:
+        """Read the selected joint's drive again — and the other joints marked as tuned: an RTI restart since has put
+        the XML's gains back on them."""
+        with self._action("read") as robot:
+            self._read_locked(robot)
+            for j in self.tuned_joints():
+                if j != self.joint:
+                    self._read_locked(robot, j)
+
+    def differs(self, joint=None, params=None) -> list:
+        """The gains of a joint that are not the XML's (the selected joint, as last read, by default)."""
+        j = self.joint if joint is None else joint
+        return differing(gains_of(self.params if params is None else params), self.xml_of(j))
+
+    def bandwidth_gains(self, hz) -> tuple:
+        """(Kp, Ki) of the current loop for a bandwidth in Hz, from the drive's stored R and L."""
+        if self.facts is None:
+            raise Refused("Read the drive first.")
+        hz = float(hz)
+        if not lt.BW_MIN <= hz <= lt.BW_MAX:
+            raise Refused(f"A current-loop bandwidth of {lt.BW_MIN:g} to {lt.BW_MAX:g} Hz.")
+        return current_pi_gains(self.facts["r_ohm"], self.facts["l_h"], hz)
+
+    def bandwidth_of(self, kp):
+        """The current loop's bandwidth in Hz for a Kp, from the drive's stored R and L (None when unknown)."""
+        if self.facts is None or kp is None or not self.facts["r_ohm"] > 0 or not self.facts["l_h"] > 0:
+            return None
+        try:
+            return float(current_bandwidth(float(kp), self.facts["r_ohm"], self.facts["l_h"]))
+        except (ValueError, ZeroDivisionError):
+            return None
+
+    def apply(self, values: dict) -> str:
+        """Send the gains that differ from what the drive holds ({set_pid_gains name: value}; None = leave). The hold
+        is watched right after: oscillating -> the values from before go back at once. -> "applied", "oscillates" or
+        "nothing"."""
+        for key, v in values.items():
+            if key not in GAIN_KEYS:
+                raise Refused(f"{key!r} is not a gain of this page.")
+            if v is not None and (not math.isfinite(float(v)) or float(v) < 0.0):
+                raise Refused(f"{key}: a number, 0 or above.")
+        with self._action("apply") as robot:
+            j = self.joint
+            now = gains_of(lt.read_joint(robot, j))
+            changed = {k: float(v) for k, v in values.items() if v is not None and not same(v, now.get(k))}
+            if not changed:
+                self.say(f"J{j}: nothing to change — the drive holds these values.")
+                return "nothing"
+            before = {k: now[k] for k in changed if now.get(k) is not None}
+            result = "applied"
+            try:
+                robot.set_pid_gains(j, **changed)
+                self.tuned.add(j)                              # the watcher covers it from here
+                self._sleep(lt.HOLD_GAIN_WAIT_S)
+                rms = self._hold_one(j, lt.HOLD_CHECK_S)
+                if self.at_rest() and lt.hold_oscillates(rms, self.hold_ref_of(j)):
+                    robot.set_pid_gains(j, **before)
+                    result = "oscillates"
+                    self.say(f"J{j}: THE HOLD OSCILLATES with {gains_text(changed)} — motor current {rms:.0f} mA rms "
+                             f"(it holds at {self.hold_ref_of(j):.1f}). The values from before are back.", "negative")
+                elif rms != rms:
+                    self.say(f"J{j}: {gains_text(changed)} applied. {NOT_WATCHED}.", "warning")
+                else:
+                    self.say(f"J{j}: {gains_text(changed)} applied"
+                             + (f"; the hold is quiet ({rms:.1f} mA rms)." if self.at_rest() else
+                                " (the hold is not judged while the arm moves)."), "positive")
+            finally:
+                self._sleep(0.3)                               # the d loop gets changed current gains a few ticks later
+                self._read_locked(robot)
+                self._release(robot)
+            return result
+
+    def _revert_locked(self, robot, joint) -> None:
+        """The XML's gains to a joint (the caller holds the lock); the speed estimate back too when this tuner changed
+        it and the arm is disabled (a drive's own values are written only then)."""
+        robot.set_pid_gains(joint, **self.xml_of(joint))
+        before = self.speed_pll_before.get(joint)
+        if before is not None and self.state()[0] == "DISABLED":
+            with contextlib.suppress(Exception):
+                robot.write_drive_parameter(joint, lt.P_SPEED_PLL, int(before))
+                self.speed_pll_before.pop(joint, None)
+
+    def back_to_xml(self, joint=None) -> None:
+        """The XML's gains back on a joint (the selected one by default)."""
+        j = self.joint if joint is None else int(joint)
+        with self._action("back to the XML") as robot:
+            try:
+                self._revert_locked(robot, j)
+                self._sleep(0.3)
+                self.say(f"J{j}: the XML's gains are back ({gains_text(self.xml_of(j))}).", "positive")
+            finally:
+                self._read_locked(robot, j)
+                self._release(robot)
+
+    def save_to_xml(self) -> list:
+        """Write the selected joint's gains in force that differ from the XML into the robot XML (each one alone, a
+        backup first: save_drive_parameter_to_xml); used from the next start. -> the names saved."""
+        with self._action("save to the XML") as robot:
+            j = self.joint
+            now = gains_of(self._read_locked(robot))
+            names = differing(now, self.xml_of(j))
+            if not names:
+                self.say(f"J{j}: the drive holds the XML's values — nothing to save.")
+                return []
+            saved = []
+            try:
+                for num, key, _t in GAINS:
+                    if key in names:
+                        robot.save_drive_parameter_to_xml(j, num, now[key])
+                        self.xml_cfg[f"motor_{XML_KEYS[num]}"][j - 1] = now[key]     # this page's copy of the XML
+                        saved.append(key)
+            finally:
+                if differing(now, self.xml_of(j)):
+                    self.tuned.add(j)
+                else:
+                    self.tuned.discard(j)
+                self._release(robot)
+                if saved:
+                    self.say(f"J{j}: saved to the robot XML: {gains_text({k: now[k] for k in saved})} — RTI sends them "
+                             "from its next start (they are in force now already).", "positive")
+            return saved
+
+    def write_speed_pll(self, hz) -> str:
+        """The drive's speed estimate bandwidth (its parameter 51, Hz; the drive's memory: it is back at the drive's
+        saved value after a power-off, RTI never sends it). The arm DISABLED; the hold is watched right after, as with
+        gains. -> "written" or "oscillates"."""
+        hz = float(hz)
+        if hz != int(hz) or not SPEED_PLL_MIN <= hz <= SPEED_PLL_MAX:
+            raise Refused(f"The speed estimate: a whole number of Hz, {SPEED_PLL_MIN} to {SPEED_PLL_MAX}.")
+        with self._action("write") as robot:
+            j = self.joint
+            self._need_disabled(robot)
+            before = lt.read_joint(robot, j).get(lt.P_SPEED_PLL)
+            if before is None:
+                raise Refused(f"J{j}'s drive did not report its speed estimate (parameter 51).")
+            result = "written"
+            try:
+                robot.write_drive_parameter(j, lt.P_SPEED_PLL, int(hz))
+                self.speed_pll_before.setdefault(j, float(before))
+                self._sleep(lt.HOLD_GAIN_WAIT_S)
+                rms = self._hold_one(j, lt.HOLD_CHECK_S)
+                if lt.hold_oscillates(rms, self.hold_ref_of(j)):
+                    robot.write_drive_parameter(j, lt.P_SPEED_PLL, int(before))
+                    result = "oscillates"
+                    self.say(f"J{j}: THE HOLD OSCILLATES with the speed estimate at {hz:g} Hz — motor current {rms:.0f} "
+                             f"mA rms. {before:g} Hz is back.", "negative")
+                elif rms != rms:
+                    self.say(f"J{j}: speed estimate {before:g} -> {hz:g} Hz (in the drive's memory). {NOT_WATCHED}.",
+                             "warning")
+                else:
+                    self.say(f"J{j}: speed estimate {before:g} -> {hz:g} Hz (in the drive's memory); the hold is "
+                             f"quiet ({rms:.1f} mA rms).", "positive")
+            finally:
+                self._sleep(0.3)
+                params = self._read_locked(robot)
+                if same(params.get(lt.P_SPEED_PLL), self.speed_pll_before.get(j)):
+                    self.speed_pll_before.pop(j, None)
+                self._release(robot)
+            return result
+
+    # ---- tests -------------------------------------------------------------------------------------------------------
+    def _need_disabled(self, robot):
+        state = robot.get_status().get("state")
+        if state != "DISABLED":
+            raise Refused(f"The robot is {state}: disable it first (a drive's own values are written only while the arm "
+                          "is disabled; its joints hold meanwhile).")
+
+    @staticmethod
+    def _need_id_zero(joint, params):
+        if params.get(lt.P_ID_SETPOINT) != 0:
+            raise Refused(f"J{joint}'s Id setpoint is {params.get(lt.P_ID_SETPOINT)} mA, not 0 — set it to 0 first (the "
+                          "dashboard's Drive parameters tab, parameter 58).")
+
+    def _session(self, robot, joint, params):
+        """A measuring session that starts from the gains in force. When those are not the XML's — or the joint's
+        speed estimate was changed here — an oscillating hold puts the XML's gains AND the speed estimate back at once
+        (not the session's start: on the arm, J5 with a faster estimate kept oscillating with the XML's gains back),
+        and a step is watched also without a gain change."""
+        own = bool(self.differs(joint, params)) or joint in self.speed_pll_before
+        session = lt.CurrentLoopSession(robot, joint, params=params, hold_rms=self._hold_one, sleep=self._sleep,
+                                        clock=self._clock, watch=own,
+                                        back_fn=(lambda: self._revert_locked(robot, joint)) if own else None)
+        session.hold_start = self.hold_ref_of(joint)
+        return session
+
+    def _after_test(self, robot, joint, end):
+        """After a session closed: its problems said, the drive read again, and — the last line of defence — a hold that
+        still oscillates with gains that are not the XML's gets the XML's."""
+        for problem in end.get("problems", ()):
+            self.say(f"!! {problem}", "negative")
+        params = self._read_locked(robot, joint)
+        rms = self._hold_one(joint, lt.HOLD_CHECK_S)
+        if (self.at_rest() and lt.hold_oscillates(rms, self.hold_ref_of(joint))
+                and (self.differs(joint, params) or joint in self.speed_pll_before)):
+            self._revert_locked(robot, joint)
+            self._sleep(0.3)
+            self._read_locked(robot, joint)
+            self._release(robot)
+            self.say(f"J{joint}: the hold still oscillated after the test ({rms:.0f} mA rms): the XML's gains (and the "
+                     "speed estimate, when it was changed) were put back.", "negative")
+
+    def _add_run(self, kind, joint, label, signals, units, x_ms, ys, row=None, note="", folder=None) -> dict:
+        self._run_id += 1
+        run = {"id": self._run_id, "kind": kind, "joint": int(joint), "label": str(label), "signals": tuple(signals),
+               "units": tuple(units), "x": (None if x_ms is None else np.asarray(x_ms, dtype=np.float64)),
+               "ys": [np.asarray(y, dtype=np.float64) for y in (ys or ())], "row": row or {}, "note": note,
+               "visible": x_ms is not None, "utc": time.strftime("%H:%M:%S", time.gmtime()), "folder": folder}
+        self.runs.append(run)
+        del self.runs[:-MAX_RUNS]
+        self.runs_rev += 1
+        return run
+
+    def _add_step_row(self, joint, row, note="") -> dict:
+        """A result row of utility/loop_tuning (a step, or why there is none) as a run."""
+        state = row.get("state")
+        if state == "done":
+            if row.get("too_fast"):
+                note = (note + f" too fast: {row['too_fast']}").strip()
+            if row.get("lost"):
+                note = (note + f" {row['lost']} samples lost").strip()
+            return self._add_run("step", joint, row["label"], lt.SIGNALS, STEP_UNITS, row["t_ms"],
+                                 (row["id_ma"], row["ud_mv"], row["iq_ma"]), row=row, note=note)
+        if state == "hold oscillates":
+            note = (f"THE HOLD OSCILLATED {row.get('during', '')}: {row.get('hold_current_rms_ma', float('nan')):.0f} mA "
+                    "rms — the gains were put back")
+        elif state == "not tried":
+            note = "not tried"
+        else:
+            note = f"the recording ended as {state!r}: no data"
+        return self._add_run("step", joint, row.get("label", ""), lt.SIGNALS, STEP_UNITS, None, None, row=row, note=note)
+
+    def current_step(self, step_ma=500.0, label="") -> dict | None:
+        """One d-axis current step at the gains in force (no torque: the joint does not move), recorded inside the
+        drive; the arm DISABLED. The step is made smaller when its first voltage would pass 80 % of the voltage limit.
+        -> the run, or None when the hold oscillated."""
+        with self._action("current step") as robot:
+            j = self.joint
+            self._need_disabled(robot)
+            params = lt.read_joint(robot, j)
+            facts = lt.joint_facts(params)
+            self._need_id_zero(j, params)
+            step = lt.unclipped_step(lt.bounded_step(step_ma, facts["ilim_ma"]), [(facts["kpiq"], facts["kiiq"])],
+                                     params[lt.P_VLIM])
+            entry = {"label": label or f"{facts['bandwidth_hz']:.0f} Hz, KPV {facts['kpv']:.4g}", "kp": facts["kpiq"],
+                     "ki": facts["kiiq"], "kpv": facts["kpv"], "bandwidth_hz": facts["bandwidth_hz"]}
+            session = self._session(robot, j, params)
+            run, row = None, None
+            try:
+                row = lt.measure_step(session, step, entry)
+                run = self._add_step_row(j, row)
+            except lt.HoldOscillates as h:
+                self._add_step_row(j, {**entry, "state": "hold oscillates", "during": h.when,
+                                       "hold_current_rms_ma": h.now, "hold_start_rms_ma": h.start})
+                self.say(f"J{j}: THE HOLD OSCILLATED {h.when} ({h.now:.0f} mA rms): the step was taken away and the "
+                         "XML's gains put back.", "negative")
+            finally:
+                self._after_test(robot, j, session.close())
+            if run is not None and row is not None and row.get("state") == "done":
+                run["folder"] = lt.save_results(self.out_root, j, facts, [row])
+                self.say(f"J{j}: a {step} mA current step at {entry['label']} — {lt.format_row(row).strip()[:160]}",
+                         "positive")
+            return run
+
+    def sweep(self, text=DEFAULT_SWEEP, step_ma=500.0, kpv=None, repeats=1) -> list:
+        """The automatic sweep (what api_tests/83_current_loop.py does): each entry of `text` — "asfound", "now" or a
+        current-loop bandwidth in Hz, rising — set on both current loops, the hold checked, a step recorded; it ends
+        at the first that is too fast or whose hold oscillates. `kpv`: a LOWER speed gain set with every entry. At the
+        end the gains it started with are back. The arm DISABLED. -> the result rows."""
+        words = lt.parse_bandwidths(text)
+        with self._action("sweep") as robot:
+            j = self.joint
+            self._need_disabled(robot)
+            params = lt.read_joint(robot, j)
+            facts = lt.joint_facts(params)
+            self._need_id_zero(j, params)
+            if kpv is not None and not 0.0 < float(kpv) <= facts["kpv"] * (1.0 + 1e-9):
+                raise Refused(f"The sweep's KPV: above 0 and at most the KPV in force ({facts['kpv']:g}) — it only "
+                              "lowers the speed gain.")
+            plan = lt.plan_entries(words, facts, kpv=(None if kpv is None else float(kpv)))
+            step = lt.unclipped_step(lt.bounded_step(step_ma, facts["ilim_ma"]),
+                                     [(e["kp"], e["ki"]) for e in plan if e["kp"] is not None], params[lt.P_VLIM])
+            session = self._session(robot, j, params)
+            results: list = []
+            self.say(f"J{j}: sweep {', '.join(e['label'] for e in plan)} with a {step} mA step"
+                     + (f", KPV {float(kpv):g}" if kpv is not None else "") + " …")
+            try:
+                results = lt.run_sweep(session, plan, step, repeats=repeats,
+                                       on_result=lambda row: self._add_step_row(j, row),
+                                       should_stop=lambda: self.stop_requested)
+            finally:
+                self._after_test(robot, j, session.close())
+            folder = lt.save_results(self.out_root, j, facts, results)
+            done = [r for r in results if r.get("state") == "done"]
+            ended = next((r for r in results if r.get("state") == "hold oscillates" or r.get("too_fast")), None)
+            self.say(f"J{j}: sweep done — {len(done)} step(s) recorded"
+                     + (f"; it ended at {ended['label']} ("
+                        + ("the hold oscillated" if ended.get("state") == "hold oscillates" else "too fast") + ")"
+                        if ended else "")
+                     + f". The gains it started with are back. Saved: {os.path.basename(folder)}", "positive")
+            return results
+
+    def record(self, signals=DEFAULT_RECORD, divider=1, trigger="now", level=0, pretrigger=0, timeout=10.0,
+               label="") -> dict | None:
+        """A plain recording of three of the drive's signals (1024 samples, one every `divider` loops of 160 us),
+        started now or when the first signal passes `level`. Changes nothing: any state, any mode. -> the run, or None
+        when it ended without data."""
+        with self._action("record") as robot:
+            j = self.joint
+            cap = lt.record(robot, j, signals, divider, trigger, level, pretrigger, timeout)
+            if cap.get("state") != "done":
+                self.say(f"J{j}: the recording ended as {cap.get('state')!r} — no data"
+                         + (" (the first signal never passed the level)." if trigger != "now" else "."), "warning")
+                return None
+            span_ms = 1024 * int(divider) * lt.LOOP_S * 1e3
+            label = label or f"{'/'.join(cap['signals'])} {span_ms:.0f} ms"
+            folder = lt.save_record(self.out_root, j, cap, label)
+            run = self._add_run("record", j, label, cap["signals"], cap["units"],
+                                np.asarray(cap["time_s"], dtype=np.float64) * 1e3, cap["channels"],
+                                note=(f"{cap['lost']} samples lost" if cap.get("lost") else ""), folder=folder)
+            self.say(f"J{j}: recorded {', '.join(cap['signals'])} over {span_ms:.0f} ms.", "positive")
+            return run
+
+    # ---- runs --------------------------------------------------------------------------------------------------------
+    def saved_folders(self, limit=60) -> list:
+        """The saved runs' folder names, newest first."""
+        try:
+            names = [n for n in os.listdir(self.out_root)
+                     if n.endswith(("_current", "_record")) and os.path.isdir(os.path.join(self.out_root, n))]
+        except OSError:
+            return []
+        return sorted(names, reverse=True)[:limit]
+
+    def load(self, name) -> int:
+        """A saved folder's runs into the list again. -> how many."""
+        folder = os.path.join(self.out_root, os.path.basename(str(name)))
+        joint = joint_of_folder(folder) or 0
+        short = os.path.basename(folder)[:15]
+        if folder.endswith("_record"):
+            try:
+                rec = lt.load_record(folder)
+            except (OSError, KeyError, ValueError) as e:
+                raise Refused(f"{os.path.basename(folder)} could not be read ({e}).") from None
+            self._add_run("record", joint, rec.get("label") or short, rec.get("signals") or ("a", "b", "c"),
+                          rec.get("units") or ("", "", ""), rec["t"] * 1e3, rec["channels"], note=f"loaded {short}",
+                          folder=folder)
+            return 1
+        rows = lt.load_results(folder)
+        for row in rows:
+            self._add_step_row(joint, row, note=f"loaded {short}")
+        if not rows:
+            raise Refused(f"{os.path.basename(folder)} holds no recording.")
+        return len(rows)
+
+    def set_visible(self, ids) -> None:
+        ids = set(ids)
+        for run in self.runs:
+            run["visible"] = run["id"] in ids and run["x"] is not None
+        self.runs_rev += 1
+
+    def clear_runs(self) -> None:
+        self.runs.clear()
+        self.runs_rev += 1
+
+
+_MODEL: list = [None]
+
+
+def get_model(xml_cfg=None, joint_num=6, shared=None) -> TunerModel:
+    """The process's one TunerModel (made at the first call: the dashboard builds its page again at every page load,
+    the state must not start over). A later call with a configuration replaces the model's copy of the XML: the
+    dashboard reads the file again at every page load, and a value saved from another tab is in it."""
+    if _MODEL[0] is None:
+        if xml_cfg is None:
+            raise ValueError("the first call needs the robot's configuration")
+        _MODEL[0] = TunerModel(xml_cfg, joint_num=joint_num, shared=shared)
+    elif xml_cfg is not None:
+        _MODEL[0].xml_cfg = xml_cfg
+    return _MODEL[0]
+
+
+# ---- the page --------------------------------------------------------------------------------------------------------
+def add_loop_tuner(model: TunerModel, is_visible=None):
+    """Build the tuner's page into the current NiceGUI container. `is_visible()`: whether it is shown (the dashboard's
+    tab; always, on its own page). The first time a page shows it, the selected joint's drive is read (what the model
+    last read may be from before an RTI restart). Returns the elements a test may want."""
+    from nicegui import run, ui
+
+    from utility.drive_capture import SIGNAL_TABLE
+
+    seen = {"read": -1, "runs": -1, "msg": 0, "hold": 0.0, "syncing": False, "opened": False}
+    built_seq = model.msg_seq           # what was said before this page: shown in its log, not as notifications
+    inputs: dict = {}
+    xml_labels: dict = {}
+    now_labels: dict = {}
+
+    async def act(fn, *args, **kwargs):
+        """Run one of the model's actions off the page's thread; what it refuses or what fails is shown, never raised."""
+        try:
+            return await run.io_bound(fn, *args, **kwargs)
+        except (Refused, ValueError) as e:
+            ui.notify(str(e), type="warning", timeout=9000, multi_line=True)
+        except lt.HoldOscillates as e:
+            ui.notify(str(e), type="negative", timeout=12000, multi_line=True)
+        except Exception as e:                                 # noqa: BLE001 — a page never dies on a refused command
+            text = f"{type(e).__name__}: {e}"
+            if getattr(e, "code", "") == "CONTROL_HELD":
+                text = ("Another client holds control of the robot (the dashboard keeps it for 5 s after its last "
+                        "command, and while a jog button is held): try again in a moment. " + text)
+            ui.notify(text, type="negative", timeout=12000, multi_line=True)
+        return None
+
+    def card_title(text, sub=""):
+        ui.label(text).classes("text-xs font-semibold text-gray-600 uppercase tracking-wide")
+        if sub:
+            ui.label(sub).classes("text-xs text-gray-500")
+
+    # ---- top: the joint, the state ----
+    with ui.row().classes("items-center gap-3 w-full"):
+        ui.label("Loop tuner").classes("text-lg font-bold")
+        joint_sel = ui.toggle({j: f"J{j}" for j in range(1, model.joint_num + 1)}, value=model.joint).props(
+            "dense no-caps")
+        read_btn = ui.button("Read the drive", icon="download").props("outline size=sm")
+        state_lbl = ui.label("").classes("text-sm font-mono")
+        busy_spin = ui.spinner(size="sm")
+        busy_lbl = ui.label("").classes("text-sm text-blue-700")
+    banner = ui.row().classes("w-full items-center gap-3 bg-amber-100 border border-amber-300 rounded px-3 py-1")
+    with banner:
+        ui.icon("warning").classes("text-amber-700")
+        banner_lbl = ui.label("").classes("text-sm text-amber-900")
+        back_btn = ui.button("Back to the XML's gains", icon="undo").props("size=sm color=warning")
+
+    with ui.row().classes("w-full no-wrap items-start gap-3"):
+        # ---- left: gains, the hold, tests ----
+        with ui.column().classes("gap-2").style("width: 470px; min-width: 470px"):
+            with ui.card().classes("w-full"):
+                card_title("Gains", "What the drive holds now, the robot XML's value, and a new value to try. 'Apply' "
+                                    "sends the changed ones; they last until RTI restarts.")
+                facts_lbl = ui.label("").classes("text-xs font-mono text-gray-700")
+                with ui.grid(columns="minmax(150px,1.4fr) 1fr 1fr 110px").classes("w-full items-center gap-x-2 gap-y-0"):
+                    for head in ("", "XML", "drive now", "new"):
+                        ui.label(head).classes("text-xs text-gray-500")
+                    for _num, key, text in GAINS:
+                        ui.label(text).classes("text-sm")
+                        xml_labels[key] = ui.label("").classes("text-sm font-mono text-gray-600")
+                        now_labels[key] = ui.label("").classes("text-sm font-mono")
+                        inputs[key] = ui.number(format="%.6g").props("dense outlined").classes("w-full")
+                with ui.row().classes("items-center gap-2 mt-1"):
+                    bw_in = ui.number("Current loop, Hz", min=lt.BW_MIN, max=lt.BW_MAX, format="%.4g").props(
+                        "dense outlined").classes("w-36")
+                    bw_btn = ui.button("Fill Kp / Ki").props("outline size=sm")
+                    bw_lbl = ui.label("").classes("text-xs text-gray-600")
+                with ui.row().classes("items-center gap-2 mt-1"):
+                    apply_btn = ui.button("Apply", icon="bolt").props("color=primary size=sm")
+                    reset_btn = ui.button("Reset the new values").props("flat size=sm")
+                    save_btn = ui.button("Save to the XML…", icon="save").props("outline size=sm")
+                ui.label("A changed current gain goes to BOTH current loops (torque and field). The hold is watched "
+                         "right after an Apply: oscillating = the values from before go back at once.").classes(
+                    "text-xs text-gray-500")
+                with ui.row().classes("items-center gap-2 mt-1"):
+                    pll_in = ui.number("Speed estimate, Hz", min=SPEED_PLL_MIN, max=SPEED_PLL_MAX, step=1,
+                                       format="%d").props("dense outlined").classes("w-36")
+                    pll_btn = ui.button("Write to the drive").props("outline size=sm")
+                    pll_lbl = ui.label("").classes("text-xs text-gray-600")
+                ui.label("The drive's own speed filter (its parameter 51): higher = less lag for the speed loop, more "
+                         "noise. Arm disabled; in the drive's memory only (back at its saved value after a power-off)."
+                         ).classes("text-xs text-gray-500")
+
+            with ui.card().classes("w-full"):
+                card_title("The hold", "The joint's motor current, its rms over 0.3 s. A hold that oscillates shows "
+                                       "here at once (and you hear it).")
+                with ui.row().classes("items-center gap-3"):
+                    hold_lbl = ui.label("").classes("text-sm font-mono")
+                    hold_badge = ui.badge("").classes("text-xs")
+                    ref_btn = ui.button("Take the reference now").props("flat size=sm")
+                hold_chart = ui.echart({"animation": False}).classes("w-full").style("height: 120px")
+                auto_sw = ui.switch("Put the XML's gains back when a tuned joint's hold oscillates",
+                                    value=model.auto_revert).classes("text-sm")
+                tuned_lbl = ui.label("").classes("text-xs text-gray-600")
+
+            with ui.card().classes("w-full"):
+                card_title("Tests")
+                with ui.tabs().props("dense no-caps").classes("w-full") as test_tabs:
+                    t_step = ui.tab("Current step")
+                    t_sweep = ui.tab("Sweep")
+                    t_rec = ui.tab("Record")
+                with ui.tab_panels(test_tabs, value=t_step).classes("w-full"):
+                    with ui.tab_panel(t_step).classes("p-1"):
+                        ui.label("A step of field current (d axis): no torque, the joint does not move. Recorded "
+                                 "inside the drive at 6250 Hz, at the gains in force. Arm DISABLED.").classes(
+                            "text-xs text-gray-500")
+                        with ui.row().classes("items-center gap-2"):
+                            step_ma = ui.number("Step, mA", value=500, min=50, max=lt.MAX_STEP_MA, step=50,
+                                                format="%d").props("dense outlined").classes("w-28")
+                            step_label = ui.input("Label (optional)").props("dense outlined").classes("w-44")
+                            step_btn = ui.button("Step", icon="play_arrow").props("color=primary size=sm")
+                    with ui.tab_panel(t_sweep).classes("p-1"):
+                        ui.label("The automatic sweep: each bandwidth set on both current loops, the hold checked, a "
+                                 "step recorded — rising, ending at the first that is too fast or whose hold "
+                                 "oscillates. 'now' = the gains in force, 'asfound' = nothing changed. At the end the "
+                                 "gains it started with are back. Arm DISABLED.").classes("text-xs text-gray-500")
+                        with ui.row().classes("items-center gap-2"):
+                            sweep_text = ui.input("Bandwidths", value=DEFAULT_SWEEP).props("dense outlined").classes(
+                                "w-56")
+                            sweep_kpv = ui.number("KPV (lower, optional)", format="%.5g").props(
+                                "dense outlined clearable").classes("w-40")
+                        with ui.row().classes("items-center gap-2"):
+                            sweep_step = ui.number("Step, mA", value=500, min=50, max=lt.MAX_STEP_MA, step=50,
+                                                   format="%d").props("dense outlined").classes("w-28")
+                            sweep_rep = ui.number("Steps each", value=1, min=1, max=5, step=1, format="%d").props(
+                                "dense outlined").classes("w-24")
+                            sweep_btn = ui.button("Run the sweep", icon="play_arrow").props("color=primary size=sm")
+                            stop_btn = ui.button("Stop", icon="stop").props("color=negative outline size=sm")
+                    with ui.tab_panel(t_rec).classes("p-1"):
+                        ui.label("Any three of the drive's signals, 1024 samples. Changes nothing: works in any state "
+                                 "— start it, then jog or run a move; or let the first signal start it by passing a "
+                                 "level.").classes("text-xs text-gray-500")
+                        names = sorted(SIGNAL_TABLE)
+                        with ui.row().classes("items-center gap-2"):
+                            rec_a = ui.select(names, value=DEFAULT_RECORD[0], label="Signal 1").props(
+                                "dense outlined").classes("w-36")
+                            rec_b = ui.select(names, value=DEFAULT_RECORD[1], label="Signal 2").props(
+                                "dense outlined").classes("w-36")
+                            rec_c = ui.select(names, value=DEFAULT_RECORD[2], label="Signal 3").props(
+                                "dense outlined").classes("w-36")
+                        with ui.row().classes("items-center gap-2"):
+                            rec_div = ui.number("One sample every N loops", value=16, min=1, max=2000, step=1,
+                                                format="%d").props("dense outlined").classes("w-44")
+                            rec_span = ui.label("").classes("text-xs text-gray-600")
+                        with ui.row().classes("items-center gap-2"):
+                            rec_trig = ui.select({"now": "start now", "rising": "signal 1 rises through",
+                                                  "falling": "signal 1 falls through"}, value="now",
+                                                 label="Start").props("dense outlined").classes("w-48")
+                            rec_level = ui.number("Level", value=0, format="%d").props("dense outlined").classes("w-24")
+                            rec_pre = ui.number("Samples before", value=100, min=0, max=1023, step=1,
+                                                format="%d").props("dense outlined").classes("w-28")
+                        with ui.row().classes("items-center gap-2"):
+                            rec_wait = ui.number("Wait for it, s", value=20, min=1, max=120, format="%d").props(
+                                "dense outlined").classes("w-28")
+                            rec_label = ui.input("Label (optional)").props("dense outlined").classes("w-44")
+                            rec_btn = ui.button("Record", icon="fiber_manual_record").props("color=primary size=sm")
+            with ui.card().classes("w-full"):
+                card_title("Messages")
+                log = ui.log(max_lines=40).classes("w-full text-xs").style("height: 150px")
+
+        # ---- right: the plot, the runs ----
+        with ui.column().classes("gap-2 grow").style("min-width: 0"):
+            with ui.card().classes("w-full"):
+                empty = ui.label("No run yet. Read a drive, then run a test — or load a saved run below.").classes(
+                    "text-sm text-gray-500 py-10 w-full text-center")
+                plot = ui.echart({"animation": False}).classes("w-full").style("height: min(640px, calc(100vh - 330px))")
+                plot.set_visibility(False)
+                ui.label("Wheel or pinch zooms, drag pans, the slider shows the whole recording; a run keeps its "
+                         "colour; the table below chooses which runs are drawn (eight at most).").classes(
+                    "text-xs text-gray-500")
+            with ui.card().classes("w-full"):
+                with ui.row().classes("items-center gap-2 w-full"):
+                    card_title("Runs")
+                    ui.space()
+                    load_sel = ui.select([], label="A saved run").props("dense outlined").classes("w-72")
+                    load_btn = ui.button("Load", icon="folder_open").props("outline size=sm")
+                    clear_btn = ui.button("Clear the list", icon="delete").props("flat size=sm")
+                columns = [{"name": n, "label": lab, "field": n, "align": al} for n, lab, al in (
+                    ("id", "#", "right"), ("utc", "UTC", "left"), ("joint", "", "left"), ("label", "Run", "left"),
+                    ("gains", "Gains", "left"), ("bw", "Loop Hz", "right"), ("est", "Speed est. Hz", "right"),
+                    ("rise", "Rise ms", "right"),
+                    ("over", "Over %", "right"), ("settle", "Settle ms", "right"), ("ripple", "Ripple mA", "right"),
+                    ("iq", "Iq rest / moved mA", "right"), ("hold", "Hold mA", "right"), ("fit", "R, L seen", "left"),
+                    ("note", "", "left"))]
+                table = ui.table(columns=columns, rows=[], row_key="id", selection="multiple").classes(
+                    "w-full").props("dense flat wrap-cells")
+
+    # ---- actions ----
+    def new_values() -> dict:
+        return {key: (None if inputs[key].value is None else float(inputs[key].value)) for key in GAIN_KEYS}
+
+    async def on_joint(e):
+        if seen["syncing"] or e.value is None or int(e.value) == model.joint:
+            return
+        await act(model.select, int(e.value))
+
+    async def on_apply():
+        values = new_values()
+        doubts = unusual(values, model.xml_of(), model.bandwidth_of)
+        if doubts:
+            with ui.dialog() as dlg, ui.card().classes("max-w-xl"):
+                ui.label(f"Apply these to J{model.joint}?").classes("text-lg font-bold")
+                for text in doubts:
+                    ui.label(text).classes("text-sm")
+                ui.label("The hold is watched right after and the values from before go back when it oscillates — "
+                         "but a joint can jump before that.").classes("text-sm text-gray-600")
+                with ui.row().classes("gap-2 justify-end w-full mt-2"):
+                    ui.button("Cancel", on_click=lambda: dlg.submit(False)).props("outline")
+                    ui.button("Apply", on_click=lambda: dlg.submit(True)).props("color=warning")
+            if not await dlg:
+                return
+        await act(model.apply, values)
+
+    async def on_back():
+        await act(model.back_to_xml)
+
+    def fill_inputs():
+        now = gains_of(model.params)
+        for key in GAIN_KEYS:
+            inputs[key].value = now.get(key)
+        bw = model.bandwidth_of(now.get("KPIQ"))
+        bw_in.value = None if bw is None else round(bw, 1)
+        if model.facts is not None and model.facts.get("speed_pll_hz") is not None:
+            pll_in.value = int(model.facts["speed_pll_hz"])
+
+    def on_fill_bw():
+        if bw_in.value is None:
+            ui.notify("Type a bandwidth in Hz first", type="warning")
+            return
+        try:
+            kp, ki = model.bandwidth_gains(bw_in.value)
+        except Refused as e:
+            ui.notify(str(e), type="warning")
+            return
+        inputs["KPIQ"].value = round(kp, 5)
+        inputs["KIIQ"].value = round(ki, 6)
+
+    async def on_save():
+        names = model.differs()
+        if not names:
+            ui.notify("The drive holds the XML's values — nothing to save", type="info")
+            return
+        now = gains_of(model.params)
+        with ui.dialog() as dlg, ui.card().classes("max-w-xl"):
+            ui.label(f"Save J{model.joint}'s gains to the robot XML?").classes("text-lg font-bold")
+            ui.label(gains_text({k: now[k] for k in names})).classes("font-mono text-sm")
+            ui.label("Each value replaces the XML's (a backup of the file is kept). RTI sends them from its next "
+                     "start; they are in force now already.").classes("text-sm")
+            with ui.row().classes("gap-2 justify-end w-full mt-2"):
+                ui.button("Cancel", on_click=lambda: dlg.submit(False)).props("outline")
+                ui.button("Save", on_click=lambda: dlg.submit(True)).props("color=primary")
+        if await dlg:
+            await act(model.save_to_xml)
+
+    async def on_pll():
+        if pll_in.value is None:
+            ui.notify("Type the speed estimate's Hz first", type="warning")
+            return
+        await act(model.write_speed_pll, pll_in.value)
+
+    async def on_step():
+        await act(model.current_step, float(step_ma.value or 0), str(step_label.value or "").strip())
+
+    async def on_sweep():
+        await act(model.sweep, str(sweep_text.value or ""), float(sweep_step.value or 0),
+                  (None if sweep_kpv.value in (None, "") else float(sweep_kpv.value)), int(sweep_rep.value or 1))
+
+    def on_stop():
+        model.stop_requested = True
+        ui.notify("The sweep stops after the step it is recording", type="info")
+
+    async def on_record():
+        await act(model.record, (rec_a.value, rec_b.value, rec_c.value), int(rec_div.value or 1), rec_trig.value,
+                  int(rec_level.value or 0), (int(rec_pre.value or 0) if rec_trig.value != "now" else 0),
+                  float(rec_wait.value or 10), str(rec_label.value or "").strip())
+
+    async def on_load():
+        if not load_sel.value:
+            ui.notify("Choose a saved run first", type="warning")
+            return
+        await act(model.load, load_sel.value)
+
+    async def on_ref():
+        ref = await act(model.take_hold_reference)
+        if ref is not None:
+            ui.notify(f"J{model.joint} holds at {ref:.1f} mA rms: the reference", type="info")
+
+    def on_select(_e):
+        if seen["syncing"]:
+            return
+        model.set_visible([r["id"] for r in table.selected])
+
+    joint_sel.on_value_change(on_joint)
+    read_btn.on_click(lambda: act(model.read))
+    back_btn.on_click(on_back)
+    apply_btn.on_click(on_apply)
+    reset_btn.on_click(fill_inputs)
+    save_btn.on_click(on_save)
+    bw_btn.on_click(on_fill_bw)
+    pll_btn.on_click(on_pll)
+    step_btn.on_click(on_step)
+    sweep_btn.on_click(on_sweep)
+    stop_btn.on_click(on_stop)
+    rec_btn.on_click(on_record)
+    load_btn.on_click(on_load)
+    clear_btn.on_click(model.clear_runs)
+    ref_btn.on_click(on_ref)
+    auto_sw.on_value_change(lambda e: setattr(model, "auto_revert", bool(e.value)))
+    table.on_select(on_select)
+
+    buttons = (read_btn, back_btn, apply_btn, save_btn, pll_btn, step_btn, sweep_btn, rec_btn, load_btn)
+
+    def refresh():
+        # messages first, whatever tab the page shows: "the XML's gains were put back" must reach a user who is jogging
+        for seq, utc, level, text in model.messages():
+            if seq > seen["msg"]:
+                seen["msg"] = seq
+                log.push(f"{utc}  {text}")
+                if seq > built_seq and level in ("negative", "warning"):
+                    ui.notify(text, type=level, timeout=15000, multi_line=True, close_button=True)
+        if is_visible is not None and not is_visible():
+            return
+        model.touch()
+        if not seen["opened"]:
+            seen["opened"] = True
+            if not model.busy:
+                ui.timer(0.05, lambda: act(model.read), once=True)
+        state, mode = model.state()
+        state_lbl.set_text(f"{state} · {mode}")
+        busy = model.busy
+        busy_spin.set_visibility(bool(busy))
+        busy_lbl.set_text(f"{busy} …" if busy else "")
+        for b in buttons:
+            b.set_enabled(not busy)
+        stop_btn.set_enabled(busy == "sweep")
+        disabled = state == "DISABLED"
+        if not busy:
+            for b in (step_btn, sweep_btn, pll_btn):
+                b.set_enabled(disabled)
+        # the joint, its gains
+        if joint_sel.value != model.joint:
+            seen["syncing"] = True
+            joint_sel.value = model.joint
+            seen["syncing"] = False
+        if seen["read"] != model.read_seq:
+            first = seen["read"] == -1
+            seen["read"] = model.read_seq
+            now, xml = gains_of(model.params), model.xml_of()
+            for key in GAIN_KEYS:
+                xml_labels[key].set_text(fmt(xml.get(key)))
+                now_labels[key].set_text(fmt(now.get(key)) if model.params else "—")
+                now_labels[key].classes(remove="text-amber-700 font-bold")
+                if model.params and key in xml and now.get(key) is not None and not same(now[key], xml[key]):
+                    now_labels[key].classes(add="text-amber-700 font-bold")
+            f = model.facts
+            facts_lbl.set_text("" if f is None else
+                               f"J{model.joint}: R {f['r_ohm']:.2f} Ω, L {f['l_h'] * 1e3:.2f} mH stored · current loop "
+                               f"{f['bandwidth_hz']:.0f} Hz · current limit {f['ilim_ma']:.0f} mA · Id setpoint "
+                               f"{f['id_setpoint_ma']:.0f} mA")
+            bw_lbl.set_text("" if f is None else f"now {f['bandwidth_hz']:.0f} Hz")
+            pll_lbl.set_text("" if f is None or f.get("speed_pll_hz") is None else f"now {f['speed_pll_hz']:.0f} Hz")
+            if model.params or first:
+                fill_inputs()
+        tuned = model.tuned_joints()
+        banner.set_visibility(bool(tuned) or bool(model.speed_pll_before))
+        if tuned or model.speed_pll_before:
+            parts = []
+            if model.joint in tuned:
+                names = model.differs()
+                parts.append(f"J{model.joint} runs gains that are not the XML's: "
+                             f"{gains_text({k: gains_of(model.params)[k] for k in names})}")
+            others = [f"J{j}" for j in tuned if j != model.joint]
+            if others:
+                parts.append(f"{', '.join(others)} also hold{'s' if len(others) == 1 else ''} gains of "
+                             f"{'its' if len(others) == 1 else 'their'} own (select the joint to put them back)")
+            for j, before in sorted(model.speed_pll_before.items()):
+                parts.append(f"J{j}'s speed estimate was {before:g} Hz before")
+            banner_lbl.set_text(" · ".join(parts) + ". Gains last until RTI restarts, a speed estimate until the "
+                                                     "drive is switched off.")
+            back_btn.set_visibility(model.joint in tuned or model.joint in model.speed_pll_before)
+        watched = model.watched_joints()
+        tuned_lbl.set_text("Watching: " + (", ".join(f"J{j}" for j in watched) if watched else "no joint is tuned")
+                           + ("" if model.at_rest() else " — not judged while the arm moves"))
+        # the hold
+        j = model.joint
+        rms = float(model.hold_rms[j - 1]) if j - 1 < len(model.hold_rms) else float("nan")
+        ref, limit = model.hold_ref_of(j), model.hold_limit(j)
+        restless = rms == rms and rms > limit
+        if model.hold_error:
+            hold_lbl.set_text(f"{NOT_WATCHED}. ({model.hold_error[:160]})")
+            hold_badge.set_text("NOT WATCHED")
+            hold_badge.props("color=warning")
+        else:
+            hold_lbl.set_text(f"J{j}: {fmt(rms, 3) or '—'} mA rms · holds at {ref:.1f} · oscillating above {limit:.0f}")
+            hold_badge.set_text("RESTLESS" if restless else "quiet")
+            hold_badge.props(f"color={'negative' if restless else 'positive'}")
+        t_now = time.monotonic()
+        if t_now - seen["hold"] >= 1.0:
+            seen["hold"] = t_now
+            opts = hold_plot_options(model.hold_history(), ref)
+            if opts:
+                hold_chart.options.clear()
+                hold_chart.options.update(opts)
+                hold_chart.update()
+        rec_span.set_text(f"= {1024 * int(rec_div.value or 1) * lt.LOOP_S:.2f} s, "
+                          f"{1.0 / (int(rec_div.value or 1) * lt.LOOP_S):.0f} samples a second")
+        # the runs
+        if seen["runs"] != model.runs_rev:
+            seen["runs"] = model.runs_rev
+            runs = list(model.runs)
+            seen["syncing"] = True
+            table.rows = [table_row(r) for r in reversed(runs)]
+            visible = {r["id"] for r in runs if r["visible"]}
+            table.selected = [row for row in table.rows if row["id"] in visible]
+            table.update()
+            seen["syncing"] = False
+            opts = plot_options(runs)
+            plot.set_visibility(bool(opts))
+            empty.set_visibility(not opts)
+            if opts:
+                plot.options.clear()
+                plot.options.update(opts)
+                plot.update()
+            folders = model.saved_folders()
+            if list(load_sel.options) != folders:
+                load_sel.set_options(folders, value=(load_sel.value if load_sel.value in folders else None))
+
+    ui.timer(0.5, refresh)
+    return {"refresh": refresh, "inputs": inputs, "table": table, "plot": plot, "log": log, "joint": joint_sel,
+            "bandwidth": bw_in, "speed_pll": pll_in, "sweep_text": sweep_text, "sweep_kpv": sweep_kpv,
+            "record_divider": rec_div,
+            "buttons": {"read": read_btn, "back": back_btn, "apply": apply_btn, "reset": reset_btn, "save": save_btn,
+                        "fill": bw_btn, "speed_pll": pll_btn, "step": step_btn, "sweep": sweep_btn, "stop": stop_btn,
+                        "record": rec_btn, "load": load_btn, "clear": clear_btn, "reference": ref_btn}}

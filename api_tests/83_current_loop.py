@@ -54,15 +54,15 @@ drive's current limit, which is why this script bounds it. Nothing is saved to a
     .venv/bin/python api_tests/83_current_loop.py --joint 6 --go --bandwidths xml,120,200      # other bandwidths
 
 Results: temp_data/joint_tune/<UTC>_J<n>_current/ (run_<label>.npz per bandwidth + summary.json).
+
+The procedure itself (what is sent, the hold watch, the stop rules, the putting back) is
+utility/loop_tuning.py, shared with the loop tuner's page (tools/loop_tuner.py): this file is its command line.
 """
 from __future__ import annotations
 
 import argparse
-import json
-import math
 import os
 import sys
-import time
 
 import numpy as np
 
@@ -70,89 +70,16 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from utility.loop_analysis import (LOOP_S, current_bandwidth, current_pi_gains, fit_rl, step_metrics,  # noqa: E402
-                                   step_onset)
+from utility.loop_analysis import current_bandwidth, current_pi_gains  # noqa: E402
+from utility.loop_tuning import (BW_MAX, BW_MIN, HOLD_CHECK_S, HOLD_FACTOR, HOLD_GAIN_WAIT_S,  # noqa: E402, F401
+                                 HOLD_MARGIN_MA, MAX_STEP_MA, P_ID_SETPOINT, P_VLIM, PRETRIGGER, SIGNALS,
+                                 STOP_OVERSHOOT_PCT, STOP_RIPPLE_FACTOR, STOP_RIPPLE_MARGIN_MA, VOLTAGE_SHARE,
+                                 CurrentLoopSession, analyse_current_step, bounded_step, format_row,
+                                 hold_current_rms, hold_oscillates, joint_facts, load_results, parse_bandwidths,
+                                 plan_entries, read_joint, run_sweep, save_results, simulate_step, too_fast,
+                                 unclipped_step)
 
-P_ID_SETPOINT, P_KPIQ, P_KIIQ, P_R, P_L, P_BANDWIDTH, P_KPV = 58, 11, 12, 76, 77, 49, 9
-SIGNALS = ("id", "ud_applied", "iq")
-PRETRIGGER = 100
-MAX_STEP_MA = 1000
-BW_MIN, BW_MAX = 20.0, 500.0           # the firmware takes 10 .. 625 Hz; this stays inside it
-STOP_OVERSHOOT_PCT = 35.0              # a step that overshoots more, or rings: faster ones are not tried
-STOP_RIPPLE_FACTOR, STOP_RIPPLE_MARGIN_MA = 3.0, 20.0   # "rings" = the settled current's ripple (half its peak-to-peak)
-#                                        this many times the run's first one AND this much above it
-VOLTAGE_SHARE = 0.8                    # the step's first voltage, (Kp + Ki) x step, stays under this share of the limit
-HOLD_CHECK_S = 0.3                     # the joint's torque is watched this long after new gains, before any step
-HOLD_GAIN_WAIT_S = 0.15                # ... starting this long after they were sent (both loops have them in ~0.05 s)
-HOLD_FACTOR, HOLD_MARGIN_MA = 5.0, 40.0    # "the hold oscillates": the motor current's rms over 5 x the start's AND 40 mA above it
-SETTLE_S = 0.4                         # after new gains / after the step is taken away
-
-
-def simulate_step(r_ohm, l_h, kp, ki, step_ma=500.0, n=1024, pre=PRETRIGGER, noise_ma=1.0, delay=1, seed=0):
-    """A drive's d-axis current loop on an R-L winding, AS THE CAPTURE RECORDS IT (the selftest's stand-in): the
-    discrete PI of the firmware, the voltage acting `delay` loops later; time 0 is the TRIGGER — the sample where the
-    current passes half the step, `pre` samples into the record — so the step itself lies before 0, as on the drive.
-    -> (t s, id mA, ud mV)."""
-    rng = np.random.default_rng(seed)
-    lead = 400                                             # resting samples simulated before the step
-    i_a, integ, u_hist, ids, uds = 0.0, 0.0, [0.0] * (delay + 2), [], []
-    for k in range(lead + n):
-        meas = i_a * 1000.0 + rng.normal(0.0, noise_ma)
-        err = (step_ma if k >= lead else 0.0) - meas
-        integ += err * ki
-        u = kp * err + integ
-        u_hist.append(u)
-        i_a += LOOP_S / l_h * (u_hist[-1 - delay] / 1000.0 - r_ohm * i_a)
-        ids.append(meas)
-        uds.append(u)
-    ids, uds = np.array(ids), np.array(uds)
-    if step_ma:
-        hit = np.nonzero(ids[lead:] >= 0.5 * step_ma)[0]
-        k_trig = lead + (int(hit[0]) if hit.size else 0)
-    else:
-        k_trig = lead
-    a = k_trig - pre
-    return (np.arange(n) - pre) * LOOP_S, ids[a:a + n], uds[a:a + n]
-
-
-def analyse(t, id_ma, ud_mv, iq_ma):
-    """One run's numbers: the d current's step, the fit of R / L / delay, the q current's disturbance, the gain the
-    d loop showed. The record's time 0 is the TRIGGER (the current at half the step): the step's real start is found
-    first (the voltage's jump, else the current leaving its rest) and every number is taken from there."""
-    t, id_ma, ud_mv, iq_ma = (np.asarray(x, dtype=np.float64) for x in (t, id_ma, ud_mv, iq_ma))
-    t_on = step_onset(t, ud_mv)
-    if t_on is None:
-        t_on = step_onset(t, id_ma)
-    if t_on is None:
-        return {"step": {"error": "no step found in the record"}, "fit": {"error": "no step found in the record"},
-                "iq_peak_dev_ma": float("nan"), "ud_peak_mv": float("nan"), "onset_ms": float("nan"),
-                "gain_seen_ohm": float("nan")}
-    ts = t - t_on
-    m = step_metrics(ts, id_ma)
-    f = fit_rl(ts, id_ma, ud_mv)
-    pre, post = ts <= 0, ts > 0
-    iq_dev = float(np.max(np.abs(iq_ma[post] - np.mean(iq_ma[pre])))) if pre.any() and post.any() else float("nan")
-    # the voltage's jump in the first loop after the step / the current error then = Kp + Ki of the d loop as it runs
-    k1 = int(np.nonzero(post)[0][0])
-    d_i = ("error" not in m) and m["delta"] or float("nan")
-    gain = (float(ud_mv[k1] - np.mean(ud_mv[pre])) / d_i) if d_i == d_i and abs(d_i) > 1e-9 else float("nan")
-    rest = ts < -4 * LOOP_S                                    # before the step: how quiet the torque current holds
-    return {"step": m, "fit": f, "iq_peak_dev_ma": iq_dev, "onset_ms": float(t_on * 1e3), "gain_seen_ohm": gain,
-            "iq_rest_rms_ma": float(np.std(iq_ma[rest])) if int(rest.sum()) > 10 else float("nan"),
-            "ud_peak_mv": float(np.max(np.abs(ud_mv))) if ud_mv.size else float("nan")}
-
-
-def row(label, kp, ki, a):
-    m, f = a["step"], a["fit"]
-    gains = f"Kp {kp:6.3f} Ki {ki:6.4f}" if kp == kp else "the drive's own gains"
-    if "error" in m:
-        return f"  {label:>8s}  {gains}  — {m['error']}"
-    fit = (f"R {f['r_ohm']:.2f} ohm, L {f['l_h'] * 1e3:.2f} mH, delay {f['delay_samples']}" if "error" not in f
-           else f"fit: {f['error']}")
-    return (f"  {label:>8s}  {gains}  rise {m['rise_ms']:5.2f} ms  overshoot {m['overshoot_pct']:4.1f} %  "
-            f"settle {m['settle_ms']:5.1f} ms  ripple {m['ripple_rms']:4.1f} mA rms  rest noise {m['noise_rms']:3.1f} mA  "
-            f"Iq at rest +-{a.get('iq_rest_rms_ma', float('nan')):5.1f} mA, moved {a['iq_peak_dev_ma']:3.0f}  "
-            f"Ud peak {a['ud_peak_mv']:5.0f} mV  Kp+Ki seen {a['gain_seen_ohm']:5.2f}  | {fit}")
+analyse = analyse_current_step          # this script's older name for it
 
 
 def selftest():
@@ -228,25 +155,12 @@ def selftest():
 
 def reanalyse(folder):
     """The saved recordings of one run, analysed again with today's analysis (offline)."""
-    import glob
-    files = sorted(glob.glob(os.path.join(folder, "run_*.npz")), key=os.path.getmtime)
-    if not files:
+    rows = load_results(folder)
+    if not rows:
         print(f"no run_*.npz in {folder}")
         return 2
-    summary = {}
-    try:
-        with open(os.path.join(folder, "summary.json")) as fh:
-            summary = {r.get("label", "").replace(" ", ""): r for r in json.load(fh).get("runs", [])}
-    except (OSError, ValueError):
-        pass
-    for path in files:
-        z = np.load(path)
-        tag = os.path.basename(path)[4:-4]
-        r = summary.get(tag.split("_")[0], {})
-        kp = r.get("kp")
-        ki = r.get("ki")
-        a = analyse(z["t"], z["id_ma"], z["ud_mv"], z["iq_ma"])
-        print(row(tag, float("nan") if kp is None else float(kp), float("nan") if ki is None else float(ki), a))
+    for r in rows:
+        print(format_row(r))
     return 0
 
 
@@ -256,94 +170,6 @@ def _raises(fn, *a):
     except ValueError:
         return True
     return False
-
-
-def parse_bandwidths(text):
-    out = []
-    for part in str(text).split(","):
-        part = part.strip()
-        if part in ("asfound", "xml"):
-            out.append(part)
-            continue
-        try:
-            v = float(part)
-        except ValueError:
-            raise ValueError(f"bandwidth {part!r}: a number of Hz, 'asfound' or 'xml'") from None
-        if not BW_MIN <= v <= BW_MAX:
-            raise ValueError(f"bandwidth {v:g} Hz: {BW_MIN:g} to {BW_MAX:g} Hz")
-        out.append(v)
-    if not out:
-        raise ValueError("no bandwidth given")
-    # "asfound" / "xml" first, as given; then the bandwidths in rising order (the run stops at the first that is too fast)
-    return [x for x in out if isinstance(x, str)] + sorted(x for x in out if not isinstance(x, str))
-
-
-def too_fast(step: dict, first_ripple: float | None = None) -> bool:
-    """A step response that says: do not go faster — it overshoots more than STOP_OVERSHOOT_PCT (beyond its settled
-    ripple), or its settled ripple is STOP_RIPPLE_FACTOR times the run's first step's AND STOP_RIPPLE_MARGIN_MA above it
-    (`first_ripple`, in mA: both, or 13 mA after 4 would stop a run — J1, 2026-11-30; without one, the response's own
-    'oscillating': ripple above 10 % of the step)."""
-    if "error" in step:
-        return False
-    if step.get("overshoot_pct", 0.0) > STOP_OVERSHOOT_PCT:
-        return True
-    if first_ripple is not None and first_ripple > 0.0:
-        ripple = step.get("ripple", 0.0)
-        return bool(ripple > STOP_RIPPLE_FACTOR * first_ripple and ripple > first_ripple + STOP_RIPPLE_MARGIN_MA)
-    return bool(step.get("oscillating"))
-
-
-def hold_current_rms(joint, seconds=HOLD_CHECK_S, current=None, sleep=time.sleep, clock=time.monotonic):
-    """The rms of one joint's motor current about its mean over `seconds`, mA: RTI's shared memory (the drive's own
-    reading in every reply), a reading every tick (4 ms). A hold that oscillates at a few hundred Hz shows here at once
-    (sampled at 250 Hz it folds down, its size stays). `current`: the shared array (the live one when None)."""
-    if current is None:
-        from data import shared_data
-        shared_data.setup()
-        current = shared_data.motor["motor_current"]
-    vals = []
-    t_end = clock() + seconds
-    while clock() < t_end:
-        vals.append(float(current[joint - 1]))
-        sleep(0.004)
-    return float(np.std(vals)) if len(vals) > 5 else float("nan")
-
-
-def hold_oscillates(rms_now, rms_start) -> bool:
-    """The joint's hold oscillates with the gains just set: its motor current's rms is over HOLD_FACTOR x the run's
-    start and HOLD_MARGIN_MA above it (both: a quiet joint's rms is 1-10 mA, where a factor alone means nothing; in
-    motor current, not joint torque — through J2's 25:1 a torque margin would be a tenth of the current one)."""
-    return bool(rms_now == rms_now and rms_start == rms_start
-                and rms_now > HOLD_FACTOR * rms_start and rms_now > rms_start + HOLD_MARGIN_MA)
-
-
-def unclipped_step(step_ma, gains, vlim_mv):
-    """The step in mA for the whole run: `step_ma`, made smaller until the largest (Kp + Ki) of `gains` x the step is
-    at most VOLTAGE_SHARE of the voltage limit (mV; 0 = the supply, taken as 24 V). ValueError under 100 mA."""
-    limit = float(vlim_mv) if vlim_mv else 24000.0
-    top = max([kp + ki for kp, ki in gains] or [0.0])
-    out = int(min(float(step_ma), VOLTAGE_SHARE * limit / top)) if top > 0.0 else int(step_ma)
-    if out < 100:
-        raise ValueError(f"the fastest gains would need a step under 100 mA to stay below the voltage limit "
-                         f"({limit:.0f} mV): leave the fastest bandwidth out")
-    return out
-
-
-def bounded_step(step_ma, ilim_ma):
-    """The Id step in mA: what was asked, at most half the joint's current limit and MAX_STEP_MA; at least 50."""
-    step = int(min(float(step_ma), 0.5 * float(ilim_ma), MAX_STEP_MA))
-    if step < 50:
-        raise ValueError("the step must be at least 50 mA")
-    return step
-
-
-def drive_value(robot, joint, number):
-    """One parameter of the joint's drive, read now (None when it did not answer)."""
-    robot.read_drive_parameters(joint, wait=True)
-    for p in robot.get_drive_parameters(joint)["drives"][f"J{joint}"]["parameters"]:
-        if p["number"] == number:
-            return p["value"]
-    return None
 
 
 def main():
@@ -385,52 +211,39 @@ def main():
     if not 1 <= joint <= n_joints:
         print(f"--joint {joint}: this robot has joints 1..{n_joints}")
         return 2
-    robot.read_drive_parameters(joint, wait=True)
-    params = {p["number"]: p["value"] for p in robot.get_drive_parameters(joint)["drives"][f"J{joint}"]["parameters"]}
-    need = {P_R: "R", P_L: "L", P_KPIQ: "KPIQ", P_KIIQ: "KIIQ", 16: "the current limit", 17: "the voltage limit",
-            P_ID_SETPOINT: "the Id setpoint"}
-    missing = [name for num, name in need.items() if params.get(num) is None]
-    if missing:
-        print(f"J{joint}'s drive did not report {', '.join(missing)} — is it firmware 110 and answering? Nothing sent.")
-        return 2
-    r_ohm, l_h = params[P_R] / 1000.0, params[P_L] / 1e6
-    kp0, ki0, ilim = float(params[P_KPIQ]), float(params[P_KIIQ]), float(params[16])
-    kpv0 = params.get(P_KPV)
-    if args.kpv is not None:
-        if kpv0 is None or not 0.0 < args.kpv <= float(kpv0) * (1.0 + 1e-9):
-            print(f"--kpv {args.kpv:g}: above 0 and at most the KPV in force ({kpv0}); this option only lowers it. "
-                  "Nothing sent.")
-            return 2
+    params = read_joint(robot, joint)
     try:
-        step = bounded_step(args.step_ma, ilim)
+        facts = joint_facts(params)
+    except ValueError as e:
+        print(f"J{joint}: {e} — is it firmware 110 and answering? Nothing sent.")
+        return 2
+    kpv0 = facts["kpv"]
+    if args.kpv is not None and not 0.0 < args.kpv <= kpv0 * (1.0 + 1e-9):
+        print(f"--kpv {args.kpv:g}: above 0 and at most the KPV in force ({kpv0:g}); this option only lowers it. "
+              "Nothing sent.")
+        return 2
+    try:
+        asked = bounded_step(args.step_ma, facts["ilim_ma"])
     except ValueError as e:
         print(f"--step-ma: {e}")
         return 2
-    plan = []
-    for bw in bandwidths:
-        if bw == "asfound":
-            plan.append(("asfound", None, None, None))
-        elif bw == "xml":
-            plan.append(("xml", kp0, ki0, current_bandwidth(kp0, r_ohm, l_h)))
-        else:
-            kp, ki = current_pi_gains(r_ohm, l_h, bw)
-            plan.append((f"{bw:g} Hz", kp, ki, bw))
+    plan = plan_entries(bandwidths, facts, kpv=args.kpv)
     try:
-        asked = step
-        step = unclipped_step(step, [(kp, ki) for _l, kp, ki, _b in plan if kp is not None], params[17])
+        step = unclipped_step(asked, [(e["kp"], e["ki"]) for e in plan if e["kp"] is not None], params[P_VLIM])
     except ValueError as e:
         print(f"J{joint}: {e}")
         return 2
-    print(f"J{joint}: the drive stores R {r_ohm:.2f} ohm, L {l_h * 1e3:.2f} mH; gains in force KPIQ {kp0:g}, KIIQ {ki0:g} "
-          f"(= {current_bandwidth(kp0, r_ohm, l_h):.0f} Hz); current limit {ilim:.0f} mA, voltage limit "
-          f"{params[17]:.0f} mV; Id setpoint now {params[P_ID_SETPOINT]:.0f} mA."
+    print(f"J{joint}: the drive stores R {facts['r_ohm']:.2f} ohm, L {facts['l_h'] * 1e3:.2f} mH; gains in force KPIQ "
+          f"{facts['kpiq']:g}, KIIQ {facts['kiiq']:g} (= {facts['bandwidth_hz']:.0f} Hz); current limit "
+          f"{facts['ilim_ma']:.0f} mA, voltage limit {facts['vlim_mv']:.0f} mV; Id setpoint now "
+          f"{facts['id_setpoint_ma']:.0f} mA."
           + (f"\nThe step is {step} mA, not {asked}: the fastest gains' first voltage must stay under "
              f"{VOLTAGE_SHARE * 100:.0f} % of the voltage limit." if step != asked else ""))
     print(f"Plan: a d-axis step of {step} mA (no torque), {args.repeats} per bandwidth, recorded at 6250 Hz:")
-    for label, kp, ki, bw in plan:
-        print(f"    {label:>8s}: " + ("nothing changed — the d loop on the gains the drive has saved" if kp is None
-                                      else f"KPIQ {kp:.4f}, KIIQ {ki:.5f} on both loops"
-                                      + (f", KPV {args.kpv:g} (in force {float(kpv0):g})" if args.kpv is not None else "")))
+    for e in plan:
+        print(f"    {e['label']:>8s}: " + ("nothing changed — the d loop on the gains the drive has saved"
+                                           if e["kp"] is None else f"KPIQ {e['kp']:.4f}, KIIQ {e['ki']:.5f} on both loops"
+                                           + (f", KPV {args.kpv:g} (in force {kpv0:g})" if args.kpv is not None else "")))
     print("The arm stays DISABLED; the gains go back to the XML's and Id to 0 at the end.")
     if not args.go:
         print("DRY RUN: nothing was sent. Add --go.")
@@ -444,136 +257,23 @@ def main():
               "Drive parameters tab, parameter 58). Nothing sent.")
         return 2
 
-    out_dir = os.path.join(_ROOT, "temp_data", "joint_tune", time.strftime("%Y%m%d_%H%M%S", time.gmtime())
-                           + f"_J{joint}_current")
-    os.makedirs(out_dir, exist_ok=True)
-    results = []
-    in_force = [kp0, ki0]                # what RTI holds for this joint: it sends both loops only what CHANGES
-    changed = [False]
-
-    def set_both(kp, ki, settle=SETTLE_S, kpv=None):
-        """These gains on BOTH current loops (and `kpv` on the speed loop, in the same message). RTI writes the d loop
-        only when the values change, so the same pair again is first nudged by a millionth (the XML's own pair, right
-        after "asfound")."""
-        more = {} if kpv is None else {"KPV": float(kpv)}
-        if [kp, ki] == in_force:
-            robot.set_pid_gains(joint, KPIQ=float(kp) * (1.0 + 1e-6), KIIQ=float(ki), **more)
-            time.sleep(0.1)
-        robot.set_pid_gains(joint, KPIQ=float(kp), KIIQ=float(ki), **more)
-        in_force[0], in_force[1] = kp, ki
-        changed[0] = True
-        time.sleep(settle)                           # the q loop at once, the d loop paced a few ticks later
-
-    back_kpv = float(kpv0) if args.kpv is not None else None     # the speed gain to put back (only when it was changed)
-    hold_start = hold_current_rms(joint)             # the motor current's noise as the joint holds now: the reference
-    print(f"J{joint} holds with a motor current noise of {hold_start:.1f} mA rms.")
-
-    print()
-    stop = [False]
-    first_ripple = [None]                # the settled ripple (mA) of the run's first good step: the others' reference
+    session = CurrentLoopSession(robot, joint, params=params)
+    results: list = []
+    print(f"J{joint} holds with a motor current noise of {session.begin():.1f} mA rms.\n")
     try:
-        for label, kp, ki, bw in plan:
-            if stop[0]:
-                print(f"  {label:>8s}  not tried")
-                continue
-            if kp is not None:
-                set_both(kp, ki, settle=HOLD_GAIN_WAIT_S, kpv=args.kpv)
-                hold_now = hold_current_rms(joint)
-                if hold_oscillates(hold_now, hold_start):
-                    set_both(kp0, ki0, kpv=back_kpv)     # back AT ONCE: no step with a hold that oscillates
-                    print(f"  {label:>8s}  Kp {kp:6.3f} Ki {ki:6.4f}  THE HOLD OSCILLATES: motor current {hold_now:.0f} mA "
-                          f"rms (it was {hold_start:.1f}) — the XML's gains are back; nothing faster is tried. The "
-                          "speed loop's gains do not suit a current loop this fast.")
-                    results.append({"label": label, "kp": kp, "ki": ki, "bandwidth_hz": bw, "state": "hold oscillates",
-                                    "hold_current_rms_ma": hold_now, "hold_start_rms_ma": hold_start})
-                    stop[0] = True
-                    continue
-                time.sleep(max(0.0, SETTLE_S - HOLD_GAIN_WAIT_S - HOLD_CHECK_S))
-            else:
-                kp = ki = float("nan")
-                hold_now = hold_start
-            for rep in range(max(1, int(args.repeats))):
-                robot.start_drive_capture(joint, SIGNALS, divider=1, trigger="rising", level=step // 2,
-                                          pretrigger=PRETRIGGER, timeout=5.0)
-                robot.write_drive_parameter(joint, P_ID_SETPOINT, step)
-                # The capture is read back for ~4 s: the hold is watched all that time (J1 at 250 Hz, 2026-11-30: its
-                # oscillation GREW during the read-out, after the first check had passed). Oscillating = the step is
-                # taken away and the XML's gains go back at once; the capture is left to end by itself.
-                t_wait = time.monotonic() + 30.0
-                grew = None
-                while True:
-                    cap = robot.get_drive_capture()
-                    if cap.get("state") in ("idle", "done", "timeout", "failed") or time.monotonic() > t_wait:
-                        break
-                    h = hold_current_rms(joint, 0.15)
-                    if kp == kp and hold_oscillates(h, hold_start):
-                        grew = h
-                        break
-                robot.write_drive_parameter(joint, P_ID_SETPOINT, 0)
-                if grew is not None:
-                    set_both(kp0, ki0, kpv=back_kpv)
-                    print(f"  {label:>8s}  Kp {kp:6.3f} Ki {ki:6.4f}  THE HOLD OSCILLATES while the step is on: motor "
-                          f"current {grew:.0f} mA rms (it was {hold_start:.1f}) — the XML's gains are back; nothing "
-                          "faster is tried.")
-                    results.append({"label": label, "kp": kp, "ki": ki, "bandwidth_hz": bw, "state": "hold oscillates",
-                                    "hold_current_rms_ma": grew, "hold_start_rms_ma": hold_start, "during": "the step"})
-                    robot.get_drive_capture(wait=True, timeout=30.0)      # let the capture end before the next one
-                    stop[0] = True
-                    break
-                time.sleep(SETTLE_S)
-                if cap.get("state") != "done":
-                    print(f"  {label:>8s}  the capture ended as {cap.get('state')!r} — no data (did the d current "
-                          f"reach {step // 2} mA?)")
-                    results.append({"label": label, "kp": kp, "ki": ki, "bandwidth_hz": bw, "state": cap.get("state")})
-                    continue
-                t = np.asarray(cap["time_s"])
-                idc, udc, iqc = (np.asarray(c) for c in cap["channels"])
-                a = analyse(t, idc, udc, iqc)
-                print(row(label, kp, ki, a) + f"  hold {hold_now:.1f} mA"
-                      + (f"  ({cap['lost']} samples lost)" if cap.get("lost") else ""))
-                tag = label.replace(" ", "") + (f"_{rep + 1}" if args.repeats > 1 else "")
-                np.savez_compressed(os.path.join(out_dir, f"run_{tag}.npz"), t=t, id_ma=idc, ud_mv=udc, iq_ma=iqc)
-                results.append({"label": label, "kp": kp, "ki": ki, "bandwidth_hz": bw, "state": "done", "repeat": rep + 1,
-                                "lost": cap.get("lost", 0), "hold_current_rms_ma": hold_now, **a})
-                if "error" not in a["step"] and first_ripple[0] is None:
-                    first_ripple[0] = max(float(a["step"]["ripple"]), 1.0)
-                if bw is not None and too_fast(a["step"], first_ripple[0]):
-                    why = (f"overshoot above {STOP_OVERSHOOT_PCT:g} %" if a["step"]["overshoot_pct"] > STOP_OVERSHOOT_PCT
-                           else f"its ripple is over {STOP_RIPPLE_FACTOR:g} x the first step's")
-                    print(f"            ^ too fast for this drive ({why}): nothing faster is tried")
-                    stop[0] = True
-                    break
+        results = run_sweep(session, plan, step, repeats=args.repeats, on_result=lambda r: print(format_row(r)))
     finally:
-        # back to where it started, whatever happened: Id 0, the first gains on both loops
-        try:
-            robot.write_drive_parameter(joint, P_ID_SETPOINT, 0)
-        except Exception as e:                                          # noqa: BLE001
-            print(f"!! the Id setpoint could not be set back to 0 ({e}) — set J{joint}'s parameter 58 to 0 by hand")
-        try:
-            if changed[0]:
-                set_both(kp0, ki0, kpv=back_kpv)
-        except Exception as e:                                          # noqa: BLE001
-            print(f"!! the gains could not be put back ({e}) — set KPIQ {kp0:g}, KIIQ {ki0:g} on J{joint}")
-        time.sleep(SETTLE_S)
-        try:
-            left = drive_value(robot, joint, P_ID_SETPOINT)
-            note = (f"both current loops at the XML's KPIQ {kp0:g}, KIIQ {ki0:g} (the d loop's own saved gains come "
-                    "back when the drive is switched off and on)"
-                    + (f", KPV back at {back_kpv:g}" if back_kpv is not None else "") if changed[0]
+        # back to where it started, whatever happened: Id 0 (read back), the first gains on both loops
+        end = session.close()
+        for problem in end["problems"]:
+            print(f"!! {problem}")
+        if end["id_setpoint"] == 0:
+            note = (f"both current loops at the XML's KPIQ {session.kp0:g}, KIIQ {session.ki0:g} (the d loop's own saved "
+                    "gains come back when the drive is switched off and on)"
+                    + (f", KPV back at {session.kpv0:g}" if session.kpv_changed else "") if end["gains_back"]
                     else "no gain was changed")
-            print(f"\nJ{joint}: Id setpoint back at {left:.0f} mA; {note}."
-                  if left == 0 else f"\n!! J{joint}'s Id setpoint reads {left} — it must be 0")
-        except Exception as e:                                          # noqa: BLE001
-            print(f"!! could not read the Id setpoint back ({e})")
-        try:
-            robot.release_control()
-        except Exception:                                               # noqa: BLE001
-            pass
-    with open(os.path.join(out_dir, "summary.json"), "w") as fh:
-        json.dump({"joint": joint, "step_ma": step, "r_ohm_stored": r_ohm, "l_h_stored": l_h, "kp_start": kp0,
-                   "ki_start": ki0, "kpv_start": kpv0, "kpv_test": args.kpv, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                   "runs": json.loads(json.dumps(results, default=lambda o: None if isinstance(o, float)
-                                                 and not math.isfinite(o) else float(o)))}, fh, indent=1)
+            print(f"\nJ{joint}: Id setpoint back at 0 mA; {note}.")
+    out_dir = save_results(os.path.join(_ROOT, "temp_data", "joint_tune"), joint, facts, results)
     print(f"Saved: {os.path.relpath(out_dir, _ROOT)}")
     return 0
 

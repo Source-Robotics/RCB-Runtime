@@ -960,6 +960,7 @@ with ui.tabs().classes("w-full") as tabs:
     tab_plots   = ui.tab('Plots',          icon='show_chart')
     tab_firmware = ui.tab('Firmware',      icon='memory')
     tab_drive_params = ui.tab('Drive parameters', icon='settings_input_component')   # gui_drive_params_tab.py
+    tab_loop_tuner = ui.tab('Loop tuner', icon='ssid_chart')   # a joint's control loops seen and tuned (gui_loop_tuner.py)
     tab_first_run = ui.tab('First run',    icon='fact_check')  # the first-run check (gui_first_run_tab.py)
     tab_mastering = ui.tab('Mastering',    icon='straighten')  # each joint's home offset per arm (gui_mastering_tab.py)
     tab_walls   = ui.tab('Walls',          icon='fence')     # TEMPORARY freedrive wall tuner (gui_walls_tab.py)
@@ -2122,6 +2123,19 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
         except Exception:
             logger.exception("Drive parameters tab unavailable")
             ui.label("Drive parameters tab unavailable — see logs/gui.log").classes("text-negative")
+
+    # ─── Loop tuner (one joint's control loops seen and tuned on the arm; gui_loop_tuner.py, 2026-11-30) ───
+    # The same page as tools/loop_tuner.py (port 8083). Its state is ONE model per process (get_model): a page load
+    # builds the page again and shows what was measured before; the model talks to the executor as a client of its
+    # own ("loop tuner"), like a program — not through this page's sender.
+    with ui.tab_panel(tab_loop_tuner):
+        try:
+            from gui_loop_tuner import add_loop_tuner, get_model
+            add_loop_tuner(get_model(_xml_cfg, joint_num=JOINTS, shared=shared_data),
+                           is_visible=lambda: _active_tab_name(tabs.value) == 'Loop tuner')
+        except Exception:
+            logger.exception("Loop tuner tab unavailable")
+            ui.label("Loop tuner tab unavailable — see logs/gui.log").classes("text-negative")
 
     # ─── First run (the first-run check: tools/first_run.py as a child process; gui_first_run_tab.py, 2026-10-27) ───
     with ui.tab_panel(tab_first_run):
