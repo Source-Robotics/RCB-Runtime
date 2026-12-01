@@ -7,8 +7,12 @@ robots/<robot>_actuators.json.
 
     python tools/mujoco_arm.py check --scene "<description package>/mujoco/par6/scene_msg.xml"
     python tools/mujoco_arm.py check --scene ... --view      # the same in the viewer, about real time
+    python tools/mujoco_arm.py replay-check --scene ...      # the replay tested on a recording the simulator makes
+    python tools/mujoco_arm.py replay --scene ... --run <run>.json    # a recording of the arm against the simulator
+                                                             # (sim/replay.py; a run of api_tests/66_tracking.py)
 
-WRITTEN 2026-12-01 AND NOT RUN YET (the Pi has no MuJoCo): the first run on a PC is its test.
+First run 2026-12-01 on a PC (mujoco 4.1.0, the description package's release 2.19.1): every check passed.
+Use the package's current release — an old copy has other link masses and centres of mass.
 
 What load_arm() does to the model — in memory, the description package's files are not touched:
   - each arm joint gets the actuator file's armature, damping (viscous friction) and frictionloss (Coulomb friction)
@@ -37,6 +41,9 @@ from sim import actuator_model as am  # noqa: E402
 
 # check's pose, MODEL joint values in degrees: PAR6's standby (the robot's own [0, -105, 165, 0, -40, 180])
 CHECK_POSE_DEG = {"PAR6": [0.0, -15.0, -15.0, 0.0, -40.0, 0.0]}
+# model joint value = the robot's own joint value + this, degrees (every sign +1): the description package's zero
+# against the robot's. The same numbers as tools/self_collision_capsules.py's URDF_OFFSET_DEG (a net compares them).
+ROBOT_TO_MODEL_DEG = {"PAR6": [0.0, 90.0, -180.0, 0.0, 0.0, -180.0]}
 MOVE_RAD, MOVE_S, SETTLE_S = 0.2, 0.4, 0.3
 
 
@@ -206,16 +213,146 @@ def check(scene: str, actuator_file: str, view: bool = False) -> int:
     return fails
 
 
+class MujocoPlant:
+    """The loaded arm as a PLANT for sim.replay: joint values in and out are the ROBOT's (model value = robot value
+    + ROBOT_TO_MODEL_DEG). friction_scale (a number or one per joint) multiplies the file's friction — for a
+    stand-in 'arm' whose friction is not the model's."""
+
+    def __init__(self, arm: dict, friction_scale=1.0):
+        import mujoco
+
+        self._mujoco, self.arm = mujoco, arm
+        n = len(arm["dof"])
+        robot = arm["table"]["robot"]
+        if robot not in ROBOT_TO_MODEL_DEG:
+            raise ValueError(f"no robot-to-model joint offsets for '{robot}' (ROBOT_TO_MODEL_DEG)")
+        self.offset = np.radians(np.asarray(ROBOT_TO_MODEL_DEG[robot][:n], dtype=float))
+        self.scale = np.broadcast_to(np.asarray(friction_scale, dtype=float), (n,)).copy()
+        arm["model"].dof_damping[arm["dof"]] = np.asarray(am.mujoco_values(arm["table"])["damping"]) * self.scale
+
+    def set_state(self, q, v) -> None:
+        model, data = self.arm["model"], self.arm["data"]
+        self._mujoco.mj_resetData(model, data)
+        data.qpos[self.arm["qadr"]] = np.asarray(q, dtype=float) + self.offset
+        data.qvel[self.arm["dof"]] = np.asarray(v, dtype=float)
+        self._mujoco.mj_forward(model, data)
+
+    def position(self) -> np.ndarray:
+        return self.arm["data"].qpos[self.arm["qadr"]] - self.offset
+
+    def speed(self) -> np.ndarray:
+        return self.arm["data"].qvel[self.arm["dof"]]
+
+    def bias(self) -> np.ndarray:
+        return self.arm["data"].qfrc_bias[self.arm["dof"]]
+
+    def step(self, torque, dt: float) -> None:
+        model, data = self.arm["model"], self.arm["data"]
+        if abs(model.opt.timestep - dt) > 1e-12:
+            model.opt.timestep = dt
+        data.ctrl[self.arm["act"]] = torque
+        model.dof_frictionloss[self.arm["dof"]] = am.friction_budget(self.arm["table"], self.bias()) * self.scale
+        self._mujoco.mj_step(model, data)
+
+
+def replay_run_file(scene: str, actuator_file: str, run_json: str, set_name=None, joint=None,
+                    feedforward: str = "model", delay_ms: float = 0.0, current_loop_hz=None) -> int:
+    """Replay a saved tracking run (api_tests/66_tracking.py: <run>.json + .npz) in the simulator and print how far
+    apart the simulated and the measured arm are (sim/replay.py says what each column is). The result goes to
+    <run>_replay.json."""
+    import json
+
+    from sim import replay as rp
+
+    run = rp.load_run(run_json)
+    plant = MujocoPlant(load_arm(scene, actuator_file))
+    started = time.perf_counter()
+    rows = rp.replay_run(run, plant.arm["table"], plant, set_name=set_name, joint=joint, feedforward=feedforward,
+                         delay_s=delay_ms / 1000.0, current_loop_hz=current_loop_hz)
+    if not rows:
+        print("no move of the run matches (--set / --joint)")
+        return 1
+    summary = rp.summarise(rows)
+    print(f"{len(rows)} joint move(s) replayed in {time.perf_counter() - started:.0f} s, feedforward '{feedforward}', "
+          f"command delay {delay_ms:g} ms")
+    print(rp.format_report(summary))
+    out = run_json[:-5] + "_replay.json"
+    with open(out, "w", encoding="utf-8") as fh:
+        json.dump({"run": os.path.basename(run_json), "feedforward": feedforward, "delay_ms": delay_ms,
+                   "summary": {str(k): v for k, v in summary.items()}, "rows": rows}, fh, indent=1)
+    print(f"saved {out}")
+    return 0
+
+
+def replay_check(scene: str, actuator_file: str, joint: int = 5, scale: float = 2.0) -> int:
+    """The replay tested on itself, no recording needed: a stand-in 'arm' (this simulator with ONE joint's friction x
+    scale) makes a recording, the replay plays it against the file's own values, and the report must show the gap
+    on that joint and nowhere else. PASS / FAIL lines; returns the number of failures."""
+    from sim import replay as rp
+
+    arm = load_arm(scene, actuator_file)
+    table, n = arm["table"], len(arm["dof"])
+    start = np.radians(np.asarray(CHECK_POSE_DEG.get(table["robot"], [0.0] * n)[:n], dtype=float)
+                       - np.asarray(ROBOT_TO_MODEL_DEG.get(table["robot"], [0.0] * n)[:n], dtype=float))
+    scales = np.ones(n)
+    scales[joint - 1] = scale
+    fails = 0
+
+    def report(name, ok, detail=""):
+        nonlocal fails
+        fails += 0 if ok else 1
+        print(("  PASS  " if ok else "  FAIL  ") + name + (f"   [{detail}]" if detail else ""))
+
+    same = rp.synthetic_run(table, MujocoPlant(arm), start)
+    summary = rp.summarise(rp.replay_run(same, table, MujocoPlant(load_arm(scene, actuator_file))))
+    worst = max(entry["all"]["gap_deg"] for entry in summary.values())
+    report("a recording made with the file's own values replays onto itself (gap under 0.0005 deg on every joint)",
+           worst < 5e-4, f"largest gap {worst:.6f} deg")
+    other = rp.synthetic_run(table, MujocoPlant(load_arm(scene, actuator_file), friction_scale=scales), start,
+                             lost_every=40)
+    summary = rp.summarise(rp.replay_run(other, table, MujocoPlant(load_arm(scene, actuator_file))))
+    print(rp.format_report(summary))
+    coulomb = table["joints"]["friction_coulomb_nm"]
+    mine = summary[joint]["all"]["torque_gap_nm"]
+    rest = max(summary[k]["all"]["torque_gap_nm"] / coulomb[k - 1] for k in summary if k != joint)
+    report(f"J{joint}'s friction x {scale:g} in the stand-in arm: the torque gap on J{joint} is between 0.3 and 3 x "
+           f"the extra Coulomb friction ({(scale - 1.0) * coulomb[joint - 1]:.3f} Nm)",
+           0.3 < mine / ((scale - 1.0) * coulomb[joint - 1]) < 3.0, f"{mine:.4f} Nm")
+    report("... and on every other joint under a fifth of that joint's own Coulomb friction", rest < 0.2,
+           f"largest share {rest:.3f}")
+    print(f"\n{fails} failed" if fails else "\nall passed")
+    return fails
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="The arm in MuJoCo with the actuator file's values (a PC tool).")
     sub = parser.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("check", help="load the scene, apply the file, hold and move: PASS / FAIL lines")
-    p.add_argument("--scene", required=True, help="the description package's scene file, e.g. .../par6/scene_msg.xml")
-    p.add_argument("--actuators", default=os.path.join(_ROOT, "robots", "PAR6_actuators.json"),
-                   help="the actuator file (default: robots/PAR6_actuators.json of this repository)")
-    p.add_argument("--view", action="store_true", help="show it in the viewer, paced to about real time")
+    actuators = os.path.join(_ROOT, "robots", "PAR6_actuators.json")
+    for name, text in (("check", "load the scene, apply the file, hold and move: PASS / FAIL lines"),
+                       ("replay", "replay a saved tracking run and report simulated against measured"),
+                       ("replay-check", "test the replay on a recording the simulator makes itself: PASS / FAIL")):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("--scene", required=True,
+                       help="the description package's scene file, e.g. .../par6/scene_msg.xml")
+        p.add_argument("--actuators", default=actuators,
+                       help="the actuator file (default: robots/PAR6_actuators.json of this repository)")
+        if name == "check":
+            p.add_argument("--view", action="store_true", help="show it in the viewer, paced to about real time")
+        if name == "replay":
+            p.add_argument("--run", required=True, help="the run's .json (its .npz next to it)")
+            p.add_argument("--set", dest="set_name", help="only the moves of this set")
+            p.add_argument("--joint", type=int, help="only this joint's moves (1-based)")
+            p.add_argument("--feedforward", choices=("model", "recorded"), default="model",
+                           help="what the simulated drives are fed forward (sim/replay.py)")
+            p.add_argument("--delay-ms", type=float, default=0.0, help="the commands reach the drives this late")
+            p.add_argument("--current-loop-hz", type=float, help="a current-loop bandwidth for every joint")
     args = parser.parse_args()
-    return 1 if check(args.scene, args.actuators, args.view) else 0
+    if args.command == "check":
+        return 1 if check(args.scene, args.actuators, args.view) else 0
+    if args.command == "replay":
+        return replay_run_file(args.scene, args.actuators, args.run, args.set_name, args.joint, args.feedforward,
+                               args.delay_ms, args.current_loop_hz)
+    return 1 if replay_check(args.scene, args.actuators) else 0
 
 
 if __name__ == "__main__":
