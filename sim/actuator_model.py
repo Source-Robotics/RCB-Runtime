@@ -1,0 +1,339 @@
+"""The arm's ACTUATOR MODEL: one description per joint, for simulators (2026-12-01, TODO/actuator_model_plan.md,
+docs/actuator_model.md). Pure numpy — no robot, no shared memory, no simulator import — so the same file runs on the
+Pi (the generator, the nets) and on a PC next to a physics simulator.
+
+THE SOURCE is the robot XML (+ the rotor inertias of the robot's .py): build_table() turns the drive's own numbers
+(motor ticks, ticks/s, mA) into joint units (rad, rad/s, Nm). tools/make_actuator_file.py saves it as
+robots/<robot>_actuators.json; a simulator reads only that file (load_table).
+
+    ticks_per_rad  = 2^encoder_bits * gear / (2 pi)        nm_per_ma = kt * gear * efficiency / 1000
+    position gain  = KPP                                1/s      (a speed per position error)
+    speed gain     = KPV * ticks_per_rad * nm_per_ma    Nm.s/rad
+    speed integral = KIV * loop_hz * ticks_per_rad * nm_per_ma   Nm/rad   (the drive sums KIV once per loop)
+    PD stiffness   = KP * ticks_per_rad * nm_per_ma     Nm/rad   PD damping = KD * ticks_per_rad * nm_per_ma  Nm.s/rad
+    torque limit   = Ilim * nm_per_ma                   Nm       speed limit = Velocity_limit / ticks_per_rad  rad/s
+    armature       = rotor inertia * gear^2             kg.m^2
+
+THREE LEVELS of the same model:
+  exact    DriveLoops — the drive's cascade as its firmware runs it, once per loop (6250 Hz): position P -> speed PI ->
+           torque, both clamped, on the drive's own speed estimate and the encoder's whole ticks. The physics must
+           step at the drive's rate (the speed estimate is unstable at long steps: DriveLoops refuses them).
+  reduced  DriveLoops(estimator=ESTIMATOR_NONE, encoder_steps=False) — the same cascade and clamps on the simulator's
+           TRUE speed, one state per joint (the integral), at the simulator's own step: for simulators that step in
+           milliseconds.
+  static   mujoco_values() — what a model file can hold without code: a position actuator's kp / kv. With the speed
+           feedforward equal to the target's own speed the cascade is a PID on the position error,
+               torque = (speed gain x KPP + speed integral) x e + speed gain x (feedforward speed - speed)
+                        + speed integral x KPP x integral of e
+           — the speed loop's integral adds POSITION STIFFNESS (on PAR6's J2 more than the proportional path), so
+           kp = speed gain x KPP + speed integral, kv = speed gain. The static values drop the last term (an offset
+           under load stays) and a position actuator has no feedforward speed (it lags by kv x speed / kp in a move).
+
+FRICTION in a simulator is a BUDGET — the largest torque friction can resist with, friction_budget() — so a joint can
+STICK; utility/friction_model.py is the same numbers written as a torque for a MOVING joint (the runtime's use).
+
+NOT MODELLED (they need each motor's resistance and inductance, which only the drives hold): the current loop's own
+lag unless current_loop_hz is given, and the voltage limit's torque-speed envelope — the torque limit here is the
+current limit alone, at every speed. Also not: the drive's optional position input filter, integral deadband and
+anti-cogging (all off as shipped).
+"""
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+import numpy as np
+
+FORMAT = 1
+LOOP_HZ = 6250.0                 # the joint drive's control loop
+ESTIMATOR_DIRECT = "direct"      # speed = the loop's integrator + 2 w x error (the drive's default: almost no lag)
+ESTIMATOR_PLAIN = "plain"        # speed = the integrator alone (a smooth second-order low-pass, about 2 / w late)
+ESTIMATOR_NONE = "none"          # no estimate: the caller gives the true speed each step (the reduced model)
+ESTIMATORS = (ESTIMATOR_DIRECT, ESTIMATOR_PLAIN, ESTIMATOR_NONE)
+MAX_ESTIMATOR_STEP = 0.5         # w x dt above which the speed estimate is refused (it is unstable from 0.83)
+
+PER_JOINT = ("ticks_per_rad", "nm_per_ma", "torque_limit_nm", "speed_limit_rad_s", "armature_kgm2",
+             "friction_coulomb_nm", "friction_viscous_nm_s", "friction_load_per_nm",
+             "position_gain_per_s", "speed_gain_nm_s_per_rad", "speed_integral_nm_per_rad",
+             "pd_stiffness_nm_per_rad", "pd_damping_nm_s_per_rad", "speed_estimate_hz")
+
+
+def _positive(cfg: dict, key: str, n: int) -> np.ndarray:
+    """cfg[key]'s first n values as floats; every one must be finite and above zero (a table built on a missing
+    gear ratio or torque constant would be wrong without a sign of it)."""
+    a = np.asarray(list(cfg[key])[:n], dtype=np.float64)
+    if a.shape != (n,) or not np.all(np.isfinite(a)) or not np.all(a > 0.0):
+        raise ValueError(f"actuator table: '{key}' needs {n} finite values above zero, got {a.tolist()}")
+    return a
+
+
+def _nonnegative(cfg: dict, key: str, n: int) -> np.ndarray:
+    """cfg[key]'s first n values as floats, a missing or non-finite one as 0; none below zero."""
+    a = np.zeros(n)
+    raw = cfg.get(key)
+    for j, v in enumerate([] if raw is None else list(raw)[:n]):
+        v = float(v) if v is not None else 0.0
+        a[j] = v if np.isfinite(v) else 0.0
+    if np.any(a < 0.0):
+        raise ValueError(f"actuator table: '{key}' has a value below zero: {a.tolist()}")
+    return a
+
+
+def build_table(cfg: dict, rotor_inertia: Sequence[float], loop_hz: float = LOOP_HZ) -> dict:
+    """The actuator table from load_full_robot_config's dict and the rotor inertias (kg.m^2 at the MOTOR, one per
+    joint: the robot .py's Jm). Joint units throughout; see the module docstring for each formula."""
+    n = int(cfg["joint_num"])
+    gear = np.abs(np.asarray(list(cfg["gear_ratio"])[:n], dtype=np.float64))
+    if gear.shape != (n,) or not np.all(np.isfinite(gear)) or not np.all(gear > 0.0):
+        raise ValueError(f"actuator table: 'gear_ratio' needs {n} finite non-zero values, got {gear.tolist()}")
+    rotor = np.asarray(list(rotor_inertia)[:n], dtype=np.float64)
+    if rotor.shape != (n,) or not np.all(np.isfinite(rotor)) or np.any(rotor < 0.0):
+        raise ValueError(f"actuator table: rotor_inertia needs {n} finite values, none below zero")
+    ticks_per_rad = np.exp2(_positive(cfg, "motor_encoder", n)) * gear / (2.0 * math.pi)
+    nm_per_ma = _positive(cfg, "motor_kt", n) * gear * _positive(cfg, "gear_efficiency", n) / 1000.0
+    both = ticks_per_rad * nm_per_ma                        # Nm per (mA per tick): a drive gain into joint units
+    joints = {
+        "ticks_per_rad": ticks_per_rad,
+        "nm_per_ma": nm_per_ma,
+        "torque_limit_nm": _positive(cfg, "motor_Ilim", n) * nm_per_ma,
+        "speed_limit_rad_s": _positive(cfg, "motor_velocity_limit", n) / ticks_per_rad,
+        "armature_kgm2": rotor * gear * gear,
+        "friction_coulomb_nm": _nonnegative(cfg, "friction_coulomb_nm", n),
+        "friction_viscous_nm_s": _nonnegative(cfg, "friction_viscous_nm_s", n),
+        "friction_load_per_nm": _nonnegative(cfg, "friction_load_per_nm", n),
+        "position_gain_per_s": _nonnegative(cfg, "motor_KPP", n),
+        "speed_gain_nm_s_per_rad": _nonnegative(cfg, "motor_KPV", n) * both,
+        "speed_integral_nm_per_rad": _nonnegative(cfg, "motor_KIV", n) * float(loop_hz) * both,
+        "pd_stiffness_nm_per_rad": _nonnegative(cfg, "motor_KP", n) * both,
+        "pd_damping_nm_s_per_rad": _nonnegative(cfg, "motor_KD", n) * both,
+        "speed_estimate_hz": _positive(cfg, "motor_speed_estimate_hz", n),
+    }
+    return {"format": FORMAT, "robot": str(cfg.get("robot_name", "")), "joint_count": n, "loop_hz": float(loop_hz),
+            "joints": {k: [float(v) for v in joints[k]] for k in PER_JOINT}}
+
+
+def check_table(table: dict) -> dict:
+    """The table if it is one this module reads (format, every per-joint list present and of the joint count), else
+    a ValueError that says what is wrong."""
+    if not isinstance(table, dict) or table.get("format") != FORMAT:
+        raise ValueError(f"actuator table: format {table.get('format') if isinstance(table, dict) else None!r}, "
+                         f"this module reads {FORMAT}")
+    n = int(table["joint_count"])
+    for key in PER_JOINT:
+        values = table["joints"].get(key)
+        if not isinstance(values, list) or len(values) != n or not all(math.isfinite(float(v)) for v in values):
+            raise ValueError(f"actuator table: '{key}' is not {n} finite numbers")
+    return table
+
+
+def save_table(table: dict, path: str | Path) -> None:
+    """Write the table as JSON (sorted keys, 12 significant digits: the same XML always gives the same bytes)."""
+    check_table(table)
+    out = dict(table)
+    out["joints"] = {k: [float(f"{float(v):.12g}") for v in table["joints"][k]] for k in PER_JOINT}
+    Path(path).write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def load_table(path: str | Path) -> dict:
+    """Read a table written by save_table (checked)."""
+    return check_table(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def same_table(a: dict, b: dict, rel: float = 1e-9) -> bool:
+    """Do two tables hold the same numbers (to the file's rounding)?"""
+    if (a.get("format"), a.get("robot"), a.get("joint_count"), a.get("loop_hz"), a.get("model_joint_names")) != \
+            (b.get("format"), b.get("robot"), b.get("joint_count"), b.get("loop_hz"), b.get("model_joint_names")):
+        return False
+    return all(np.allclose(a["joints"][k], b["joints"][k], rtol=rel, atol=0.0) for k in PER_JOINT)
+
+
+def mujoco_values(table: dict) -> dict:
+    """The table as the per-joint values of a MuJoCo model: armature, damping (the viscous friction), frictionloss
+    (the Coulomb friction: the budget without its load part — friction_budget() adds that per step), forcerange (the
+    torque limit, +-), and the STATIC control law as a position actuator's kp / kv: kp = speed gain x KPP + speed
+    integral, kv = speed gain (the module docstring says what that leaves out). Lists, one value per joint."""
+    j = check_table(table)["joints"]
+    kv = np.asarray(j["speed_gain_nm_s_per_rad"])
+    kp = kv * np.asarray(j["position_gain_per_s"]) + np.asarray(j["speed_integral_nm_per_rad"])
+    return {"armature": list(j["armature_kgm2"]), "damping": list(j["friction_viscous_nm_s"]),
+            "frictionloss": list(j["friction_coulomb_nm"]), "forcerange": list(j["torque_limit_nm"]),
+            "kp": [float(v) for v in kp], "kv": [float(v) for v in kv]}
+
+
+def friction_budget(table: dict, gravity_torque, out=None):
+    """The friction budget per joint, Nm: coulomb + load x |gravity torque on the joint|. A simulator applies friction
+    as whatever stops the joint, up to this (plus viscous x |speed|). Above the runtime friction model's smoothing
+    speed the two are the same torque."""
+    j = table["joints"]
+    f = np.zeros(int(table["joint_count"])) if out is None else out
+    np.abs(gravity_torque, out=f)
+    np.multiply(f, j["friction_load_per_nm"], out=f)
+    np.add(f, j["friction_coulomb_nm"], out=f)
+    return f
+
+
+class DriveLoops:
+    """The joint drives' control loops in joint units, every joint at once (arrays of the joint count). One call of
+    position() / velocity() / pd() / torque() is ONE loop of the drive: call exactly one of them per physics step, in
+    time order, with dt = the step (the drive's own is 1 / loop_hz).
+
+    estimator         ESTIMATOR_DIRECT (the drive's default) or ESTIMATOR_PLAIN: the drive's own speed estimate from
+                      the position; ESTIMATOR_NONE: no estimate — every call is given the true speed (speed=...), and
+                      any step length is taken (the reduced model; use it with encoder_steps off)
+    current_loop_hz   None = the torque is the command at once; a value (or one per joint) = a first-order lag at
+                      that bandwidth, the current loop's
+    encoder_steps     True = the drive sees the position in whole encoder ticks, as on the arm
+    """
+
+    def __init__(self, table: dict, estimator: str = ESTIMATOR_DIRECT, current_loop_hz=None,
+                 encoder_steps: bool = True):
+        if estimator not in ESTIMATORS:
+            raise ValueError(f"DriveLoops: estimator {estimator!r} is not one of {ESTIMATORS}")
+        j = check_table(table)["joints"]
+        self.n = int(table["joint_count"])
+        self.estimator = estimator
+        self.encoder_steps = bool(encoder_steps)
+        self.ticks_per_rad = np.asarray(j["ticks_per_rad"], dtype=np.float64)
+        self.torque_limit = np.asarray(j["torque_limit_nm"], dtype=np.float64)
+        self.speed_limit = np.asarray(j["speed_limit_rad_s"], dtype=np.float64)
+        self.position_gain = np.asarray(j["position_gain_per_s"], dtype=np.float64)
+        self.speed_gain = np.asarray(j["speed_gain_nm_s_per_rad"], dtype=np.float64)
+        self.speed_integral = np.asarray(j["speed_integral_nm_per_rad"], dtype=np.float64)
+        self.pd_stiffness = np.asarray(j["pd_stiffness_nm_per_rad"], dtype=np.float64)
+        self.pd_damping = np.asarray(j["pd_damping_nm_s_per_rad"], dtype=np.float64)
+        self.estimate_w = 2.0 * math.pi * np.asarray(j["speed_estimate_hz"], dtype=np.float64)
+        self.current_w = None if current_loop_hz is None else \
+            2.0 * math.pi * np.broadcast_to(np.asarray(current_loop_hz, dtype=np.float64), (self.n,)).copy()
+        self.integral = np.zeros(self.n)        # the speed loop's integral, Nm
+        self.speed = np.zeros(self.n)           # the speed estimate the loops use, rad/s
+        self.speed_setpoint = np.zeros(self.n)  # the speed loop's setpoint of the last call, rad/s
+        self.out = np.zeros(self.n)             # the torque of the last call, Nm (this buffer is returned)
+        self._pll_err = np.zeros(self.n)
+        self._pll_int = np.zeros(self.n)
+        self._q_seen = np.zeros(self.n)
+        self._ready = False
+
+    def encoder(self, q) -> np.ndarray:
+        """The position as the drive reads it: whole encoder ticks, in rad (unchanged with encoder_steps off)."""
+        q = np.asarray(q, dtype=np.float64)
+        return np.round(q * self.ticks_per_rad) / self.ticks_per_rad if self.encoder_steps else q.copy()
+
+    def reset(self, q, speed=0.0) -> None:
+        """Start again from this state: the integral empty, the speed estimate at `speed`, no torque."""
+        self._q_seen[:] = self.encoder(q)
+        self._pll_int[:] = speed
+        self._pll_err[:] = 0.0
+        self.speed[:] = speed
+        self.speed_setpoint[:] = 0.0
+        self.integral[:] = 0.0
+        self.out[:] = 0.0
+        self._ready = True
+
+    def _measure(self, q, dt: float, speed) -> np.ndarray:
+        """One loop of the speed estimate from the encoder position (or the given true speed with ESTIMATOR_NONE);
+        returns the position the drive sees (rad)."""
+        if not dt > 0.0:
+            raise ValueError("DriveLoops: dt must be above zero")
+        if self.estimator == ESTIMATOR_NONE:
+            if speed is None:
+                raise ValueError("DriveLoops: with ESTIMATOR_NONE every call needs speed= (the joint's true speed)")
+            if not self._ready:
+                self.reset(q, speed)
+            self.speed[:] = speed
+            return self.encoder(q)
+        if speed is not None:
+            raise ValueError("DriveLoops: speed= is only for ESTIMATOR_NONE — this drive estimates its own speed")
+        if float(np.max(self.estimate_w)) * dt > MAX_ESTIMATOR_STEP:
+            raise ValueError(f"DriveLoops: a step of {dt * 1e3:.3f} ms is too long for a "
+                             f"{float(np.max(self.estimate_w)) / (2.0 * math.pi):.0f} Hz speed estimate — step the "
+                             "physics at the drive's rate, or use the reduced model (ESTIMATOR_NONE)")
+        if not self._ready:
+            self.reset(q)
+        seen = self.encoder(q)
+        delta = self._pll_err + (seen - self._q_seen) - self.speed * dt
+        self._q_seen[:] = seen
+        self._pll_int += self.estimate_w * self.estimate_w * dt * delta
+        if self.estimator == ESTIMATOR_DIRECT:
+            self._pll_err[:] = delta
+            self.speed[:] = self._pll_int + 2.0 * self.estimate_w * delta
+        else:
+            self._pll_err[:] = delta * (1.0 - 2.0 * self.estimate_w * dt)
+            snap = 0.5 * self.estimate_w * self.estimate_w * dt / self.ticks_per_rad
+            self._pll_int[np.abs(self._pll_int) < snap] = 0.0   # the drive's snap to zero at standstill
+            self.speed[:] = self._pll_int
+        return seen
+
+    def _deliver(self, command, dt: float) -> np.ndarray:
+        """The commanded torque clamped to the torque limit, through the current loop's lag when one is set."""
+        np.clip(command, -self.torque_limit, self.torque_limit, out=command)
+        if self.current_w is None:
+            self.out[:] = command
+        else:
+            self.out += (1.0 - np.exp(-self.current_w * dt)) * (command - self.out)
+        return self.out
+
+    def _speed_loop(self, setpoint, torque_ff, dt: float) -> np.ndarray:
+        """The speed PI: the setpoint clamped to the speed limit; the integral summed and clamped at the torque
+        limit; proportional + integral + feedforward clamped again."""
+        np.clip(setpoint, -self.speed_limit, self.speed_limit, out=self.speed_setpoint)
+        error = self.speed_setpoint - self.speed
+        self.integral += error * self.speed_integral * dt
+        np.clip(self.integral, -self.torque_limit, self.torque_limit, out=self.integral)
+        return self._deliver(self.speed_gain * error + self.integral + torque_ff, dt)
+
+    def position(self, q_target, q, dt: float, speed_ff=0.0, torque_ff=0.0, speed=None) -> np.ndarray:
+        """Position mode: speed setpoint = position gain x (target - position) + speed feedforward, then the speed
+        loop. Returns the joint torque, Nm."""
+        seen = self._measure(q, dt, speed)
+        return self._speed_loop(self.position_gain * (np.asarray(q_target, dtype=np.float64) - seen) + speed_ff,
+                                torque_ff, dt)
+
+    def velocity(self, speed_target, q, dt: float, torque_ff=0.0, speed=None) -> np.ndarray:
+        """Velocity mode: the speed loop on the given setpoint."""
+        self._measure(q, dt, speed)
+        return self._speed_loop(np.zeros(self.n) + speed_target, torque_ff, dt)
+
+    def pd(self, q_target, q, dt: float, speed_target=0.0, torque_ff=0.0, speed=None) -> np.ndarray:
+        """PD mode: stiffness x position error + damping x speed error + feedforward, clamped. No integral, no speed
+        limit (as in the drive)."""
+        seen = self._measure(q, dt, speed)
+        return self._deliver(self.pd_stiffness * (np.asarray(q_target, dtype=np.float64) - seen)
+                             + self.pd_damping * (speed_target - self.speed) + torque_ff, dt)
+
+    def torque(self, torque, q, dt: float, speed=None) -> np.ndarray:
+        """Current mode: the commanded torque, clamped. The speed estimate still runs (the drive reports it)."""
+        self._measure(q, dt, speed)
+        return self._deliver(np.zeros(self.n) + torque, dt)
+
+
+class OneJointSim:
+    """ONE joint stepped the way a physics simulator steps it, for the nets and for checks without a simulator:
+    inertia (link + armature, kg.m^2), an optional gravity torque gravity(q) (Nm on the joint), and friction as a
+    budget — the torque that would stop the joint within the step, clipped to coulomb + load x |gravity| + viscous x
+    |speed| — so the joint sticks when the other torques are inside the budget."""
+
+    def __init__(self, inertia: float, coulomb: float = 0.0, viscous: float = 0.0, load: float = 0.0,
+                 gravity: Callable[[float], float] | None = None, q: float = 0.0, speed: float = 0.0):
+        if not inertia > 0.0:
+            raise ValueError("OneJointSim: inertia must be above zero")
+        self.inertia, self.coulomb, self.viscous, self.load = float(inertia), float(coulomb), float(viscous), float(load)
+        self.gravity = gravity
+        self.q, self.speed, self.t = float(q), float(speed), 0.0
+        self.friction = 0.0                      # the friction torque of the last step, Nm
+
+    def step(self, motor_torque: float, dt: float) -> None:
+        """One step of dt seconds under this motor torque (Nm at the joint)."""
+        g = float(self.gravity(self.q)) if self.gravity is not None else 0.0
+        net = float(motor_torque) + g
+        budget = self.coulomb + self.load * abs(g) + self.viscous * abs(self.speed)
+        stop = self.inertia / dt * self.speed + net          # what the other torques + the motion amount to
+        if abs(stop) <= budget:                              # friction can stop it within the step: it stands
+            self.friction = -stop
+            self.speed = 0.0
+        else:
+            self.friction = -math.copysign(budget, stop)
+            self.speed += (net + self.friction) / self.inertia * dt
+        self.q += self.speed * dt
+        self.t += dt
