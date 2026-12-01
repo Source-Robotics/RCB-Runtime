@@ -77,6 +77,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
   oscillates: change the two together.
 - The loop tuner: the speed estimate is a row of the gains (Apply, Back to the XML's gains and Save treat it with them,
   in any state); its separate "Write to the drive" button is gone.
+- `OVERSPEED` now **stops** the robot where it drives the arm (moves, jogs, streams) and stays a warning in freedrive
+  and after an error (`config/system.xml`: `<overspeed>stop</overspeed>` and the new
+  `<overspeed_freedrive>warn</overspeed_freedrive>`). Before, it only warned in every mode. Almost every
+  overspeed warning so far was a joint moved fast by hand in freedrive; with higher voltage limits a joint in
+  PD or torque control has no other speed bound. A system.xml without `<overspeed_freedrive>` uses
+  `<overspeed>` for both, as before.
 
 ### Fixed
 

@@ -49,6 +49,10 @@ WHAT IT CHECKS (per-joint keys are "J1:KEY".."J6:KEY", the joint's 1-based numbe
                   speed reads 1.2x its ceiling in normal motion (api_tests/46: a sampling pattern, not
                   motion). Every checked mode, freedrive included (user decision 2026-10-01: over the
                   ceiling in freedrive is more likely the arm FALLING than a hand, and the stop holds it).
+                  Since 2026-12-01 (TODO/gains_tuning_plan.md T0 decision 2, before the voltage limits go up) TWO
+                  reactions: <overspeed> where the robot drives the arm (stop as shipped) and <overspeed_freedrive>
+                  in IDLE / ACTIVE_ERROR (warn as shipped: 453 of 457 warnings in two weeks were joints moved by
+                  hand). The band runs in every mode; only the reaction follows the mode.
   TRACKING        |commanded - measured| above a per-joint limit, in EXEC (where the commanded
                   position IS a position target). Catches a bump, a collision or a stall during
                   motion (a "position deviates from path" stop).
@@ -265,10 +269,13 @@ class SafetyMonitor:
         self.check_endstop = bool(policy["endstop"]) and bool(ok.any())
         self._check_pb_policy = bool(policy["joint_limit"])
         self.check_passive_bound = False                         # set by set_joint_walls()
+        # 2026-12-01 (TODO/gains_tuning_plan.md T0 decision 2): one reaction where the robot drives the arm, another in
+        # the passive modes (freedrive, ACTIVE_ERROR); a policy without the second (an older one) uses the first for both
         self.speed_mode = check_mode(policy["overspeed"])
+        self.speed_mode_passive = check_mode(policy.get("overspeed_freedrive", policy["overspeed"]))
         self.tracking_mode = check_mode(policy["tracking"])
         self.tcp_mode = check_mode(policy["tcp_speed"])
-        self.check_speed = self.speed_mode != "off"
+        self.check_speed = self.speed_mode != "off" or self.speed_mode_passive != "off"
         self.check_tracking = self.tracking_mode != "off" and bool(np.isfinite(self._trk).any())
         self.check_tcp = self.tcp_mode != "off" and self._tcp_trip > 0.0
         self._n_pos = sustain_ticks(policy["position_sustain_s"], dt)
@@ -551,7 +558,8 @@ class SafetyMonitor:
         logger.info(
             f"monitor {'ON' if self.enabled else 'OFF'}: out-of-range {self.check_range} (warning only in "
             f"IDLE/ACTIVE_ERROR), freedrive bounds {self._pb_text() if self.check_passive_bound else 'off'}, "
-            f"beyond-endstop {self.check_endstop}, overspeed {self.speed_mode if self.check_speed else 'off'}, "
+            f"beyond-endstop {self.check_endstop}, overspeed {self.speed_mode} (freedrive / ACTIVE_ERROR "
+            f"{self.speed_mode_passive}), "
             f"tracking {self.tracking_mode if self.check_tracking else 'off'}, "
             f"TCP speed {self.tcp_mode if self.check_tcp else 'off'}, command check {self.command_mode} (x "
             f"{self._cc_margin:g} the ceilings), hold oscillation {self._hold_osc_text()}, "
@@ -682,12 +690,17 @@ class SafetyMonitor:
             np.abs(self._v, out=self._f1)
             hit = self._band(self._f1, -np.inf, self._v_trip, 0.0, self._v_ceiling,
                              self._c_spd, self._a_spd, self._n_spd)
-            if hit is not None and self.speed_mode == "warn":
+            # the reaction by mode (2026-12-01): the band itself runs in every mode, so an excursion that began in one
+            # mode re-arms and its warning clears in the other
+            speed_mode = self.speed_mode_passive if passive else self.speed_mode
+            if hit is not None and speed_mode == "warn":
                 self._spd_warned = self._warn(hit, self._a_spd, self._k_spdw, self._pk_spd, self._f1,
                                               OVERSPEED, "filtered speed", self._v_trip, per_s=True)
-            elif hit is not None:
+            elif hit is not None and speed_mode == "stop":
                 fired = self._fire(fired, hit, self._a_spd, self._k_spd, OVERSPEED, self._f1,
                                    "filtered speed", None, self._v_trip, "trip speed", per_s=True)
+            elif hit is not None:             # off in this mode: count again, so a mode change judges it there
+                self._c_spd[hit] = 0
             if self._spd_warned:
                 self._spd_warned = self._warn_track(self._a_spd, self._k_spdw, self._pk_spd, self._f1,
                                                     "speed", self._v_ceiling, per_s=True)

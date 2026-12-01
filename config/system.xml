@@ -254,9 +254,14 @@
              warn = a live warning, and RTI.log gets the excursion's peak when it clears; never a stop.
              Switch a check to stop once normal use shows no false warnings (2026-10-01).
              OVERSPEED on the FILTERED speed (never raw: J6's raw speed reads 1.2x its ceiling in
-             normal motion) against the robot XML's <joint_velocity_limit> x margin, in every mode
-             including freedrive (there it is more likely the arm falling than a hand). -->
-        <overspeed>warn</overspeed>
+             normal motion) against the robot XML's <joint_velocity_limit> x margin.
+             2026-12-01 (TODO/gains_tuning_plan.md T0 decision 2, before the voltage limits go up — in PD and
+             current mode the drive has no speed cap of its own): <overspeed> = where the ROBOT drives the arm
+             (EXEC, JOG, RTI, SOFT_RTI): stop; <overspeed_freedrive> = IDLE (freedrive / velocity hold) and
+             ACTIVE_ERROR: warn — 453 of the 457 warnings 2026-11-14..12-01 were joints moved fast BY HAND in
+             freedrive, none in a commanded mode. Missing <overspeed_freedrive> = <overspeed>'s value. -->
+        <overspeed>stop</overspeed>
+        <overspeed_freedrive>warn</overspeed_freedrive>
         <overspeed_margin>1.2</overspeed_margin>
         <overspeed_sustain_s>0.020</overspeed_sustain_s>
         <!-- TRACKING: |commanded - measured| above the robot XML's per-joint <tracking_limit_deg>, in

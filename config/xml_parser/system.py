@@ -470,6 +470,11 @@ _SAFETY_MONITOR_FALLBACK = {
     # warning + the excursion's peak in RTI.log, never a stop — on before the thresholds are measured (user
     # decision 2026-10-01); switch to "stop" once normal use shows no false warnings.
     "overspeed":            "warn",
+    # 2026-12-01 (TODO/gains_tuning_plan.md T0 decision 2): <overspeed> is the reaction where the ROBOT drives the arm
+    # (EXEC, JOG, RTI, SOFT_RTI ... every checked mode but these two); <overspeed_freedrive> the reaction in IDLE
+    # (freedrive / velocity hold) and ACTIVE_ERROR, where a fast joint is nearly always a hand. Missing -> <overspeed>'s
+    # value (resolved in _parse_safety_monitor): a system.xml from before runs exactly as it did.
+    "overspeed_freedrive":  "warn",
     "overspeed_margin":     1.2,
     "overspeed_sustain_s":  0.020,
     "tracking":             "warn",
@@ -609,6 +614,8 @@ def _parse_safety_monitor(elem: ET.Element | None) -> dict:
     out = dict(_SAFETY_MONITOR_FALLBACK)
     if elem is None:
         return out
+    if not elem.findtext("overspeed_freedrive", default="").strip():
+        out["overspeed_freedrive"] = None              # missing: <overspeed>'s value, below
     for key, default in _SAFETY_MONITOR_FALLBACK.items():
         text = elem.findtext(key, default="").strip()
         if not text:
@@ -617,7 +624,9 @@ def _parse_safety_monitor(elem: ET.Element | None) -> dict:
             mode = {"0": "off", "1": "stop"}.get(text, text.lower())
             if mode not in ("off", "warn", "stop"):
                 logger.warning("system.xml <safety_monitor><%s> must be off, warn or stop (got %r) — using %s",
-                                key, text, default)
+                                key, text, "<overspeed>'s value" if key == "overspeed_freedrive" else default)
+                if key == "overspeed_freedrive":
+                    out[key] = None
                 continue
             out[key] = mode
             continue
@@ -633,6 +642,8 @@ def _parse_safety_monitor(elem: ET.Element | None) -> dict:
                             key, val, lo, hi, default)
             continue
         out[key] = val
+    if out["overspeed_freedrive"] is None:
+        out["overspeed_freedrive"] = out["overspeed"]
     return out
 
 

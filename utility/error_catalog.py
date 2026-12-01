@@ -113,13 +113,15 @@ CATALOG = {
                              "Turn the joint back inside the wall. On J6 check the cables too: its wall marks the "
                              "cable wind-up limit."),
     "OVERSPEED": _e(1201, "Joint too fast",
-                    "The joint's filtered speed stayed above its velocity limit times the safety margin.", _HARD,
+                    "The joint's filtered speed stayed above its velocity limit times the safety margin while the "
+                    "robot drove the arm (a move, a jog, a stream).", _HARD,
                     "Find what commanded the joint so fast. Clear errors, then enable the robot."),
     "OVERSPEED_WARNING": _e(1202, "Joint too fast",
-                            "The joint's filtered speed went above its velocity limit times the safety margin. The "
-                            "check runs in warn-only mode.", _WARN,
-                            "If this was normal motion, raise the joint's limit or margin before the check is set "
-                            "to stop. RTI.log has the peak."),
+                            "The joint's filtered speed went above its velocity limit times the safety margin in "
+                            "freedrive or while the robot holds after an error (most often a joint moved fast by "
+                            "hand), or where the check is set to warn only.", _WARN,
+                            "Moved by hand: nothing to do. Otherwise check the arm's payload and gravity "
+                            "compensation. RTI.log has the peak."),
     "TCP_OVERSPEED": _e(1203, "Tool too fast",
                         "The tool moved faster than <max_tcp_velocity> times the safety margin.", _HARD,
                         "Find what commanded the arm so fast. Clear errors, then enable the robot."),
