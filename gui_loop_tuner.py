@@ -12,8 +12,10 @@ What it does:
             that runs as long as any joint holds gains that are not the XML's (it puts the XML's back).
   tests     a current step (a d-axis step recorded inside the drive at 6250 Hz: no torque; the arm DISABLED), the
             automatic sweep of current-loop bandwidths with its stop rules (what api_tests/83_current_loop.py does,
-            the same code: utility/loop_tuning.py), and a plain recording of any three of the drive's signals, started
-            now or by a signal passing a level (any state: for a jog or a program's move).
+            the same code: utility/loop_tuning.py), a plain recording of any three of the drive's signals, started
+            now or by a signal passing a level (any state: for a jog or a program's move), and the MOTION TEST
+            (2026-12-01; the arm ENABLED and homed): the joint moves a set distance and back while its drive records
+            the position error, the torque current and the speed — how the gains in force follow a move.
   plots     every run's three signals over time, runs overlaid; a table of each run's numbers; saved runs loaded again.
 Every run is saved under temp_data/joint_tune/.
 
@@ -31,6 +33,7 @@ import time
 
 import numpy as np
 
+from utility import loop_analysis as la
 from utility import loop_tuning as lt
 from utility.drive_params import XML_KEYS
 from utility.loop_analysis import current_bandwidth, current_pi_gains
@@ -58,7 +61,10 @@ SERIES_COLOURS = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a1
 GRID_COLOUR = "#e7e7e7"
 CRITICAL_COLOUR = "#dc3c3d"      # a status colour: the level above which a hold counts as oscillating
 STEP_VIEW_MS = (-3.0, 40.0)      # a current step's plot opens on this part of the recording
-SIGNAL_TEXT = {"id": "d current", "ud_applied": "d voltage applied", "iq": "torque current (q)",
+MOTION_SHOWN = ("position_error_joint", "iq", "speed_joint")     # a motion test's three signals, at the joint
+MOTION_UNITS = ("deg", "mA", "deg/s")
+X_NAMES = {"step": "ms from the step's start", "motion": "ms from the motion's start"}
+SIGNAL_TEXT = {"position_error_joint": "position error", "speed_joint": "speed","id": "d current", "ud_applied": "d voltage applied", "iq": "torque current (q)",
                "iq_setpoint": "torque current asked", "velocity": "speed", "velocity_16": "speed",
                "position": "position", "position_error": "position error", "uq_applied": "q voltage applied",
                "vbus_10mV": "supply voltage"}
@@ -162,7 +168,21 @@ def table_row(run: dict) -> dict:
             out["fit"] = f"{fit['r_ohm']:.2f} Ω  {fit['l_h'] * 1e3:.2f} mH"
     elif run["kind"] == "step" and step.get("error"):
         out["note"] = (out["note"] + " " + step["error"]).strip()
+    elif run["kind"] == "motion":
+        out["note"] = (motion_note(row.get("motion") or {}) + ("  " + out["note"] if out["note"] else "")).strip()
     return out
+
+
+def motion_note(m: dict) -> str:
+    """A motion test's numbers as one line (joint degrees, mA)."""
+    if not m:
+        return ""
+    if "error" in m:
+        return m["error"]
+    return (f"track {m['track_peak']:.3f}° peak, {m['track_rms']:.3f}° rms · stop {m['stop_peak']:.3f}°, ends "
+            f"{m.get('stop_offset', float('nan')):.3f}° off, settled in {m['settle_ms']:.0f} ms"
+            f"{'' if m.get('settled', True) else ' (NOT within 0.3 s)'} · Iq noise {m['iq_noise_rms']:.1f} mA, peak "
+            f"{m['iq_peak']:.0f}")
 
 
 def _points(x, y) -> list:
@@ -210,7 +230,7 @@ def plot_options(runs) -> dict:
                            "lineStyle": {"width": 2, "color": colour, "join": "round", "cap": "round"},
                            "itemStyle": {"color": colour}, "data": _points(r["x"], r["ys"][k])})
     is_step = newest["kind"] == "step"
-    x_name = "ms from the step's start" if is_step else "ms from the trigger"
+    x_name = X_NAMES.get(newest["kind"], "ms from the trigger")
     title = f"J{newest['joint']}" + (f"  ({left_out} more run(s) not drawn: other signals, or more than eight)"
                                       if left_out else "")
     grid = [{"left": 86, "right": 26, "top": 70, "height": "24%"}, {"left": 86, "right": 26, "top": "40%", "height": "22%"},
@@ -876,12 +896,88 @@ class TunerModel:
             self.say(f"J{j}: recorded {', '.join(cap['signals'])} over {span_ms:.0f} ms.", "positive")
             return run
 
+    def motion_test(self, distance_deg=10.0, speed_pct=30.0, label="") -> dict | None:
+        """The selected joint moves `distance_deg` (the other way when a soft limit is near) and back at speed share
+        `speed_pct` % (the planner's time scale: speed_pct x EXEC's speed limit, its square x the acceleration limit),
+        while its drive records the position error, the torque current and the speed — how the gains in force follow
+        a move. The arm ENABLED and homed, in IDLE or EXEC (from IDLE,
+        EXEC is entered for the test and left after). Every other joint holds where it is. -> the run, or None when
+        the recording had no data."""
+        d, sp = float(distance_deg), float(speed_pct)
+        if not 1.0 <= d <= lt.MOTION_MAX_DEG:
+            raise Refused(f"The motion test's distance: 1 to {lt.MOTION_MAX_DEG:g} degrees.")
+        if not 1.0 <= sp <= lt.MOTION_MAX_SPEED_PCT:
+            raise Refused(f"The motion test's speed: 1 to {lt.MOTION_MAX_SPEED_PCT:g} % of the joint's limits.")
+        with self._action("motion test") as robot:
+            j = self.joint
+            st = robot.get_status()
+            if st.get("state") != "ENABLED":
+                raise Refused("Enable the arm first: the joint moves.")
+            if st.get("homed") is not True:
+                raise Refused("Home the arm first.")
+            mode = st.get("mode")
+            if mode not in ("IDLE", "EXEC"):
+                raise Refused(f"The robot is in {mode}: the motion test runs from IDLE or EXEC.")
+            cfg = self.xml_cfg
+            try:
+                gear = float(cfg["gear_ratio"][j - 1])
+                bits = int(cfg.get("motor_encoder", [14] * self.joint_num)[j - 1])
+                v_dps = math.degrees(float(cfg["exec_velocity_limit"][j - 1])) * sp / 100.0
+                a_dps2 = math.degrees(float(cfg["exec_acceleration_limit"][j - 1])) * (sp / 100.0) ** 2
+                jl = cfg.get("exec_jerk_limit")
+                j_dps3 = (math.degrees(float(jl[j - 1])) * (sp / 100.0) ** 3) if jl is not None else None
+                lo = math.degrees(float(cfg["software_joint_limit_negative"][j - 1]))
+                hi = math.degrees(float(cfg["software_joint_limit_positive"][j - 1]))
+            except (KeyError, IndexError, TypeError, ValueError) as e:
+                raise Refused(f"The robot's configuration lacks what the motion test needs ({e}).") from None
+            start = [float(x) for x in robot.get_joints()]
+            target = lt.motion_target(start, j, d, lo, hi)
+            divider = lt.motion_divider(d, v_dps, a_dps2, j_dps3=j_dps3)
+            facts = lt.joint_facts(lt.read_joint(robot, j))
+            entered = False
+            try:
+                if mode != "EXEC":
+                    robot.enter_exec_mode(wait=True)
+                    entered = True
+                cap = lt.run_motion(robot, j, start, target, sp, divider, sleep=self._sleep)
+            finally:
+                if entered:
+                    with contextlib.suppress(Exception):
+                        robot.enter_idle_mode(wait=True)
+                self._release(robot)
+            if cap.get("state") != "done":
+                self.say(f"J{j}: the motion test's recording ended as {cap.get('state')!r} — no data (the joint moved "
+                         "and is back).", "warning")
+                return None
+            dpt = lt.joint_deg_per_tick(gear, bits)
+            t = np.asarray(cap["time_s"], dtype=np.float64)
+            ch = [np.asarray(c, dtype=np.float64) for c in cap["channels"]]
+            err, iq, speed = ch[0] * dpt, ch[1], ch[2] * dpt
+            m = la.motion_metrics(t, err, speed, iq, resolution=dpt)
+            onset = m.get("onset_s", 0.0) if "error" not in m else 0.0
+            label = label or (f"{facts['bandwidth_hz']:.0f} Hz, KPV {facts['kpv']:.4g}"
+                              + (f", est. {facts['speed_pll_hz']:.0f} Hz" if facts.get("speed_pll_hz") else ""))
+            row = {"label": label, "kp": facts["kpiq"], "ki": facts["kiiq"], "kpv": facts["kpv"],
+                   "bandwidth_hz": facts["bandwidth_hz"], "speed_pll_hz": facts.get("speed_pll_hz"), "state": "done",
+                   "motion": m, "distance_deg": target[j - 1] - start[j - 1], "speed_pct": sp,
+                   "lost": cap.get("lost", 0)}
+            folder = lt.save_record(self.out_root, j, {**cap, "channels": [err, iq, speed], "signals": list(MOTION_SHOWN),
+                                                       "units": list(MOTION_UNITS)}, label, kind="motion",
+                                    extra={"row": {k: v for k, v in row.items() if k != "motion"},
+                                           "resolution_deg": dpt})
+            run = self._add_run("motion", j, label, MOTION_SHOWN, MOTION_UNITS, (t - onset) * 1e3, (err, iq, speed),
+                                row=row, note=(f"{cap['lost']} samples lost" if cap.get("lost") else ""), folder=folder)
+            self.say(f"J{j}: motion test {row['distance_deg']:+.0f}° and back at {sp:g} % — {motion_note(m)}",
+                     "warning" if "error" in m else "positive")
+            return run
+
     # ---- runs --------------------------------------------------------------------------------------------------------
     def saved_folders(self, limit=60) -> list:
         """The saved runs' folder names, newest first."""
         try:
             names = [n for n in os.listdir(self.out_root)
-                     if n.endswith(("_current", "_record")) and os.path.isdir(os.path.join(self.out_root, n))]
+                     if n.endswith(("_current", "_record", "_motion"))
+                     and os.path.isdir(os.path.join(self.out_root, n))]
         except OSError:
             return []
         return sorted(names, reverse=True)[:limit]
@@ -891,6 +987,19 @@ class TunerModel:
         folder = os.path.join(self.out_root, os.path.basename(str(name)))
         joint = joint_of_folder(folder) or 0
         short = os.path.basename(folder)[:15]
+        if folder.endswith("_motion"):
+            try:
+                rec = lt.load_record(folder)
+            except (OSError, KeyError, ValueError) as e:
+                raise Refused(f"{os.path.basename(folder)} could not be read ({e}).") from None
+            err, iq, speed = rec["channels"]
+            res = (rec.get("extra") or {}).get("resolution_deg") or 0.0
+            m = la.motion_metrics(rec["t"], err, speed, iq, resolution=res)
+            onset = m.get("onset_s", 0.0) if "error" not in m else 0.0
+            row = {**((rec.get("extra") or {}).get("row") or {}), "motion": m}
+            self._add_run("motion", joint, rec.get("label") or short, MOTION_SHOWN, MOTION_UNITS,
+                          (rec["t"] - onset) * 1e3, rec["channels"], row=row, note=f"loaded {short}", folder=folder)
+            return 1
         if folder.endswith("_record"):
             try:
                 rec = lt.load_record(folder)
@@ -1039,6 +1148,7 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                     t_step = ui.tab("Current step")
                     t_sweep = ui.tab("Sweep")
                     t_rec = ui.tab("Record")
+                    t_mot = ui.tab("Motion")
                 with ui.tab_panels(test_tabs, value=t_step).classes("w-full"):
                     with ui.tab_panel(t_step).classes("p-1"):
                         ui.label("A step of field current (d axis): no torque, the joint does not move. Recorded "
@@ -1094,6 +1204,22 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                                 "dense outlined").classes("w-28")
                             rec_label = ui.input("Label (optional)").props("dense outlined").classes("w-44")
                             rec_btn = ui.button("Record", icon="fiber_manual_record").props("color=primary size=sm")
+                    with ui.tab_panel(t_mot).classes("p-1"):
+                        ui.label("The joint moves a set distance and back — the robot's own planner, every other joint "
+                                 "holding — while its drive records the position error, the torque current and the "
+                                 "speed: how the gains in force follow a move. Arm ENABLED and homed; from IDLE the "
+                                 "robot goes into EXEC for the test and back after. Asks before every move.").classes(
+                            "text-xs text-gray-500")
+                        with ui.row().classes("items-center gap-2"):
+                            mot_dist = ui.number("Distance, °", value=10, min=1, max=lt.MOTION_MAX_DEG, step=1,
+                                                 format="%g").props("dense outlined").classes("w-28")
+                            mot_speed = ui.number("Speed, % of the limits", value=30, min=1,
+                                                  max=lt.MOTION_MAX_SPEED_PCT, step=5, format="%g").props(
+                                "dense outlined").classes("w-44")
+                        with ui.row().classes("items-center gap-2"):
+                            mot_label = ui.input("Label (optional)").props("dense outlined").classes("w-44")
+                            mot_btn = ui.button("Run the motion test", icon="swap_horiz").props(
+                                "color=primary size=sm")
             with ui.card().classes("w-full"):
                 card_title("Messages")
                 log = ui.log(max_lines=40).classes("w-full text-xs").style("height: 150px")
@@ -1214,6 +1340,21 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                   int(rec_level.value or 0), (int(rec_pre.value or 0) if rec_trig.value != "now" else 0),
                   float(rec_wait.value or 10), str(rec_label.value or "").strip())
 
+    async def on_motion():
+        d, sp = float(mot_dist.value or 0), float(mot_speed.value or 0)
+        with ui.dialog() as dlg, ui.card().classes("max-w-xl"):
+            ui.label(f"Move J{model.joint}?").classes("text-lg font-bold")
+            ui.label(f"J{model.joint} moves {d:g}° (the other way when a soft limit is near) and back at {sp:g} % "
+                     "speed (the planner's scale: acceleration at its square), with the gains in force. Every other "
+                     "joint holds.").classes(
+                "text-sm")
+            ui.label("Is the arm's path clear? Keep a hand near the E-stop.").classes("text-sm font-semibold")
+            with ui.row().classes("gap-2 justify-end w-full mt-2"):
+                ui.button("Cancel", on_click=lambda: dlg.submit(False)).props("outline")
+                ui.button("Move", on_click=lambda: dlg.submit(True)).props("color=warning")
+        if await dlg:
+            await act(model.motion_test, d, sp, str(mot_label.value or "").strip())
+
     async def on_load():
         if not load_sel.value:
             ui.notify("Choose a saved run first", type="warning")
@@ -1242,13 +1383,14 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
     sweep_btn.on_click(on_sweep)
     stop_btn.on_click(on_stop)
     rec_btn.on_click(on_record)
+    mot_btn.on_click(on_motion)
     load_btn.on_click(on_load)
     clear_btn.on_click(model.clear_runs)
     ref_btn.on_click(on_ref)
     auto_sw.on_value_change(lambda e: setattr(model, "auto_revert", bool(e.value)))
     table.on_select(on_select)
 
-    buttons = (read_btn, back_btn, apply_btn, save_btn, pll_btn, step_btn, sweep_btn, rec_btn, load_btn)
+    buttons = (read_btn, back_btn, apply_btn, save_btn, pll_btn, step_btn, sweep_btn, rec_btn, mot_btn, load_btn)
 
     def refresh():
         # messages first, whatever tab the page shows: "the XML's gains were put back" must reach a user who is jogging
@@ -1277,6 +1419,7 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
         if not busy:
             for b in (step_btn, sweep_btn, pll_btn):
                 b.set_enabled(disabled)
+            mot_btn.set_enabled(state == "ENABLED")
         # the joint, its gains
         if joint_sel.value != model.joint:
             seen["syncing"] = True
@@ -1371,4 +1514,6 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
             "record_divider": rec_div,
             "buttons": {"read": read_btn, "back": back_btn, "apply": apply_btn, "reset": reset_btn, "save": save_btn,
                         "fill": bw_btn, "speed_pll": pll_btn, "step": step_btn, "sweep": sweep_btn, "stop": stop_btn,
-                        "record": rec_btn, "load": load_btn, "clear": clear_btn, "reference": ref_btn}}
+                        "record": rec_btn, "motion": mot_btn, "load": load_btn, "clear": clear_btn,
+                        "reference": ref_btn},
+            "motion_distance": mot_dist, "motion_speed": mot_speed}

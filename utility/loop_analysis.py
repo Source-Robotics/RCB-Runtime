@@ -183,3 +183,92 @@ def fit_rl(t, i_ma, u_mv, t_step: float = 0.0, window_s: float = 0.02, max_shift
     if best is None or not (math.isfinite(best[2]) and math.isfinite(best[3])) or best[3] <= 0.0:
         return {"error": "the fit did not find a resistance and an inductance above 0"}
     return {"r_ohm": best[3], "l_h": best[2], "delay_samples": best[1], "r2": best[0], "samples": best[4]}
+
+
+def motion_metrics(t, err, speed, iq, move_fraction=0.10, stop_window_s=0.3, resolution=0.0, smooth_s=0.02,
+                   gap_s=0.06, min_move_s=0.03, min_peak_fraction=0.3, start_fraction=0.01) -> dict:
+    """What a recorded move says about how a joint follows it (2026-12-01, the loop tuner's motion test).
+
+    t: seconds; err: the position error (setpoint - measured), in any unit — the error numbers come out in it; speed:
+    the joint's speed in any unit; iq: the torque current, mA; resolution: the error's step (one encoder tick at the
+    joint, in err's unit; 0 = none).
+
+    MOVING is judged on the speed averaged over `smooth_s`: above `move_fraction` of that average's peak; moving pieces
+    less than `gap_s` apart are one move; pieces shorter than `min_move_s`, or whose averaged speed never reaches
+    `min_peak_fraction` of the peak (a wobble between two moves), are not moves. (On the arm, 2026-12-01: at low speed
+    J5's raw speed jitters — stick-slip, cogging — and a threshold on it split one move into 15-25 pieces.) The hold's
+    noise is taken before the motion's real start: from the first move's 10 % point back while the averaged speed is
+    above `start_fraction` of its peak (the 10 % point lies 60-120 ms into J5's moves).
+
+    -> {"onset_s": the first move's start, "moves": how many moves, "peak_speed" (raw),
+        "track_peak" / "track_rms": the error while moving (rms about 0: a steady lag counts),
+        "stop_peak": the largest error in the stop_window_s after a move ends,
+        "stop_offset": the largest |mean error| over the last third of those windows (where the joint stays),
+        "settle_ms": how long after a move's end the error stays above the band — max(5 x the rest's rms, 10 % of
+        track_peak, 2 x resolution; 5, not 3: over a window's samples a 3-sigma band is crossed by the noise alone,
+        which read as 268 ms instead of ~95 on a synthetic move) — the longest of the moves; "settled": every move's
+        error was inside the band by the window's end,
+        "rest_rms": the error's rms before the first move (the hold), "iq_noise_rms": the torque current minus its own
+        5 ms average (the buzz, not the effort), "iq_peak": the largest |torque current|}
+    or {"error": why there are no numbers}."""
+    t, err, speed, iq = (np.asarray(x, dtype=np.float64) for x in (t, err, speed, iq))
+    n = t.size
+    if n < 20 or err.size != n or speed.size != n or iq.size != n:
+        return {"error": "too few samples"}
+    dt = float(np.median(np.diff(t)))
+    if not dt > 0.0:
+        return {"error": "the sample times do not increase"}
+    ks = max(1, int(round(smooth_s / dt)))
+    s = np.convolve(np.abs(speed), np.ones(ks) / ks, mode="same")
+    peak = float(np.max(s))
+    if not peak > 0.0:
+        return {"error": "no motion in the record"}
+    edges = np.diff(np.concatenate(([0], (s > move_fraction * peak).astype(np.int8), [0])))
+    pieces = [[int(a), int(b)] for a, b in zip(np.nonzero(edges == 1)[0], np.nonzero(edges == -1)[0] - 1)]
+    merged: list = []
+    for a, b in pieces:
+        if merged and t[a] - t[merged[-1][1]] < gap_s:
+            merged[-1][1] = b
+        else:
+            merged.append([a, b])
+    runs = [(a, b) for a, b in merged
+            if t[b] - t[a] >= min_move_s and float(np.max(s[a:b + 1])) >= min_peak_fraction * peak]
+    if not runs:
+        return {"error": "no motion in the record"}
+    moving = np.zeros(n, dtype=bool)
+    for a, b in runs:
+        moving[a:b + 1] = True
+    t_on = float(t[runs[0][0]])
+    i_start = runs[0][0]
+    while i_start > 0 and s[i_start - 1] > start_fraction * peak:
+        i_start -= 1
+    rest = t < t[i_start] - 0.01
+    rest_rms = float(np.std(err[rest])) if int(rest.sum()) >= 10 else float("nan")
+    track_peak = float(np.max(np.abs(err[moving])))
+    track_rms = float(np.sqrt(np.mean(err[moving] ** 2)))
+    band = max(5.0 * rest_rms if rest_rms == rest_rms else 0.0, 0.1 * track_peak, 2.0 * float(resolution), 1e-12)
+    stop_peak, stop_offset, settle_ms, settled = 0.0, 0.0, 0.0, True
+    for k, (_a, b) in enumerate(runs):
+        nxt = runs[k + 1][0] if k + 1 < len(runs) else n
+        win = np.arange(b + 1, nxt)
+        win = win[t[win] <= t[b] + stop_window_s]
+        if win.size < 3:
+            continue
+        e = np.abs(err[win])
+        stop_peak = max(stop_peak, float(np.max(e)))
+        stop_offset = max(stop_offset, abs(float(np.mean(err[win[-max(1, win.size // 3):]]))))
+        over = np.nonzero(e > band)[0]
+        if over.size:
+            settle_ms = max(settle_ms, float(t[win[over[-1]]] - t[b]) * 1e3)
+            settled = settled and bool(over[-1] < win.size - 1)
+    k = max(3, int(round(0.005 / dt)))
+    k += 1 - k % 2
+    if n > 3 * k:
+        smooth = np.convolve(iq, np.ones(k) / k, mode="same")
+        iq_noise = float(np.std((iq - smooth)[k:-k]))
+    else:
+        iq_noise = float("nan")
+    return {"onset_s": t_on, "start_s": float(t[i_start]), "moves": len(runs), "peak_speed": float(np.max(np.abs(speed))), "track_peak": track_peak,
+            "track_rms": track_rms, "stop_peak": stop_peak, "stop_offset": stop_offset, "settle_ms": settle_ms,
+            "settled": settled, "band": band, "rest_rms": rest_rms, "iq_noise_rms": iq_noise,
+            "iq_peak": float(np.max(np.abs(iq)))}

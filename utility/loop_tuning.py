@@ -569,17 +569,18 @@ def record(robot, joint, signals, divider=1, trigger="now", level=0, pretrigger=
     return robot.get_drive_capture(wait=True, timeout=float(timeout) + 1024 * int(divider) * LOOP_S + 30.0)
 
 
-def save_record(root, joint, cap: dict, label="", stamp=None) -> str:
-    """One finished recording (state "done") as its own folder under `root`: record.npz (t in seconds from the
-    trigger; a, b, c: the three signals in their units) and summary.json (the signals, units and settings). -> the
-    folder."""
-    out_dir = _new_folder(root, joint, "record", stamp)
+def save_record(root, joint, cap: dict, label="", stamp=None, kind="record", extra=None) -> str:
+    """One finished recording (state "done") as its own folder under `root`, <stamp>_J<n>_<kind>: record.npz (t in
+    seconds from the trigger; a, b, c: the three signals in their units) and summary.json (the signals, units and
+    settings, and `extra` — the motion test's row). -> the folder."""
+    out_dir = _new_folder(root, joint, kind, stamp)
     a, b, c = (np.asarray(x, dtype=np.float64) for x in cap["channels"])
     np.savez_compressed(os.path.join(out_dir, "record.npz"), t=np.asarray(cap["time_s"], dtype=np.float64), a=a, b=b, c=c)
     keep = ("signals", "units", "divider", "loop_rate_hz", "sample_s", "trigger", "level", "pretrigger", "count",
             "trigger_index", "lost", "ended_utc", "drive")
     with open(os.path.join(out_dir, "summary.json"), "w") as fh:
-        json.dump({"joint": int(joint), "label": str(label), **{k: _plain(cap.get(k)) for k in keep}}, fh, indent=1)
+        json.dump({"joint": int(joint), "label": str(label), **{k: _plain(cap.get(k)) for k in keep},
+                   "extra": _plain(extra or {})}, fh, indent=1)
     return out_dir
 
 
@@ -592,3 +593,79 @@ def load_record(folder) -> dict:
     out["t"] = np.asarray(z["t"], dtype=np.float64)
     out["channels"] = [np.asarray(z[k], dtype=np.float64) for k in ("a", "b", "c")]
     return out
+
+
+# ---- a test move (the arm ENABLED) -----------------------------------------------------------------------------------
+# The motion test (2026-12-01): one joint moves a set distance and back while its drive records how it follows. The
+# robot's own planner moves it (move_joints, every other joint holds where it is); the record starts at once ("now")
+# and the numbers are taken from the move's start (utility/loop_analysis.motion_metrics).
+MOTION_SIGNALS = ("position_error", "iq", "velocity_16")
+MOTION_MAX_DEG, MOTION_MAX_SPEED_PCT = 30.0, 50.0
+MOTION_PAUSE_S = 0.3                   # between the move out and the move back
+MOTION_LIMIT_MARGIN_DEG = 2.0          # the target stays this far inside the soft limits
+
+
+def joint_deg_per_tick(gear_ratio, encoder_bits=14) -> float:
+    """Joint degrees per motor encoder tick (the drive's position error and speed are in motor ticks)."""
+    return 360.0 / float(2 ** int(encoder_bits)) / float(gear_ratio)
+
+
+def move_time_s(distance_deg, v_dps, a_dps2, j_dps3=None) -> float:
+    """A rest-to-rest move's time at speed v, acceleration a and — when given — jerk j: the longest of the trapezoid's
+    time and the jerk-only move's, (32 d / j)^(1/3). For a move at speed share s the planner uses v = s x the speed
+    limit, a = s^2 x the acceleration limit, j = s^3 x the jerk limit (its speed is a time scale); on the arm
+    (2026-12-01) J5 at 30 % was JERK-limited: ~1.4 s for 10 deg where the trapezoid said 0.71."""
+    d, v, a = abs(float(distance_deg)), float(v_dps), float(a_dps2)
+    if not (v > 0.0 and a > 0.0):
+        raise ValueError("speed and acceleration must be above 0")
+    t = 2.0 * math.sqrt(d / a) if d <= v * v / a else d / v + v / a
+    if j_dps3 is not None:
+        if not float(j_dps3) > 0.0:
+            raise ValueError("jerk must be above 0")
+        t = max(t, (32.0 * d / float(j_dps3)) ** (1.0 / 3.0))
+    return t
+
+
+def motion_divider(distance_deg, v_dps, a_dps2, margin_s=1.2, j_dps3=None) -> int:
+    """The capture's divider (1..64) so its 1024 samples hold the move out, the pause and the move back — each move's
+    time x 1.25 — and margin_s for the command's way to RTI, the sync client's return between the moves, and the
+    settling (on the arm, 2026-12-01: the move began ~0.15 s after the record)."""
+    window = 2.0 * move_time_s(distance_deg, v_dps, a_dps2, j_dps3) * 1.25 + MOTION_PAUSE_S + float(margin_s)
+    return max(1, min(64, int(math.ceil(window / (1024 * LOOP_S)))))
+
+
+def motion_target(start_deg, joint, distance_deg, soft_min_deg, soft_max_deg, margin_deg=MOTION_LIMIT_MARGIN_DEG):
+    """The joint angles to move to: `joint` + distance, or - distance when + would come within margin_deg of its
+    soft limit; every other joint where it is. ValueError when neither way fits."""
+    q = [float(x) for x in start_deg]
+    i, d = int(joint) - 1, abs(float(distance_deg))
+    for sign in (1.0, -1.0):
+        a = q[i] + sign * d
+        if soft_min_deg + margin_deg <= a <= soft_max_deg - margin_deg:
+            out = list(q)
+            out[i] = a
+            return out
+    raise ValueError(f"J{joint} is at {q[i]:.1f} deg: {d:g} deg either way comes within {margin_deg:g} deg of its soft "
+                     f"limits ({soft_min_deg:.1f} / {soft_max_deg:.1f}) — move it away first, or ask for less")
+
+
+def run_motion(robot, joint, start_deg, target_deg, speed_pct, divider, sleep=time.sleep) -> dict:
+    """The joint's drive records MOTION_SIGNALS from now (a sample every `divider` loops) while the arm moves to
+    `target_deg` and back to `start_deg` at speed_pct % (move_joints' `speed`: a time scale — velocity x s,
+    acceleration x s^2; NOT also `accel`, which would cut the acceleration again: J5 crawled at 15 deg/s on the arm,
+    2026-12-01) on a sync client: each call returns when its move has finished; the robot must be in EXEC. -> the
+    capture as
+    get_drive_capture returns it. A move the robot refuses moves nothing; whatever fails, the capture is let end
+    before the error goes on (a next capture would be refused while it runs)."""
+    robot.start_drive_capture(int(joint), MOTION_SIGNALS, divider=int(divider), trigger="now", pretrigger=0,
+                              timeout=2.0)
+    wait = 1024 * int(divider) * LOOP_S + 30.0
+    try:
+        robot.move_joints(list(target_deg), speed=float(speed_pct))
+        sleep(MOTION_PAUSE_S)
+        robot.move_joints(list(start_deg), speed=float(speed_pct))
+    except Exception:
+        with contextlib.suppress(Exception):
+            robot.get_drive_capture(wait=True, timeout=wait)
+        raise
+    return robot.get_drive_capture(wait=True, timeout=wait)
