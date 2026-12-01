@@ -75,10 +75,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
   gains to both current loops then too. `set_pid_gains()` takes it as `speed_est`, sent with the gains in the same
   command; `save_drive_parameter_to_xml()` saves it (parameter 51); `write_drive_parameter()` no longer writes a
   joint's (the gripper's still). The start-up drive check reports a joint that does not hold it and sends it again.
-- PAR6, J4 and J5: the current loop at 500 Hz (`KPIQ` 8.44772, `KIIQ` 0.55292, was 1.2 / 0.1, ~71 Hz) with a 40 Hz
-  speed estimate — measured in motion on the arm: 12-21 % less tracking error, 2-3x the torque-current noise. The
-  other joints keep their gains and state the drive's own 60 Hz estimate. That faster loop with a 60 Hz estimate
-  oscillates: change the two together.
+- PAR6: every joint states the drive's own 60 Hz speed estimate; the gains are unchanged. (A 500 Hz current loop on
+  J4 / J5 with a 40 Hz estimate tracked short moves 12-21 % better but let the speed oscillate in fast jogs; it waits
+  for the speed loops to be tuned across the whole speed range.)
 - The loop tuner: the speed estimate is a row of the gains (Apply, Back to the XML's gains and Save treat it with them,
   in any state); its separate "Write to the drive" button is gone.
 - `OVERSPEED` now **stops** the robot where it drives the arm (moves, jogs, streams) and stays a warning in freedrive

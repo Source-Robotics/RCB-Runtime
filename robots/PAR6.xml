@@ -333,10 +333,10 @@
             <KPP>94</KPP>
             <KPV>0.04</KPV>
             <KIV>0.0005</KIV>
-            <!-- 2026-12-01 (T8, the user: "take the 500 Hz + 40 Hz + KPV 0.04 tune"): the current loop at 500 Hz on both axes, from the drive's stored R and L (Grey Carbon), with the 40 Hz speed estimate below. Measured in motion: tracking 12-21 % better, torque-current noise 2-3x. Before: KIIQ 0.1, KPIQ 1.2 (~71 Hz). -->
-            <KIIQ>0.55292</KIIQ>
-            <KPIQ>8.44772</KPIQ>
-            <speed_estimate_hz>40</speed_estimate_hz> <!-- 2026-12-01 (T8, the user): goes with the 500 Hz current loop above — that loop with 60 Hz OSCILLATES. Never change one without the other. -->
+            <!-- 2026-12-01: TRIED the current loop at 500 Hz (KIIQ 0.55292, KPIQ 8.44772, from Grey Carbon's stored R and L) with a 40 Hz speed estimate: 12-21 % better tracking in short moves, but in the speed tests (jogs at 110-154 deg/s) the speed OSCILLATED ~5 Hz and the guard stopped J4 from 132 deg/s and J5 at 110 deg/s; this tune wobbles less (TODO/gains_tuning_plan.md T3). Back to it (the user) until the speed loops are tuned across the whole speed range (T4); then the faster current loop again. 500 Hz with a 60 Hz estimate OSCILLATES at rest. -->
+            <KIIQ>0.1</KIIQ>
+            <KPIQ>1.2</KPIQ>
+            <speed_estimate_hz>60</speed_estimate_hz> <!-- the drive's default; 40 went with the 500 Hz loop (above) -->
             <KP>0.12</KP>
             <KD>0.002</KD>
             <!-- Limits: see J1 (2026-11-29). Before: hard -154.81 / 151.38, soft -149.81 / 146.38 deg. -->
@@ -410,10 +410,10 @@
             <KPP>94</KPP>
             <KPV>0.04</KPV>
             <KIV>0.0005</KIV>
-            <!-- 2026-12-01 (T8, the user: "take the 500 Hz + 40 Hz + KPV 0.04 tune"): the current loop at 500 Hz on both axes, from the drive's stored R and L (Grey Carbon), with the 40 Hz speed estimate below. Measured in motion: tracking 12-21 % better, torque-current noise 2-3x. Before: KIIQ 0.1, KPIQ 1.2 (~71 Hz). -->
-            <KIIQ>0.55292</KIIQ>
-            <KPIQ>8.44772</KPIQ>
-            <speed_estimate_hz>40</speed_estimate_hz> <!-- 2026-12-01 (T8, the user): goes with the 500 Hz current loop above — that loop with 60 Hz OSCILLATES. Never change one without the other. -->
+            <!-- 2026-12-01: TRIED the current loop at 500 Hz (KIIQ 0.55292, KPIQ 8.44772, from Grey Carbon's stored R and L) with a 40 Hz speed estimate: 12-21 % better tracking in short moves, but in the speed tests (jogs at 110-154 deg/s) the speed OSCILLATED ~5 Hz and the guard stopped J4 from 132 deg/s and J5 at 110 deg/s; this tune wobbles less (TODO/gains_tuning_plan.md T3). Back to it (the user) until the speed loops are tuned across the whole speed range (T4); then the faster current loop again. 500 Hz with a 60 Hz estimate OSCILLATES at rest. -->
+            <KIIQ>0.1</KIIQ>
+            <KPIQ>1.2</KPIQ>
+            <speed_estimate_hz>60</speed_estimate_hz> <!-- the drive's default; 40 went with the 500 Hz loop (above) -->
             <KP>0.12</KP>
             <KD>0.002</KD>
             <!-- Limits: see J1 (2026-11-29). SOFT = the room for EVERY tool (the user): -96 keeps the MSG (150 mm rail,
