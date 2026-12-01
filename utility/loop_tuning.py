@@ -29,10 +29,12 @@ Nothing here saves anything to a drive or to the robot XML.
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import json
 import math
 import os
+import threading
 import time
 
 import numpy as np
@@ -649,23 +651,148 @@ def motion_target(start_deg, joint, distance_deg, soft_min_deg, soft_max_deg, ma
                      f"limits ({soft_min_deg:.1f} / {soft_max_deg:.1f}) — move it away first, or ask for less")
 
 
-def run_motion(robot, joint, start_deg, target_deg, speed_pct, divider, sleep=time.sleep) -> dict:
+class GuardStop(RuntimeError):
+    """The motion guard stopped a test: the joint buzzed while it moved."""
+
+
+def run_motion(robot, joint, start_deg, target_deg, speed_pct, divider, sleep=time.sleep, abort=None, on_fail=None,
+               clock=time.monotonic) -> dict:
     """The joint's drive records MOTION_SIGNALS from now (a sample every `divider` loops) while the arm moves to
     `target_deg` and back to `start_deg` at speed_pct % (move_joints' `speed`: a time scale — velocity x s,
     acceleration x s^2; NOT also `accel`, which would cut the acceleration again: J5 crawled at 15 deg/s on the arm,
     2026-12-01) on a sync client: each call returns when its move has finished; the robot must be in EXEC. -> the
-    capture as
-    get_drive_capture returns it. A move the robot refuses moves nothing; whatever fails, the capture is let end
-    before the error goes on (a next capture would be refused while it runs)."""
+    capture as get_drive_capture returns it. A move the robot refuses moves nothing.
+    `abort()` (the motion guard has tripped) is asked before and after each move and while the record is read back:
+    True -> GuardStop. Whatever fails, `on_fail()` runs FIRST (the gains go back) and only then is the capture let end
+    (a next capture would be refused while it runs; reading it back takes seconds)."""
     robot.start_drive_capture(int(joint), MOTION_SIGNALS, divider=int(divider), trigger="now", pretrigger=0,
                               timeout=2.0)
     wait = 1024 * int(divider) * LOOP_S + 30.0
+
+    def check():
+        if abort is not None and abort():
+            raise GuardStop("the motion guard stopped the test: the joint buzzed")
+
     try:
+        check()
         robot.move_joints(list(target_deg), speed=float(speed_pct))
+        check()
         sleep(MOTION_PAUSE_S)
+        check()
         robot.move_joints(list(start_deg), speed=float(speed_pct))
+        t_end = clock() + wait
+        while True:
+            check()
+            cap = robot.get_drive_capture()
+            if cap.get("state") in ENDED:
+                return cap
+            if clock() > t_end:
+                raise RuntimeError(f"the recording had not ended after {wait:.0f} s")
+            sleep(0.1)
     except Exception:
+        if on_fail is not None:
+            with contextlib.suppress(Exception):
+                on_fail()
         with contextlib.suppress(Exception):
             robot.get_drive_capture(wait=True, timeout=wait)
         raise
-    return robot.get_drive_capture(wait=True, timeout=wait)
+
+
+# ---- the motion guard ------------------------------------------------------------------------------------------------
+# While a tuner test moves the arm (2026-12-01: J5 with KPV 0.05 buzzed 3-4 s in EXEC — 331 mA rms — where the disabled
+# hold check had passed it). The joint's motor current is read every RTI tick (4 ms, shared memory). Moving, it carries
+# a large SMOOTH part — the effort to accelerate, ~500 mA on J5 — so the measure is the current minus its own 100 ms
+# average: the effort nearly cancels, a buzz stays. 100 ms, not less: at 4 ms sampling an oscillation near 250 Hz LOOKS
+# slow (J5's ~270 Hz looks like 20 Hz) and a 20 ms average swallowed 76 % of it; 100 ms keeps everything that looks like
+# 10 Hz or faster. Blind: an oscillation within ~10 Hz of 250 or 500 Hz looks almost constant at 250 Hz sampling — the
+# drive's own record of each motion test (6250 Hz / divider) flags that afterwards. Measured on J5's records resampled to
+# 4 ms: normal motion 29-50 mA at most, the KPV 0.05 buzz 756 mA.
+GUARD_TICK_S = 0.004
+GUARD_AVG_SAMPLES = 25                 # 100 ms at 4 ms
+GUARD_WINDOW_S = 0.3                   # the window judged
+GUARD_STEP_S = 0.1                     # judged this often
+GUARD_MARGIN_MA = 100.0                # a buzz: over HOLD_FACTOR x the joint's quiet level AND this far above it
+GUARD_ESCALATE_S = 0.5                 # still buzzing this long after the stop -> the arm is disabled
+
+
+def buzz_rms(samples, k=GUARD_AVG_SAMPLES) -> float:
+    """The rms of the samples minus their own centred k-sample average (NaN with fewer than k + 10 samples)."""
+    x = np.asarray(samples, dtype=np.float64)
+    if x.size < k + 10:
+        return float("nan")
+    avg = np.convolve(x, np.ones(k) / k, mode="valid")
+    h = k // 2
+    return float(np.std(x[h:h + avg.size] - avg))
+
+
+def motion_buzz(rms, ref) -> bool:
+    """A joint buzzes in motion: buzz_rms over HOLD_FACTOR x its quiet level `ref` AND GUARD_MARGIN_MA above it."""
+    return bool(rms == rms and ref == ref and rms > HOLD_FACTOR * ref and rms > ref + GUARD_MARGIN_MA)
+
+
+class MotionGuard:
+    """Watches one joint's motor current while a test moves the arm (see above). `read_fn()` -> the current now, mA;
+    `stop_fn()` stops the motion (a second client's stop: open to every client while the test's own connection waits
+    for its move); `disable_fn()` disables the arm; `still_fn()` -> the joint is commanded still now (its commanded
+    speed 0: a window still all through is judged by the hold's limit — a hum while holding, as J5's 44 mA with KPV
+    0.05; None: always the motion limit). poll() samples for one step and judges; start() runs it on a thread until
+    close(). `tripped`: the buzz's rms that tripped it (None while quiet); `tripped_limit`: the limit it passed."""
+
+    def __init__(self, ref, read_fn, stop_fn, disable_fn=None, sleep=time.sleep, clock=time.monotonic, still_fn=None):
+        self.ref = float(ref)
+        self._read, self._stop_fn, self._disable_fn, self._still_fn = read_fn, stop_fn, disable_fn, still_fn
+        self.stills: collections.deque = collections.deque(maxlen=int(round(GUARD_WINDOW_S / GUARD_TICK_S)))
+        self.tripped_limit = float("nan")
+        self._sleep, self._clock = sleep, clock
+        self._n = int(round(GUARD_WINDOW_S / GUARD_TICK_S))
+        self.samples: collections.deque = collections.deque(maxlen=self._n)
+        self.tripped = None
+        self.t_trip = None
+        self.disabled = False
+        self.last = float("nan")
+        self._done = threading.Event()
+        self._thread = None
+
+    def limit(self, still=False) -> float:
+        """The rms over which a window counts as a buzz: the hold's limit when the joint was still all through it."""
+        return max(HOLD_FACTOR * self.ref, self.ref + (HOLD_MARGIN_MA if still else GUARD_MARGIN_MA))
+
+    def poll(self, seconds=GUARD_STEP_S) -> float:
+        """Sample for `seconds`, then judge the last GUARD_WINDOW_S: a buzz -> stop_fn() (once); still buzzing
+        GUARD_ESCALATE_S after that -> disable_fn() (once). -> the window's buzz_rms (NaN until the window is full)."""
+        t_end = self._clock() + seconds
+        while self._clock() < t_end:
+            self.samples.append(float(self._read()))
+            self.stills.append(bool(self._still_fn()) if self._still_fn is not None else False)
+            self._sleep(GUARD_TICK_S)
+        if len(self.samples) < self._n:
+            return float("nan")
+        rms = buzz_rms(self.samples)
+        self.last = rms
+        still = len(self.stills) >= self._n and all(self.stills)
+        if (hold_oscillates if still else motion_buzz)(rms, self.ref):
+            if self.tripped is None:
+                self.tripped, self.t_trip, self.tripped_limit = rms, self._clock(), self.limit(still)
+                with contextlib.suppress(Exception):
+                    self._stop_fn()
+            elif (not self.disabled and self._disable_fn is not None
+                  and self._clock() - self.t_trip >= GUARD_ESCALATE_S):
+                self.disabled = True
+                with contextlib.suppress(Exception):
+                    self._disable_fn()
+        return rms
+
+    def start(self) -> None:
+        def run():
+            while not self._done.is_set():
+                try:
+                    self.poll()
+                except Exception:                              # noqa: BLE001 — the guard never dies of a read
+                    self._done.wait(0.05)
+        self._thread = threading.Thread(target=run, name="loop-tuner-motion-guard", daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._done.set()
+        if self._thread is not None:
+            self._thread.join(1.0)

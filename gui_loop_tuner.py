@@ -45,10 +45,12 @@ GAINS = ((11, "KPIQ", "Current loop Kp"), (12, "KIIQ", "Current loop Ki"), (9, "
 GAIN_KEYS = tuple(key for _n, key, _t in GAINS)
 HOLD_REF_MAX_MA = 20.0          # a joint's quiet-hold reference is never taken above this (a quiet hold is 1-10 mA rms)
 HOLD_WINDOW_S = 0.3             # the watcher's window
+SETTLE_AFTER_CHANGE_S = 0.5     # after the robot's state or mode changed, the watcher waits this long before it judges
 SHM_RETRY_S = 10.0              # a failed attach to RTI's shared memory is tried again after this long
 NOT_WATCHED = ("THE HOLD IS NOT WATCHED here (no access to RTI's shared memory): listen to the joint, and put the "
                "gains back yourself if it buzzes")
 REST_MODES = ("IDLE", "ACTIVE_ERROR")      # the modes in which a joint is commanded still (a disabled arm is in one)
+MOVE_MODES = ("EXEC", "JOG", "RTI", "SOFT_RTI")   # moving or holding under control: judged with the motion guard's limit
 SPEED_PLL_MIN, SPEED_PLL_MAX = 10, 312     # the firmware's range for parameter 51, Hz
 MAX_RUNS = 60
 UNUSUAL_FACTOR = 3.0            # a new value above this many times the XML's is asked about first
@@ -289,7 +291,8 @@ class TunerModel:
     For tests: `robot` (a stand-in client), `current` (the motor-current array), `state_fn() -> (state, mode)`."""
 
     def __init__(self, xml_cfg, joint_num=6, out_root=None, robot=None, shared=None, current=None, state_fn=None,
-                 sleep=time.sleep, clock=time.monotonic, host="127.0.0.1", port=29000, watcher=True):
+                 sleep=time.sleep, clock=time.monotonic, host="127.0.0.1", port=29000, watcher=True, guard_robot=None,
+                 guard_threads=True, commanded=None, freedrive_fn=None):
         self.xml_cfg, self.joint_num = xml_cfg, int(joint_num)
         self.out_root = out_root or os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp_data", "joint_tune")
         self.host, self.port = host, int(port)
@@ -298,6 +301,12 @@ class TunerModel:
         self._data_lock = threading.Lock()     # the messages and the hold's history: appended by one thread, read by another
         self._shm_lock = threading.Lock()      # the first attach to RTI's shared memory
         self._robot, self._own_robot = robot, robot is None
+        self._guard_robot = guard_robot        # the motion guard's own client (made when first needed)
+        self._guard_threads = bool(guard_threads)   # False: nothing polls the guard by itself (the nets poll it)
+        self._guard = None                     # the motion guard while a motion test runs
+        self._commanded = commanded            # the joints' commanded speeds (shared memory when None)
+        self._freedrive_fn = freedrive_fn      # -> gravity compensation is on (shared memory when None)
+        self._settle_until = -1e9              # the watcher does not judge before this (just after a mode change)
         self._shared, self._current, self._state_fn = shared, current, state_fn
         self._sleep, self._clock = sleep, clock
         self.joint = 1
@@ -338,6 +347,15 @@ class TunerModel:
             self._robot = robot
         return self._robot
 
+    def _guard_client(self):
+        """The motion guard's own connection: its stop must not wait behind the test's move on the test's connection."""
+        if self._guard_robot is None:
+            from robotclient import RobotClient
+            robot = RobotClient(sync=False, name="loop tuner guard")
+            robot.connect(self.host, self.port)
+            self._guard_robot = robot
+        return self._guard_robot
+
     def _drop_client(self):
         if self._own_robot and self._robot is not None:
             with contextlib.suppress(Exception):
@@ -371,6 +389,26 @@ class TunerModel:
                 self.hold_error = self.hold_error or f"{type(e).__name__}: {e}"
                 return None
         return self._current
+
+    def _commanded_speed(self):
+        """The joints' commanded speeds (RTI's shared memory), or None where there is none (a net's stand-in)."""
+        if self._commanded is None and self._state_fn is None:
+            try:
+                self._commanded = self._shm().joint["joint_speed_commanded"]
+            except Exception:                                  # noqa: BLE001
+                return None
+        return self._commanded
+
+    def freedrive(self) -> bool:
+        """Gravity compensation is on: an ENABLED arm in IDLE is in freedrive (a current command — no speed loop)."""
+        if self._freedrive_fn is not None:
+            return bool(self._freedrive_fn())
+        if self._state_fn is not None:
+            return False                                       # a net's stand-in without shared memory
+        try:
+            return float(self._shm().rti["gravity_comp_enabled"][0]) > 0.5
+        except Exception:                                      # noqa: BLE001
+            return False
 
     def state(self) -> tuple:
         """(robot state, mode) as RTI publishes them: ("DISABLED", "IDLE"); ("?", "?") without a runtime."""
@@ -421,6 +459,9 @@ class TunerModel:
     def close(self):
         self._stop.set()
         self._drop_client()
+        if self._guard_robot is not None and self._own_robot:
+            with contextlib.suppress(Exception):
+                self._guard_robot.disconnect()
 
     @contextlib.contextmanager
     def _action(self, name):
@@ -456,15 +497,27 @@ class TunerModel:
         return lt.hold_current_rms(joint, seconds, current=current, sleep=self._sleep, clock=self._clock)
 
     def _hold_all(self, seconds) -> np.ndarray:
+        return self._window(seconds)[0]
+
+    def _window(self, seconds) -> tuple:
+        """One window of every joint's motor current: (buzz_rms per joint — the smooth effort taken out —, still per
+        joint: commanded still all through the window; None without commanded speeds)."""
         current = self._motor_current()
         if current is None:
-            return np.full(self.joint_num, float("nan"))
-        rows = []
+            return np.full(self.joint_num, float("nan")), None
+        cmd = self._commanded_speed()
+        rows, moving = [], np.zeros(self.joint_num, dtype=bool)
         t_end = self._clock() + seconds
         while self._clock() < t_end:
             rows.append([float(current[i]) for i in range(self.joint_num)])
+            if cmd is not None:
+                moving |= np.array([abs(float(cmd[i])) > 1e-6 for i in range(self.joint_num)])
             self._sleep(0.004)
-        return np.std(np.array(rows), axis=0) if len(rows) > 5 else np.full(self.joint_num, float("nan"))
+        if len(rows) < lt.GUARD_AVG_SAMPLES + 10:
+            return np.full(self.joint_num, float("nan")), None
+        a = np.array(rows)
+        return (np.array([lt.buzz_rms(a[:, i]) for i in range(self.joint_num)]),
+                (None if cmd is None else ~moving))
 
     def hold_ref_of(self, joint) -> float:
         """The joint's quiet-hold reference, mA rms (HOLD_REF_MAX_MA until it has been measured)."""
@@ -492,24 +545,41 @@ class TunerModel:
                 if self._motor_current() is None or not (self.watched_joints() or self.page_active()):
                     self._stop.wait(0.5)
                     continue
-                rms = self._hold_all(HOLD_WINDOW_S)
+                before = self.state()
+                rms, still = self._window(HOLD_WINDOW_S)
                 self.hold_rms = rms
                 with self._data_lock:
                     self.hold_hist.append((time.time(), float(rms[self.joint - 1])))
-                self._judge(rms)
+                if self.state() != before:                    # the window straddles a change: its samples belong to
+                    self._settle_until = self._clock() + SETTLE_AFTER_CHANGE_S   # two kinds of control
+                elif self._clock() >= self._settle_until:
+                    self._judge(rms, still)
             except Exception as e:                             # noqa: BLE001 — the watcher never dies
                 if time.monotonic() - self._watch_said > 60.0:
                     self._watch_said = time.monotonic()
                     self.say(f"The hold watcher: {type(e).__name__}: {e}", "warning")
                 self._stop.wait(1.0)
 
-    def _judge(self, rms) -> None:
-        """One window's verdict: with auto-revert on, nothing running and the arm at rest, every watched joint whose
-        motor current's rms says "oscillating" gets the XML's gains (and its speed estimate) back."""
-        if self.auto_revert and not self.busy and self.at_rest():
-            for j in self.watched_joints():
-                if lt.hold_oscillates(float(rms[j - 1]), self.hold_ref_of(j)):
-                    self._auto_revert(j, float(rms[j - 1]))
+    def _judge(self, rms, still=None) -> None:
+        """One window's verdict (the motor current minus its own 100 ms average): with auto-revert on and nothing of
+        the tuner's running, every watched joint that buzzes gets the XML's gains (and its speed estimate) back. The
+        limit follows what the joint is DOING (2026-12-01): holding through its speed loop — IDLE disabled, an error's
+        hold, or commanded still all through the window in EXEC / JOG / RTI / SOFT_RTI (`still`: per joint) — the
+        hold's limit; moving, or in freedrive (IDLE enabled with gravity compensation: a current command, the speed
+        loop not in use), the motion limit. Never in homing or flashing."""
+        if not self.auto_revert or self.busy:
+            return
+        state, mode = self.state()
+        if mode not in REST_MODES and mode not in MOVE_MODES:
+            return
+        free = mode == "IDLE" and state == "ENABLED" and self.freedrive()
+        for j in self.watched_joints():
+            if mode in REST_MODES:
+                rule = lt.motion_buzz if free else lt.hold_oscillates
+            else:
+                rule = lt.hold_oscillates if (still is not None and bool(still[j - 1])) else lt.motion_buzz
+            if rule(float(rms[j - 1]), self.hold_ref_of(j)):
+                self._auto_revert(j, float(rms[j - 1]))
 
     def _auto_revert(self, joint, rms):
         """The watcher found joint's hold oscillating: the XML's gains back, at once (and the speed estimate, when this
@@ -930,24 +1000,60 @@ class TunerModel:
                 hi = math.degrees(float(cfg["software_joint_limit_positive"][j - 1]))
             except (KeyError, IndexError, TypeError, ValueError) as e:
                 raise Refused(f"The robot's configuration lacks what the motion test needs ({e}).") from None
+            current = self._motor_current()
+            if current is None:
+                raise Refused(f"{NOT_WATCHED}: the motion test needs its guard — run the tuner on the robot.")
             start = [float(x) for x in robot.get_joints()]
             target = lt.motion_target(start, j, d, lo, hi)
             divider = lt.motion_divider(d, v_dps, a_dps2, j_dps3=j_dps3)
             facts = lt.joint_facts(lt.read_joint(robot, j))
-            entered = False
+            cmd = self._commanded_speed()
+            guard = lt.MotionGuard(self.hold_ref_of(j), lambda: current[j - 1],
+                                   stop_fn=lambda: self._guard_client().stop(wait=False),
+                                   disable_fn=lambda: self._guard_client().disable(wait=False),
+                                   sleep=self._sleep, clock=self._clock,
+                                   still_fn=(None if cmd is None else (lambda: abs(float(cmd[j - 1])) < 1e-6)))
+            self._guard = guard
+            entered, cap = False, None
             try:
                 if mode != "EXEC":
                     robot.enter_exec_mode(wait=True)
                     entered = True
-                cap = lt.run_motion(robot, j, start, target, sp, divider, sleep=self._sleep)
+                if self._guard_threads:
+                    guard.start()
+                cap = lt.run_motion(robot, j, start, target, sp, divider, sleep=self._sleep, clock=self._clock,
+                                    abort=lambda: guard.tripped is not None,
+                                    on_fail=lambda: self._revert_locked(robot, j) if guard.tripped is not None else None)
+            except Exception:
+                if guard.tripped is None:
+                    raise
             finally:
+                guard.close()
+                self._guard = None
                 if entered:
                     with contextlib.suppress(Exception):
                         robot.enter_idle_mode(wait=True)
                 self._release(robot)
-            if cap.get("state") != "done":
-                self.say(f"J{j}: the motion test's recording ended as {cap.get('state')!r} — no data (the joint moved "
-                         "and is back).", "warning")
+            if guard.tripped is not None:
+                with contextlib.suppress(Exception):
+                    self._read_locked(robot, j)
+                note = (f"STOPPED by the motion guard: {guard.tripped:.0f} mA of buzz (its limit {guard.tripped_limit:.0f}) — "
+                        "the XML's gains are back" + ("; the arm was DISABLED (it went on buzzing)" if guard.disabled
+                                                      else ""))
+                self._add_run("motion", j, label or "motion test", MOTION_SHOWN, MOTION_UNITS, None, None,
+                              row={"state": "stopped", "kp": facts["kpiq"], "ki": facts["kiiq"], "kpv": facts["kpv"],
+                                   "bandwidth_hz": facts["bandwidth_hz"], "speed_pll_hz": facts.get("speed_pll_hz")},
+                              note=note)
+                self.say(f"J{j}: THE MOTION TEST WAS STOPPED — J{j} buzzed ({guard.tripped:.0f} mA, the limit "
+                         f"{guard.tripped_limit:.0f}). The XML's gains are back"
+                         + ("; the arm was DISABLED because the buzz went on" if guard.disabled else "")
+                         + (f"; its speed estimate is STILL {self.facts.get('speed_pll_hz') if self.facts else '?'} Hz "
+                            "(written only with the arm disabled)" if j in self.speed_pll_before else "") + ".",
+                         "negative")
+                return None
+            if cap is None or cap.get("state") != "done":
+                self.say(f"J{j}: the motion test's recording ended as {(cap or {}).get('state')!r} — no data (the joint "
+                         "moved and is back).", "warning")
                 return None
             dpt = lt.joint_deg_per_tick(gear, bits)
             t = np.asarray(cap["time_s"], dtype=np.float64)
@@ -967,8 +1073,14 @@ class TunerModel:
                                            "resolution_deg": dpt})
             run = self._add_run("motion", j, label, MOTION_SHOWN, MOTION_UNITS, (t - onset) * 1e3, (err, iq, speed),
                                 row=row, note=(f"{cap['lost']} samples lost" if cap.get("lost") else ""), folder=folder)
-            self.say(f"J{j}: motion test {row['distance_deg']:+.0f}° and back at {sp:g} % — {motion_note(m)}",
-                     "warning" if "error" in m else "positive")
+            restless = "error" not in m and lt.motion_buzz(m["iq_noise_rms"], self.hold_ref_of(j))
+            if restless:
+                run["note"] = ("RESTLESS in motion (the drive's record) — " + run["note"]).strip(" —")
+            self.say(f"J{j}: motion test {row['distance_deg']:+.0f}° and back at {sp:g} % — {motion_note(m)}"
+                     + (" — RESTLESS in motion: the torque current's noise is over the guard's limit (an oscillation "
+                        "the guard cannot see at 4 ms sampling, near 250 / 500 Hz?). Put the XML's gains back."
+                        if restless else ""),
+                     "warning" if ("error" in m or restless) else "positive")
             return run
 
     # ---- runs --------------------------------------------------------------------------------------------------------
@@ -1208,7 +1320,9 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                         ui.label("The joint moves a set distance and back — the robot's own planner, every other joint "
                                  "holding — while its drive records the position error, the torque current and the "
                                  "speed: how the gains in force follow a move. Arm ENABLED and homed; from IDLE the "
-                                 "robot goes into EXEC for the test and back after. Asks before every move.").classes(
+                                 "robot goes into EXEC for the test and back after. Asks before every move. A guard "
+                                 "watches the motor current all the while: a buzz stops the move and puts the XML's "
+                                 "gains back.").classes(
                             "text-xs text-gray-500")
                         with ui.row().classes("items-center gap-2"):
                             mot_dist = ui.number("Distance, °", value=10, min=1, max=lt.MOTION_MAX_DEG, step=1,
@@ -1463,7 +1577,7 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
             back_btn.set_visibility(model.joint in tuned or model.joint in model.speed_pll_before)
         watched = model.watched_joints()
         tuned_lbl.set_text("Watching: " + (", ".join(f"J{j}" for j in watched) if watched else "no joint is tuned")
-                           + ("" if model.at_rest() else " — not judged while the arm moves"))
+                           + ("" if model.at_rest() else " — moving: judged with the motion limit"))
         # the hold
         j = model.joint
         rms = float(model.hold_rms[j - 1]) if j - 1 < len(model.hold_rms) else float("nan")
