@@ -66,8 +66,11 @@ CRITICAL_COLOUR = "#dc3c3d"      # a status colour: the level above which a hold
 STEP_VIEW_MS = (-3.0, 40.0)      # a current step's plot opens on this part of the recording
 MOTION_SHOWN = ("position_error_joint", "iq", "speed_joint")     # a motion test's three signals, at the joint
 MOTION_UNITS = ("deg", "mA", "deg/s")
-X_NAMES = {"step": "ms from the step's start", "motion": "ms from the motion's start"}
-SIGNAL_TEXT = {"position_error_joint": "position error", "speed_joint": "speed","id": "d current", "ud_applied": "d voltage applied", "iq": "torque current (q)",
+SPEED_SHOWN = ("speed_joint", "u_applied", "uq_applied")    # the speed test's (2026-12-01): at the joint, |U|, Uq
+SPEED_UNITS = ("deg/s", "mV", "mV")
+X_NAMES = {"step": "ms from the step's start", "motion": "ms from the motion's start",
+           "speed": "ms from the recording's start"}
+SIGNAL_TEXT = {"u_applied": "voltage applied |U|", "position_error_joint": "position error", "speed_joint": "speed","id": "d current", "ud_applied": "d voltage applied", "iq": "torque current (q)",
                "iq_setpoint": "torque current asked", "velocity": "speed", "velocity_16": "speed",
                "position": "position", "position_error": "position error", "uq_applied": "q voltage applied",
                "vbus_10mV": "supply voltage"}
@@ -173,6 +176,8 @@ def table_row(run: dict) -> dict:
         out["note"] = (out["note"] + " " + step["error"]).strip()
     elif run["kind"] == "motion":
         out["note"] = (motion_note(row.get("motion") or {}) + ("  " + out["note"] if out["note"] else "")).strip()
+    elif run["kind"] == "speed":
+        out["note"] = (speed_note(row.get("speed") or {}) + ("  " + out["note"] if out["note"] else "")).strip()
     return out
 
 
@@ -186,6 +191,21 @@ def motion_note(m: dict) -> str:
             f"{m.get('stop_offset', float('nan')):.3f}° off, settled in {m['settle_ms']:.0f} ms"
             f"{'' if m.get('settled', True) else ' (NOT within 0.3 s)'} · Iq noise {m['iq_noise_rms']:.1f} mA, peak "
             f"{m['iq_peak']:.0f}")
+
+
+def speed_note(m: dict) -> str:
+    """A speed test's numbers as one line (deg/s at the joint, volts)."""
+    if not m:
+        return ""
+    if "error" in m:
+        return m["error"]
+    text = (f"asked {m['asked_dps']:.0f}°/s: cruise +{m['cruise_up_dps']:.0f} / -{m['cruise_down_dps']:.0f} "
+            f"({m['reached_pct']:.0f} %) · |U| peak {m['u_peak_mv'] / 1000.0:.2f} V, at cruise "
+            f"{m['u_cruise_mv'] / 1000.0:.2f} V (Ud peak {m['ud_peak_mv'] / 1000.0:.2f} V)")
+    if m.get("vlim_mv", 0) > 0:
+        text += (f" · limit {m['vlim_mv'] / 1000.0:g} V: peak {m['u_peak_pct']:.0f} %, at the limit "
+                 f"{m['at_limit_pct']:.0f} % of the moving time")
+    return text
 
 
 def _points(x, y) -> list:
@@ -1045,12 +1065,201 @@ class TunerModel:
                      "warning" if ("error" in m or restless) else "positive")
             return run
 
+    # ---- the speed test (2026-12-01) ---------------------------------------------------------------------------------
+    def _jog_settings(self) -> tuple:
+        """(ramp time s, jerk factor, S-curve) of the robot's jog now (RTI's shared memory: the robot's settings, shared
+        with the dashboard — read, never changed here), or the shipped defaults where there is none (a net's
+        stand-in)."""
+        if self._state_fn is None:
+            try:
+                rti = self._shm().rti
+                ramp, jf = float(rti["jog_accel_time"][0]), float(rti["jog_jerk_factor"][0])
+                if ramp > 0 and jf > 0:
+                    return ramp, jf, int(rti["jog_profile_idx"][0]) == 1
+            except Exception:                                  # noqa: BLE001 — the defaults then
+                pass
+        return lt.JOG_DEFAULTS
+
+    def _joint_readers(self, robot, j) -> tuple:
+        """(position deg, speed deg/s) readers of joint j: RTI's shared memory (every tick; the filtered speed), or the
+        robot's answers where there is none (the speed from successive positions)."""
+        if self._state_fn is None:
+            try:
+                jd = self._shm().joint
+                pos, spd = jd["joint_position"], jd["joint_speed_filtered"]
+                return (lambda: math.degrees(float(pos[j - 1]))), (lambda: math.degrees(float(spd[j - 1])))
+            except Exception:                                  # noqa: BLE001 — the robot's answers then
+                pass
+        last = {"t": None, "q": 0.0, "v": 0.0}
+
+        def read_deg():
+            q, t = float(robot.get_joints()[j - 1]), self._clock()
+            if last["t"] is not None and t > last["t"]:
+                last["v"] = (q - last["q"]) / (t - last["t"])
+            last["t"], last["q"] = t, q
+            return q
+
+        def read_speed():
+            read_deg()
+            return last["v"]
+        return read_deg, read_speed
+
+    def speed_preview(self, speed_pct, distance_deg=None, joint=None) -> dict:
+        """The speed test's plan for a joint (the selected one) without moving anything: utility/loop_tuning.speed_plan
+        at speed_pct % of the joint's speed limit (the robot XML's <joint_velocity_limit>, the jog's top speed) with the
+        jog's acceleration (its limit / the jog's ramp time, never above <joint_acceleration_limit>), + the jog's
+        settings; {"error": why} when it cannot run."""
+        j = self.joint if joint is None else int(joint)
+        try:
+            v_lim = math.degrees(float(self.xml_cfg["joint_velocity_limit"][j - 1]))
+            a_raw = float(self.xml_cfg["joint_acceleration_limit"][j - 1])
+            sp = float(speed_pct)
+        except (KeyError, IndexError, TypeError, ValueError) as e:
+            return {"error": f"the joint's speed limits are not known ({e})"}
+        if not 1.0 <= sp <= lt.SPEED_MAX_PCT:
+            return {"error": f"the speed: 1 to {lt.SPEED_MAX_PCT:g} % of the joint's limit"}
+        a_lim = math.degrees(a_raw) if math.isfinite(a_raw) and a_raw > 0 else math.inf
+        ramp, jf, scurve = self._jog_settings()
+        try:
+            plan = lt.speed_plan(v_lim * sp / 100.0, min(v_lim / ramp, a_lim), jf, scurve, distance_deg)
+        except ValueError as e:
+            return {"error": str(e)}
+        return {**plan, "joint": j, "speed_pct": sp, "v_lim_dps": v_lim, "jog_ramp_s": ramp, "jog_jerk_factor": jf,
+                "jog_scurve": scurve}
+
+    def _back_to_start(self, robot, j, start) -> None:
+        """A jog ends within a few tenths of a degree of where it began: put the joint back EXACTLY, slowly (EXEC at 10
+        %), when it is more than 0.2 deg off."""
+        q = [float(x) for x in robot.get_joints()]
+        if abs(q[j - 1] - start[j - 1]) <= 0.2:
+            return
+        robot.enter_exec_mode(wait=True)
+        try:
+            robot.move_joints(list(start), speed=10)
+        finally:
+            robot.enter_idle_mode(wait=True)
+
+    def speed_test(self, speed_pct=lt.SPEED_DEFAULT_PCT, distance_deg=None, label="") -> dict | None:
+        """The selected joint JOGS out at `speed_pct` % of its speed limit and back (utility/loop_tuning.run_speed;
+        `distance_deg` None = the ramps + a short cruise, up where there is room, else down) while its drive records its
+        speed and the d / q voltages — where the voltage limit caps its speed. The arm ENABLED, homed, in IDLE; JOG is
+        entered for the test and left after; the joint ends where it began. The motion guard watches the motor current
+        (a buzz: jog_stop from the guard's own connection, the XML's gains back). -> the run, or None (the guard, or no
+        data)."""
+        sp = float(speed_pct)
+        if not 1.0 <= sp <= lt.SPEED_MAX_PCT:
+            raise Refused(f"The speed test's speed: 1 to {lt.SPEED_MAX_PCT:g} % of the joint's speed limit.")
+        if distance_deg is not None and not 1.0 <= float(distance_deg) <= lt.SPEED_MAX_DEG:
+            raise Refused(f"The speed test's distance: 1 to {lt.SPEED_MAX_DEG:g} degrees, or empty (automatic).")
+        with self._action("speed test") as robot:
+            j = self.joint
+            st = robot.get_status()
+            if st.get("state") != "ENABLED":
+                raise Refused("Enable the arm first: the joint moves.")
+            if st.get("homed") is not True:
+                raise Refused("Home the arm first.")
+            if st.get("mode") != "IDLE":
+                raise Refused(f"The robot is in {st.get('mode')}: the speed test runs from IDLE.")
+            plan = self.speed_preview(sp, distance_deg)
+            if "error" in plan:
+                raise Refused(f"J{j}: {plan['error']}.")
+            cfg = self.xml_cfg
+            try:
+                gear = float(cfg["gear_ratio"][j - 1])
+                bits = int(cfg.get("motor_encoder", [14] * self.joint_num)[j - 1])
+                sign = 1.0 - 2.0 * float(cfg.get("motor_dir", [0] * self.joint_num)[j - 1])
+                lo = math.degrees(float(cfg["software_joint_limit_negative"][j - 1]))
+                hi = math.degrees(float(cfg["software_joint_limit_positive"][j - 1]))
+            except (KeyError, IndexError, TypeError, ValueError) as e:
+                raise Refused(f"The robot's configuration lacks what the speed test needs ({e}).") from None
+            current = self._motor_current()
+            if current is None:
+                raise Refused(f"{NOT_WATCHED}: the speed test needs its guard — run the tuner on the robot.")
+            start = [float(x) for x in robot.get_joints()]
+            try:
+                direction = lt.speed_direction(start[j - 1], plan["total_deg"], lo, hi)
+            except ValueError as e:
+                raise Refused(f"J{j}: {e} — move it toward the middle of its range, or ask for less distance.") from None
+            divider = lt.speed_divider(plan["move_s"])
+            facts = lt.joint_facts(lt.read_joint(robot, j))
+            read_deg, read_speed = self._joint_readers(robot, j)
+            cmd = self._commanded_speed()
+            guard = lt.MotionGuard(self.hold_ref_of(j), lambda: current[j - 1],
+                                   stop_fn=lambda: self._guard_client().jog_stop(),
+                                   disable_fn=lambda: self._guard_client().disable(wait=False),
+                                   sleep=self._sleep, clock=self._clock,
+                                   still_fn=(None if cmd is None else (lambda: abs(float(cmd[j - 1])) < 1e-6)))
+            self._guard = guard
+            entered, cap = False, None
+            try:
+                robot.enter_jog_mode(wait=True)
+                entered = True
+                if self._guard_threads:
+                    guard.start()
+                cap = lt.run_speed(robot, j, start[j - 1], direction, sp, plan["go_deg"], plan["ramp_deg"], divider,
+                                   read_deg, read_speed, sleep=self._sleep, clock=self._clock,
+                                   abort=lambda: guard.tripped is not None,
+                                   on_fail=lambda: self._revert_locked(robot, j) if guard.tripped is not None else None)
+            except Exception:
+                if guard.tripped is None:
+                    raise
+            finally:
+                guard.close()
+                self._guard = None
+                if entered:
+                    with contextlib.suppress(Exception):
+                        robot.enter_idle_mode(wait=True)
+                if cap is not None and guard.tripped is None:
+                    with contextlib.suppress(Exception):
+                        self._back_to_start(robot, j, start)
+                self._release(robot)
+            row0 = {"kp": facts["kpiq"], "ki": facts["kiiq"], "kpv": facts["kpv"], "bandwidth_hz": facts["bandwidth_hz"],
+                    "speed_pll_hz": facts.get("speed_pll_hz"), "speed_pct": sp, "asked_dps": plan["v_dps"],
+                    "distance_deg": direction * plan["total_deg"], "vlim_mv": facts["vlim_mv"],
+                    "jog_ramp_s": plan["jog_ramp_s"], "jog_jerk_factor": plan["jog_jerk_factor"],
+                    "jog_scurve": plan["jog_scurve"]}
+            if guard.tripped is not None:
+                with contextlib.suppress(Exception):
+                    self._read_locked(robot, j)
+                note = (f"STOPPED by the motion guard: {guard.tripped:.0f} mA of buzz (its limit {guard.tripped_limit:.0f}) — "
+                        "the XML's gains are back" + ("; the arm was DISABLED (it went on buzzing)" if guard.disabled
+                                                      else ""))
+                self._add_run("speed", j, label or "speed test", SPEED_SHOWN, SPEED_UNITS, None, None,
+                              row={**row0, "state": "stopped"}, note=note)
+                self.say(f"J{j}: THE SPEED TEST WAS STOPPED — J{j} buzzed ({guard.tripped:.0f} mA, the limit "
+                         f"{guard.tripped_limit:.0f}). The XML's gains are back"
+                         + ("; the arm was DISABLED because the buzz went on" if guard.disabled else "")
+                         + ". The joint is where the jog braked: move it back yourself.", "negative")
+                return None
+            if cap is None or cap.get("state") != "done":
+                self.say(f"J{j}: the speed test's recording ended as {(cap or {}).get('state')!r} — no data (the joint "
+                         "moved and is back).", "warning")
+                return None
+            dpt = lt.joint_deg_per_tick(gear, bits)
+            t = np.asarray(cap["time_s"], dtype=np.float64)
+            ch = [np.asarray(c, dtype=np.float64) for c in cap["channels"]]
+            speed, uq, ud = ch[0] * dpt * sign, ch[1], ch[2]
+            u = np.hypot(uq, ud)
+            m = lt.speed_metrics(t, speed, uq, ud, facts["vlim_mv"], plan["v_dps"])
+            label = label or f"{sp:g} %, {facts['vlim_mv'] / 1000.0:g} V"
+            row = {**row0, "label": label, "state": "done", "speed": m, "lost": cap.get("lost", 0)}
+            folder = lt.save_record(self.out_root, j, {**cap, "channels": [speed, u, uq], "signals": list(SPEED_SHOWN),
+                                                       "units": list(SPEED_UNITS)}, label, kind="speed",
+                                    extra={"row": {k: v for k, v in row.items() if k != "speed"}, "resolution_deg": dpt})
+            run = self._add_run("speed", j, label, SPEED_SHOWN, SPEED_UNITS, t * 1e3, (speed, u, uq), row=row,
+                                note=(f"{cap['lost']} samples lost" if cap.get("lost") else ""), folder=folder)
+            capped = "error" not in m and m.get("at_limit_pct", 0.0) >= 5.0
+            self.say(f"J{j}: speed test {sp:g} % ({plan['v_dps']:.0f}°/s asked) — {speed_note(m)}"
+                     + (" — THE VOLTAGE LIMIT CAPS THE SPEED HERE." if capped else ""),
+                     "warning" if ("error" in m or capped) else "positive")
+            return run
+
     # ---- runs --------------------------------------------------------------------------------------------------------
     def saved_folders(self, limit=60) -> list:
         """The saved runs' folder names, newest first."""
         try:
             names = [n for n in os.listdir(self.out_root)
-                     if n.endswith(("_current", "_record", "_motion"))
+                     if n.endswith(("_current", "_record", "_motion", "_speed"))
                      and os.path.isdir(os.path.join(self.out_root, n))]
         except OSError:
             return []
@@ -1073,6 +1282,18 @@ class TunerModel:
             row = {**((rec.get("extra") or {}).get("row") or {}), "motion": m}
             self._add_run("motion", joint, rec.get("label") or short, MOTION_SHOWN, MOTION_UNITS,
                           (rec["t"] - onset) * 1e3, rec["channels"], row=row, note=f"loaded {short}", folder=folder)
+            return 1
+        if folder.endswith("_speed"):
+            try:
+                rec = lt.load_record(folder)
+            except (OSError, KeyError, ValueError) as e:
+                raise Refused(f"{os.path.basename(folder)} could not be read ({e}).") from None
+            speed, u, uq = rec["channels"]
+            row = dict((rec.get("extra") or {}).get("row") or {})
+            ud = np.sqrt(np.maximum(u * u - uq * uq, 0.0))     # |Ud| from |U| and Uq (the record keeps those)
+            row["speed"] = lt.speed_metrics(rec["t"], speed, uq, ud, row.get("vlim_mv", 0.0), row.get("asked_dps", 0.0))
+            self._add_run("speed", joint, rec.get("label") or short, SPEED_SHOWN, SPEED_UNITS, rec["t"] * 1e3,
+                          rec["channels"], row=row, note=f"loaded {short}", folder=folder)
             return 1
         if folder.endswith("_record"):
             try:
@@ -1217,6 +1438,7 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                     t_sweep = ui.tab("Sweep")
                     t_rec = ui.tab("Record")
                     t_mot = ui.tab("Motion")
+                    t_spd = ui.tab("Speed")
                 with ui.tab_panels(test_tabs, value=t_step).classes("w-full"):
                     with ui.tab_panel(t_step).classes("p-1"):
                         ui.label("A step of field current (d axis): no torque, the joint does not move. Recorded "
@@ -1290,6 +1512,23 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                             mot_label = ui.input("Label (optional)").props("dense outlined").classes("w-44")
                             mot_btn = ui.button("Run the motion test", icon="swap_horiz").props(
                                 "color=primary size=sm")
+                    with ui.tab_panel(t_spd).classes("p-1"):
+                        ui.label("Where the voltage limit caps the joint's speed: the joint JOGS out at the speed asked "
+                                 "and back (the robot's jog ramp; every other joint holding) while its drive records "
+                                 "its speed and the voltages it applies — |U| against the voltage limit; at the limit, "
+                                 "the voltage caps the speed. Arm ENABLED, homed, in IDLE; it ends where it began. Asks "
+                                 "before every move. The guard stops the jog on a buzz.").classes("text-xs text-gray-500")
+                        with ui.row().classes("items-center gap-2"):
+                            spd_speed = ui.number("Speed, % of the joint's limit", value=lt.SPEED_DEFAULT_PCT, min=1,
+                                                  max=lt.SPEED_MAX_PCT, step=5, format="%g").props(
+                                "dense outlined").classes("w-48")
+                            spd_dist = ui.number("Distance, ° (empty: automatic)", value=None, min=1,
+                                                 max=lt.SPEED_MAX_DEG, step=5, format="%g").props(
+                                "dense outlined").classes("w-52")
+                        spd_plan = ui.label("").classes("text-xs text-gray-700")
+                        with ui.row().classes("items-center gap-2"):
+                            spd_label = ui.input("Label (optional)").props("dense outlined").classes("w-44")
+                            spd_btn = ui.button("Run the speed test", icon="speed").props("color=primary size=sm")
             with ui.card().classes("w-full"):
                 card_title("Messages")
                 log = ui.log(max_lines=40).classes("w-full text-xs").style("height: 150px")
@@ -1417,6 +1656,30 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
         if await dlg:
             await act(model.motion_test, d, sp, str(mot_label.value or "").strip())
 
+    def plan_text():
+        p = model.speed_preview(spd_speed.value or 0, spd_dist.value or None)
+        if "error" in p:
+            return f"J{model.joint}: {p['error']}."
+        return (f"J{model.joint} at {p['speed_pct']:g} %: {p['v_dps']:.0f}°/s (its limit {p['v_lim_dps']:.0f}); speeds up "
+                f"in {p['ramp_s']:.2f} s over {p['ramp_deg']:.0f}°, cruises {p['cruise_s']:.2f} s — {p['total_deg']:.0f}° "
+                f"out, then back (the jog's ramp {p['jog_ramp_s']:g} s, "
+                f"{'S-curve' if p['jog_scurve'] else 'trapezoid'})")
+
+    async def on_speed():
+        sp, d = float(spd_speed.value or 0), (float(spd_dist.value) if spd_dist.value else None)
+        text = plan_text()
+        with ui.dialog() as dlg, ui.card().classes("max-w-xl"):
+            ui.label(f"Jog J{model.joint}?").classes("text-lg font-bold")
+            ui.label(text + ". Up where there is room, else down; every other joint holds; it ends where it "
+                     "began.").classes("text-sm")
+            ui.label("Is the arm's path clear for that whole distance? Keep a hand near the E-stop.").classes(
+                "text-sm font-semibold")
+            with ui.row().classes("gap-2 justify-end w-full mt-2"):
+                ui.button("Cancel", on_click=lambda: dlg.submit(False)).props("outline")
+                ui.button("Move", on_click=lambda: dlg.submit(True)).props("color=warning")
+        if await dlg:
+            await act(model.speed_test, sp, d, str(spd_label.value or "").strip())
+
     async def on_load():
         if not load_sel.value:
             ui.notify("Choose a saved run first", type="warning")
@@ -1445,13 +1708,14 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
     stop_btn.on_click(on_stop)
     rec_btn.on_click(on_record)
     mot_btn.on_click(on_motion)
+    spd_btn.on_click(on_speed)
     load_btn.on_click(on_load)
     clear_btn.on_click(model.clear_runs)
     ref_btn.on_click(on_ref)
     auto_sw.on_value_change(lambda e: setattr(model, "auto_revert", bool(e.value)))
     table.on_select(on_select)
 
-    buttons = (read_btn, back_btn, apply_btn, save_btn, step_btn, sweep_btn, rec_btn, mot_btn, load_btn)
+    buttons = (read_btn, back_btn, apply_btn, save_btn, step_btn, sweep_btn, rec_btn, mot_btn, spd_btn, load_btn)
 
     def refresh():
         # messages first, whatever tab the page shows: "the XML's gains were put back" must reach a user who is jogging
@@ -1481,6 +1745,8 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
             for b in (step_btn, sweep_btn):
                 b.set_enabled(disabled)
             mot_btn.set_enabled(state == "ENABLED")
+            spd_btn.set_enabled(state == "ENABLED")
+        spd_plan.set_text(plan_text())
         # the joint, its gains
         if joint_sel.value != model.joint:
             seen["syncing"] = True
@@ -1571,6 +1837,7 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
             "record_divider": rec_div,
             "buttons": {"read": read_btn, "back": back_btn, "apply": apply_btn, "reset": reset_btn, "save": save_btn,
                         "fill": bw_btn, "step": step_btn, "sweep": sweep_btn, "stop": stop_btn,
-                        "record": rec_btn, "motion": mot_btn, "load": load_btn, "clear": clear_btn,
+                        "record": rec_btn, "motion": mot_btn, "speed": spd_btn, "load": load_btn, "clear": clear_btn,
                         "reference": ref_btn},
-            "motion_distance": mot_dist, "motion_speed": mot_speed}
+            "motion_distance": mot_dist, "motion_speed": mot_speed, "speed_speed": spd_speed,
+            "speed_distance": spd_dist, "speed_plan": spd_plan}

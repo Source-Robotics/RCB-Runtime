@@ -698,6 +698,190 @@ def run_motion(robot, joint, start_deg, target_deg, speed_pct, divider, sleep=ti
         raise
 
 
+# ---- the speed test (the arm ENABLED) --------------------------------------------------------------------------------
+# Where does the voltage limit cap a joint's speed (TODO/gains_tuning_plan.md T3)? 2026-12-01, the user: "build it, 50 %
+# for the first runs then we can try to raise that up and see what are the max speeds". The joint JOGS out at speed_pct %
+# of its speed limit and back while its drive records its speed and the d / q voltages it applies: |U| = hypot(ud, uq)
+# (the drive's voltage limit clamps the d-q vector) against the voltage limit. Sitting at the limit = the voltage caps
+# the speed there, and a higher limit would help. By JOG, not EXEC: move_joints' speed is a time scale (acceleration x
+# speed^2), so reaching ANY cruise takes top_speed^2 / acceleration — ~137 deg on J1 — while a jog speeds up at the
+# robot's jog ramp (the joint's speed limit / the ramp time, never above the robot XML's acceleration limit) whatever
+# the speed asked. The jog's settings are the robot's (shared with the dashboard): read, never changed here.
+SPEED_SIGNALS = ("velocity_16", "uq_applied", "ud_applied")
+SPEED_DEFAULT_PCT = 50.0          # the user: 50 % for the first runs
+SPEED_MAX_PCT = 100.0             # the joint's own speed limit (the jog never goes above it)
+SPEED_MAX_DEG = 270.0
+SPEED_CRUISE_S = 0.3              # the cruise the automatic distance leaves (J1 at 50 %: ~125 deg in all)
+SPEED_MIN_CRUISE_S = 0.15         # a distance shorter than both ramps + this much cruise is refused
+SPEED_PAUSE_S = 0.5               # at rest between out and back
+SPEED_REST_DPS = 2.0              # at rest: the (filtered) speed under this ...
+SPEED_REST_S = 0.15               # ... for this long
+SPEED_AT_LIMIT = 0.95             # |U| at or above this share of the voltage limit counts as at the limit
+SPEED_PLATEAU = 0.8               # the cruise: the samples at this share of the peak speed or above
+SPEED_ALIVE_S = 0.2               # jog_alive this often (the robot stops a jog 0.6 s after the last one)
+SPEED_MARGIN_DEG = 2.0            # room kept from the soft limits
+SPEED_POLL_S = 0.005              # the jog loop's pace (the stop is sent within about this of its point)
+JOG_DEFAULTS = (0.55, 3.0, True)  # (ramp time s, jerk factor, S-curve): system.xml <jog_defaults> as shipped
+
+
+def jog_ramp(v_dps, a_dps2, jerk_factor=3.0, scurve=True) -> tuple:
+    """(seconds, degrees) a jog takes to speed up from rest to `v_dps` — and to brake from it: v / a, plus 1 / jerk factor
+    s with the S-curve profile (robotics/jog.py; set_jog_accel), at an average of half the speed."""
+    t = float(v_dps) / float(a_dps2) + (1.0 / float(jerk_factor) if scurve and jerk_factor > 0 else 0.0)
+    return t, 0.5 * float(v_dps) * t
+
+
+def speed_plan(v_dps, a_dps2, jerk_factor=3.0, scurve=True, distance_deg=None) -> dict:
+    """The speed test's legs at `v_dps` with the jog's acceleration: {total_deg (out, rest to rest), go_deg (where
+    jog_stop is sent: the braking runs the rest), ramp_s, ramp_deg, cruise_s, move_s}. `distance_deg` None = the ramps
+    + SPEED_CRUISE_S of cruise. ValueError when the distance leaves less than SPEED_MIN_CRUISE_S of cruise."""
+    v = float(v_dps)
+    if not v > 0 or not float(a_dps2) > 0:
+        raise ValueError("no speed or no acceleration")
+    t_r, d_r = jog_ramp(v, a_dps2, jerk_factor, scurve)
+    least = 2.0 * d_r + v * SPEED_MIN_CRUISE_S
+    total = 2.0 * d_r + v * SPEED_CRUISE_S if distance_deg is None else float(distance_deg)
+    if total < least:
+        raise ValueError(f"at {v:.0f} deg/s the joint needs at least {least:.0f} deg (to speed up, cruise "
+                         f"{SPEED_MIN_CRUISE_S:g} s and brake)")
+    cruise = (total - 2.0 * d_r) / v
+    return {"total_deg": total, "go_deg": total - d_r, "ramp_s": t_r, "ramp_deg": d_r, "cruise_s": cruise,
+            "move_s": 2.0 * t_r + cruise, "v_dps": v, "a_dps2": float(a_dps2)}
+
+
+def speed_direction(start_deg, total_deg, soft_min_deg, soft_max_deg, margin_deg=SPEED_MARGIN_DEG) -> int:
+    """+1 when the joint has room for `total_deg` up (inside its soft limits less the margin), else -1 down; ValueError
+    when neither."""
+    if start_deg + total_deg <= soft_max_deg - margin_deg:
+        return 1
+    if start_deg - total_deg >= soft_min_deg + margin_deg:
+        return -1
+    raise ValueError(f"no room for {total_deg:.0f} deg either way from {start_deg:.1f} deg (soft limits "
+                     f"{soft_min_deg:.0f} / {soft_max_deg:.0f}, {margin_deg:g} deg kept)")
+
+
+def speed_divider(move_s, margin_s=1.5) -> int:
+    """Control loops per sample for one recording over both legs (out, rest, pause, back, rest) and a margin."""
+    window = 2.0 * (float(move_s) + SPEED_REST_S + 0.3) + SPEED_PAUSE_S + margin_s
+    return int(min(64, max(1, math.ceil(window / (1024 * LOOP_S)))))
+
+
+def run_speed(robot, joint, start_deg, direction, speed_pct, go_deg, back_deg, divider, read_deg, read_speed_dps,
+              sleep=time.sleep, abort=None, on_fail=None, clock=time.monotonic, leg_timeout_s=10.0) -> dict:
+    """The joint's drive records SPEED_SIGNALS from now while it jogs at `speed_pct` % in `direction` until it is
+    `go_deg` from `start_deg` (jog_stop: the braking runs the rest), comes to rest, pauses, then jogs back until it is
+    `back_deg` (the braking distance) short of the start and comes to rest; the robot must be in JOG. `read_deg()` /
+    `read_speed_dps()`: the joint's position / speed now. jog_alive every SPEED_ALIVE_S all along — the pause included
+    — and right before each jog (a stalled test stops the jog 0.6 s later). `abort()` (the motion guard has tripped) is asked all along: True -> GuardStop. Whatever fails:
+    jog_stop, `on_fail()`, and only then the capture is let end. -> the capture as get_drive_capture returns it."""
+    robot.start_drive_capture(int(joint), SPEED_SIGNALS, divider=int(divider), trigger="now", pretrigger=0,
+                              timeout=2.0)
+    wait = 1024 * int(divider) * LOOP_S + 30.0
+    alive = [-math.inf]
+
+    def check():
+        if abort is not None and abort():
+            raise GuardStop("the motion guard stopped the test: the joint buzzed")
+        if clock() - alive[0] >= SPEED_ALIVE_S:
+            robot.jog_alive()
+            alive[0] = clock()
+
+    def leg(sign, arrived):
+        alive[0] = -math.inf                         # a fresh jog_alive right before the jog (the dead-man's clock)
+        check()
+        robot.jog(int(joint), int(sign), float(speed_pct))
+        t_end = clock() + leg_timeout_s
+        while not arrived(float(read_deg())):
+            check()
+            if clock() > t_end:
+                raise RuntimeError(f"J{joint} did not get there within {leg_timeout_s:g} s (a limit, a jog refused?)")
+            sleep(SPEED_POLL_S)
+        robot.jog_stop()
+        t_end, since = clock() + 5.0, None
+        while True:
+            check()
+            if abs(float(read_speed_dps())) < SPEED_REST_DPS:
+                since = clock() if since is None else since
+                if clock() - since >= SPEED_REST_S:
+                    return
+            else:
+                since = None
+            if clock() > t_end:
+                raise RuntimeError(f"J{joint} did not come to rest within 5 s of the jog's stop")
+            sleep(0.01)
+
+    try:
+        check()
+        leg(direction, lambda q: (q - start_deg) * direction >= go_deg)
+        t_pause = clock() + SPEED_PAUSE_S
+        while clock() < t_pause:                     # jog_alive through the pause too: 2026-12-01 on the arm, a plain
+            check()                                  # 0.5 s sleep let the robot's dead-man (0.6 s) stop the jog back
+            sleep(0.02)                              # 2 ms after it began
+        leg(-direction, lambda q: (q - start_deg) * direction <= back_deg)
+        t_end = clock() + wait
+        while True:
+            check()
+            cap = robot.get_drive_capture()
+            if cap.get("state") in ENDED:
+                return cap
+            if clock() > t_end:
+                raise RuntimeError(f"the recording had not ended after {wait:.0f} s")
+            sleep(0.1)
+    except Exception:
+        with contextlib.suppress(Exception):
+            robot.jog_stop()
+        if on_fail is not None:
+            with contextlib.suppress(Exception):
+                on_fail()
+        with contextlib.suppress(Exception):
+            robot.get_drive_capture(wait=True, timeout=wait)
+        raise
+
+
+def speed_metrics(t, speed_dps, uq_mv, ud_mv, vlim_mv, asked_dps) -> dict:
+    """A speed test's numbers (speeds in deg/s at the joint, + = the joint's positive direction; voltages in mV):
+    per direction ("up" / "down") the peak and the cruise (the median over the samples within 20 % of the peak — on the
+    arm, J6's cruise rippled +-5 %, and 5 % of the peak took only the ripple's tops: 104 % "reached" for 100 %); the
+    lower cruise as a share of the speed asked; |U| = hypot(uq, ud): its peak, at the cruise, as a share of the voltage
+    limit, and the share of the moving time at SPEED_AT_LIMIT of it or above; the peaks of |uq| and |ud|. `vlim_mv`
+    <= 0 (the supply's voltage) -> no shares. {"error": why} when the joint hardly moved."""
+    t = np.asarray(t, dtype=np.float64)
+    s = np.asarray(speed_dps, dtype=np.float64)
+    uq, ud = np.asarray(uq_mv, dtype=np.float64), np.asarray(ud_mv, dtype=np.float64)
+    asked = abs(float(asked_dps))
+    if s.size < 10 or not asked > 0 or not np.isfinite(s).all():
+        return {"error": "no usable recording"}
+    u = np.hypot(uq, ud)
+    moving = np.abs(s) > 0.1 * asked
+    if moving.sum() < 5:
+        return {"error": f"the joint hardly moved (peak {np.max(np.abs(s)):.1f} deg/s, asked {asked:.0f})"}
+    out = {"asked_dps": asked, "move_s": float(moving.sum()) * float(np.median(np.diff(t))) if t.size > 1 else 0.0}
+    plateaus = np.zeros(s.size, dtype=bool)
+    cruises = []
+    for name, sign in (("up", 1.0), ("down", -1.0)):
+        sel = moving & (sign * s > 0)
+        if sel.sum() < 3:
+            out[f"peak_{name}_dps"] = out[f"cruise_{name}_dps"] = float("nan")
+            continue
+        peak = float(np.max(sign * s[sel]))
+        plateau = sel & (sign * s >= SPEED_PLATEAU * peak)
+        plateaus |= plateau
+        cruise = float(np.median(sign * s[plateau]))
+        cruises.append(cruise)
+        out[f"peak_{name}_dps"], out[f"cruise_{name}_dps"] = peak, cruise
+    out["reached_pct"] = 100.0 * min(cruises) / asked if cruises else float("nan")
+    out["u_peak_mv"] = float(np.max(u[moving]))
+    out["u_cruise_mv"] = float(np.median(u[plateaus])) if plateaus.any() else float("nan")
+    out["uq_peak_mv"], out["ud_peak_mv"] = float(np.max(np.abs(uq[moving]))), float(np.max(np.abs(ud[moving])))
+    vlim = float(vlim_mv)
+    out["vlim_mv"] = vlim
+    if vlim > 0:
+        out["u_peak_pct"] = 100.0 * out["u_peak_mv"] / vlim
+        out["u_cruise_pct"] = 100.0 * out["u_cruise_mv"] / vlim
+        out["at_limit_pct"] = 100.0 * float(np.mean(u[moving] >= SPEED_AT_LIMIT * vlim))
+    return out
+
+
 # ---- the motion guard ------------------------------------------------------------------------------------------------
 # While a tuner test moves the arm (2026-12-01: J5 with KPV 0.05 buzzed 3-4 s in EXEC — 331 mA rms — where the disabled
 # hold check had passed it). The joint's motor current is read every RTI tick (4 ms, shared memory). Moving, it carries

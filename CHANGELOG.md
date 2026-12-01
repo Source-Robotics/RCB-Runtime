@@ -44,6 +44,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
   move, with runs overlaid, and keeps every run in `temp_data/joint_tune/`. While a joint holds gains that are not
   the configuration's, its hold is watched in the motor current: if it starts to oscillate, the previous gains are
   put back at once. How to use it: `docs/loop_tuner.md`.
+- The loop tuner's **speed test** (its Speed tab): the chosen joint jogs out at a share of its speed limit and back
+  while its drive records its speed and the voltages it applies — where the voltage limit caps the joint's speed. It
+  shows its plan (speed, ramps, distance) before asking to move, uses the robot's jog settings without changing them,
+  and ends where it began; the motion guard stops the jog on a buzz.
 - The loop tuner's **motion test**: with the arm enabled and homed, the chosen joint moves a set distance and back
   (it asks first) while its drive records the position error, the torque current and the speed at the joint; the run
   shows the tracking error while moving, the error and the settling after each stop, and the torque current's noise,
