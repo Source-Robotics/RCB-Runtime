@@ -725,6 +725,18 @@ SPEED_MARGIN_DEG = 2.0            # room kept from the soft limits
 SPEED_POLL_S = 0.005              # the jog loop's pace (the stop is sent within about this of its point)
 SPEED_CAUGHT_UP_DEG = 1.0         # at rest also means the joint within this of the jog's target (a lagging joint)
 JOG_DEFAULTS = (0.55, 3.0, True)  # (ramp time s, jerk factor, S-curve): system.xml <jog_defaults> as shipped
+# The RIPPLE record (2026-12-02, T4): J4 / J5's speed ripples 11-24 deg/s at ~55-70 Hz in jogs from ~66 deg/s (the
+# voltage records at ~190 Hz, 2026-12-01), largest where the motor's electrical frequency (50 pole pairs x its turns
+# per second) passes ~60 Hz — a resonance driven by a per-electrical-cycle ripple, or the speed ESTIMATE's own ripple
+# that the speed loop then makes real? The position error tells them apart (a real vibration moves the joint), the
+# torque current shows what the loop does. So: those three at ~1 kHz, triggered as the jog reaches its cruise.
+RIPPLE_SIGNALS = ("velocity_16", "iq", "position_error")
+RIPPLE_DIVIDER = 6                # 1042 Hz: 1024 samples = 0.98 s, Nyquist 521 Hz
+RIPPLE_PRETRIGGER = 100           # samples kept before the trigger (~0.1 s of the ramp's end)
+RIPPLE_TRIGGER_SHARE = 0.85       # the record starts as the speed passes this share of the speed asked
+RIPPLE_CRUISE_S = 0.45            # the automatic distance's cruise in a ripple run (the record covers it)
+RIPPLE_MIN_CRUISE_S = 0.15        # less cruise in the record than this: no numbers
+POLE_PAIRS = 50                   # the joints' 1.8 deg (200-step) motors: electrical turns per motor turn
 
 
 def jog_ramp(v_dps, a_dps2, jerk_factor=3.0, scurve=True) -> tuple:
@@ -734,16 +746,18 @@ def jog_ramp(v_dps, a_dps2, jerk_factor=3.0, scurve=True) -> tuple:
     return t, 0.5 * float(v_dps) * t
 
 
-def speed_plan(v_dps, a_dps2, jerk_factor=3.0, scurve=True, distance_deg=None) -> dict:
+def speed_plan(v_dps, a_dps2, jerk_factor=3.0, scurve=True, distance_deg=None, cruise_s=None) -> dict:
     """The speed test's legs at `v_dps` with the jog's acceleration: {total_deg (out, rest to rest), go_deg (where
     jog_stop is sent: the braking runs the rest), ramp_s, ramp_deg, cruise_s, move_s}. `distance_deg` None = the ramps
-    + SPEED_CRUISE_S of cruise. ValueError when the distance leaves less than SPEED_MIN_CRUISE_S of cruise."""
+    + `cruise_s` (None: SPEED_CRUISE_S) of cruise. ValueError when the distance leaves less than SPEED_MIN_CRUISE_S of
+    cruise."""
     v = float(v_dps)
     if not v > 0 or not float(a_dps2) > 0:
         raise ValueError("no speed or no acceleration")
     t_r, d_r = jog_ramp(v, a_dps2, jerk_factor, scurve)
     least = 2.0 * d_r + v * SPEED_MIN_CRUISE_S
-    total = 2.0 * d_r + v * SPEED_CRUISE_S if distance_deg is None else float(distance_deg)
+    cruise_auto = SPEED_CRUISE_S if cruise_s is None else float(cruise_s)
+    total = 2.0 * d_r + v * cruise_auto if distance_deg is None else float(distance_deg)
     if total < least:
         raise ValueError(f"at {v:.0f} deg/s the joint needs at least {least:.0f} deg (to speed up, cruise "
                          f"{SPEED_MIN_CRUISE_S:g} s and brake)")
@@ -765,6 +779,60 @@ def speed_direction(start_deg, total_deg, soft_min_deg, soft_max_deg, margin_deg
                      "kept)")
 
 
+def ripple_trigger(v_dps, deg_per_tick, motor_sign) -> tuple:
+    """The ripple record's trigger: ("rising" / "falling", level) on the drive's velocity_16 (ticks/s / 16) as the
+    joint passes RIPPLE_TRIGGER_SHARE of `v_dps`; `motor_sign` = the motor's direction in that leg (+1 / -1: the
+    joint's direction x the motor's own sign)."""
+    raw = int(round(RIPPLE_TRIGGER_SHARE * float(v_dps) / float(deg_per_tick) / 16.0))
+    return ("rising", raw) if motor_sign > 0 else ("falling", -raw)
+
+
+def ripple_metrics(t, speed_dps, iq_ma, perr_deg, asked_dps, gear) -> dict:
+    """The ripple record's numbers over its cruise — the longest run of samples whose 50 ms average stays at
+    RIPPLE_TRIGGER_SHARE of the speed asked or above: the cruise speed; the speed's ripple (sd about its own linear
+    trend) and its main frequency; the position error's (sd, peak to peak, frequency) — a real vibration of the joint;
+    the torque current's (sd, frequency); the motor's turns per second and electrical frequency (POLE_PAIRS x that).
+    {"error": why} with less than RIPPLE_MIN_CRUISE_S of cruise."""
+    t = np.asarray(t, dtype=np.float64)
+    v, iq, pe = (np.asarray(x, dtype=np.float64) for x in (speed_dps, iq_ma, perr_deg))
+    if t.size < 32 or not float(asked_dps) > 0:
+        return {"error": "no record"}
+    dt = float(np.median(np.diff(t)))
+    k = max(1, int(round(0.05 / dt)))
+    avg = np.convolve(np.abs(v), np.ones(k) / k, mode="same")
+    ok = avg >= RIPPLE_TRIGGER_SHARE * float(asked_dps)
+    best, start = (0, 0), None
+    for i, flag in enumerate(ok):
+        if flag:
+            start = i if start is None else start
+            if i - start + 1 > best[1] - best[0]:
+                best = (start, i + 1)
+        else:
+            start = None
+    a, b = best
+    a, b = a + k // 2, b - k // 2                          # the average's own edges out
+    if (b - a) * dt < RIPPLE_MIN_CRUISE_S:
+        return {"error": f"only {(max(b - a, 0)) * dt:.2f} s of cruise in the record — a longer distance"}
+
+    def ripple(x):
+        n = b - a
+        y = x[a:b] - np.polyval(np.polyfit(np.arange(n), x[a:b], 1), np.arange(n))
+        spec = np.abs(np.fft.rfft(y * np.hanning(n)))
+        freq = np.fft.rfftfreq(n, dt)
+        j = 1 + int(np.argmax(spec[1:])) if n > 4 else 0
+        return y, float(np.std(y)), float(freq[j])
+
+    _yv, v_sd, v_hz = ripple(v)
+    ype, pe_sd, pe_hz = ripple(pe)
+    _yi, iq_sd, iq_hz = ripple(iq)
+    cruise = float(np.mean(np.abs(v[a:b])))
+    rps = cruise * float(gear) / 360.0
+    return {"asked_dps": float(asked_dps), "cruise_dps": cruise, "cruise_s": (b - a) * dt, "speed_sd_dps": v_sd,
+            "speed_hz": v_hz, "perr_sd_deg": pe_sd, "perr_pp_deg": float(np.ptp(ype)), "perr_hz": pe_hz,
+            "iq_sd_ma": iq_sd, "iq_hz": iq_hz, "motor_rps": rps, "electrical_hz": POLE_PAIRS * rps,
+            "sample_hz": 1.0 / dt}
+
+
 def speed_divider(move_s, margin_s=1.5) -> int:
     """Control loops per sample for one recording over both legs (out, rest, pause, back, rest) and a margin."""
     window = 2.0 * (float(move_s) + SPEED_REST_S + 0.3) + SPEED_PAUSE_S + margin_s
@@ -773,8 +841,9 @@ def speed_divider(move_s, margin_s=1.5) -> int:
 
 def run_speed(robot, joint, start_deg, direction, speed_pct, go_deg, back_deg, divider, read_deg, read_speed_dps,
               sleep=time.sleep, abort=None, on_fail=None, clock=time.monotonic, leg_timeout_s=10.0,
-              read_cmd_deg=None) -> dict:
-    """The joint's drive records SPEED_SIGNALS from now while it jogs at `speed_pct` % in `direction` until it is
+              read_cmd_deg=None, signals=SPEED_SIGNALS, trigger="now", level=0, pretrigger=0) -> dict:
+    """The joint's drive records `signals` (SPEED_SIGNALS; from now, or from `trigger` / `level` / `pretrigger` as
+    start_drive_capture takes them — the ripple record starts at the cruise) while it jogs at `speed_pct` % in `direction` until it is
     `go_deg` from `start_deg` (jog_stop: the braking runs the rest), comes to rest, pauses, then jogs back until it is
     `back_deg` (the braking distance) short of the start and comes to rest; the robot must be in JOG. `read_deg()` /
     `read_speed_dps()`: the joint's position / speed now; `read_cmd_deg()`: the jog's TARGET (the commanded position) —
@@ -784,8 +853,8 @@ def run_speed(robot, joint, start_deg, direction, speed_pct, go_deg, back_deg, d
     jog_alive every SPEED_ALIVE_S all along — the pause included — and right before each jog (a stalled test stops the
     jog 0.6 s later). `abort()` (the motion guard has tripped) is asked all along: True -> GuardStop. Whatever fails:
     jog_stop, `on_fail()`, and only then the capture is let end. -> the capture as get_drive_capture returns it."""
-    robot.start_drive_capture(int(joint), SPEED_SIGNALS, divider=int(divider), trigger="now", pretrigger=0,
-                              timeout=2.0)
+    robot.start_drive_capture(int(joint), tuple(signals), divider=int(divider), trigger=str(trigger),
+                              level=int(level), pretrigger=int(pretrigger), timeout=2.0 if trigger == "now" else 15.0)
     wait = 1024 * int(divider) * LOOP_S + 30.0
     alive = [-math.inf]
 

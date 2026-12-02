@@ -54,7 +54,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - The loop tuner's **speed test** (its Speed tab): the chosen joint jogs out at a share of its speed limit and back
   while its drive records its speed and the voltages it applies — where the voltage limit caps the joint's speed. It
   shows its plan (speed, ramps, distance) before asking to move, uses the robot's jog settings without changing them,
-  and ends where it began; the motion guard stops the jog on a buzz.
+  and ends where it began; the motion guard stops the jog on a buzz. It can instead record the joint's speed, torque
+  current and position error at about 1 kHz from the moment the jog reaches its cruise ("Record: ripple"), with the
+  ripple's size and frequency, to tell a real vibration from a measuring artifact.
 - The loop tuner's motion and speed tests check the table first: the arm's lowest point (every link and the gripper,
   from their collision shapes) must stay 20 mm above the plane the arm's base stands on over the test's whole
   sweep, or the test goes the other way, or is refused, before anything moves; the Move dialog shows the result. A

@@ -68,6 +68,9 @@ STEP_VIEW_MS = (-3.0, 40.0)      # a current step's plot opens on this part of t
 MOTION_SHOWN = ("position_error_joint", "iq", "speed_joint")     # a motion test's three signals, at the joint
 MOTION_UNITS = ("deg", "mA", "deg/s")
 SPEED_SHOWN = ("speed_joint", "u_applied", "uq_applied")    # the speed test's (2026-12-01): at the joint, |U|, Uq
+RIPPLE_SHOWN = ("speed_joint", "iq", "position_error_joint")   # its ripple record (2026-12-02): deg/s, mA, deg
+RIPPLE_UNITS = ("deg/s", "mA", "deg")
+SPEED_RECORDS = ("voltage", "ripple")
 SPEED_UNITS = ("deg/s", "mV", "mV")
 X_NAMES = {"step": "ms from the step's start", "motion": "ms from the motion's start",
            "speed": "ms from the recording's start"}
@@ -179,7 +182,21 @@ def table_row(run: dict) -> dict:
         out["note"] = (motion_note(row.get("motion") or {}) + ("  " + out["note"] if out["note"] else "")).strip()
     elif run["kind"] == "speed":
         out["note"] = (speed_note(row.get("speed") or {}) + ("  " + out["note"] if out["note"] else "")).strip()
+    elif run["kind"] == "ripple":
+        out["note"] = (ripple_note(row.get("ripple") or {}) + ("  " + out["note"] if out["note"] else "")).strip()
     return out
+
+
+def ripple_note(m: dict) -> str:
+    """A ripple record's numbers as one line (joint deg/s, deg, mA; Hz)."""
+    if not m:
+        return ""
+    if "error" in m:
+        return m["error"]
+    return (f"cruise {m['cruise_dps']:.0f}°/s ({m['cruise_s']:.2f} s) · speed ripple {m['speed_sd_dps']:.1f}°/s at "
+            f"{m['speed_hz']:.0f} Hz · position {m['perr_sd_deg']:.3f}° sd, {m['perr_pp_deg']:.3f}° p-p at "
+            f"{m['perr_hz']:.0f} Hz · Iq {m['iq_sd_ma']:.0f} mA at {m['iq_hz']:.0f} Hz · motor {m['motor_rps']:.2f} "
+            f"rev/s = {m['electrical_hz']:.0f} Hz electrical")
 
 
 def motion_note(m: dict) -> str:
@@ -1210,11 +1227,12 @@ class TunerModel:
         read_cmd = (lambda: float(get_cmd()[j - 1])) if get_cmd is not None else read_deg
         return read_deg, read_speed, read_cmd
 
-    def speed_preview(self, speed_pct, distance_deg=None, joint=None) -> dict:
+    def speed_preview(self, speed_pct, distance_deg=None, joint=None, record="voltage") -> dict:
         """The speed test's plan for a joint (the selected one) without moving anything: utility/loop_tuning.speed_plan
         at speed_pct % of the joint's speed limit (the robot XML's <joint_velocity_limit>, the jog's top speed) with the
         jog's acceleration (its limit / the jog's ramp time, never above <joint_acceleration_limit>), + the jog's
-        settings; {"error": why} when it cannot run."""
+        settings; {"error": why} when it cannot run. `record` "ripple": the automatic distance cruises RIPPLE_CRUISE_S
+        (its record covers the cruise)."""
         j = self.joint if joint is None else int(joint)
         try:
             v_lim = math.degrees(float(self.xml_cfg["joint_velocity_limit"][j - 1]))
@@ -1227,7 +1245,8 @@ class TunerModel:
         a_lim = math.degrees(a_raw) if math.isfinite(a_raw) and a_raw > 0 else math.inf
         ramp, jf, scurve = self._jog_settings()
         try:
-            plan = lt.speed_plan(v_lim * sp / 100.0, min(v_lim / ramp, a_lim), jf, scurve, distance_deg)
+            plan = lt.speed_plan(v_lim * sp / 100.0, min(v_lim / ramp, a_lim), jf, scurve, distance_deg,
+                                 cruise_s=lt.RIPPLE_CRUISE_S if record == "ripple" else None)
         except ValueError as e:
             return {"error": str(e)}
         return {**plan, "joint": j, "speed_pct": sp, "v_lim_dps": v_lim, "jog_ramp_s": ramp, "jog_jerk_factor": jf,
@@ -1252,7 +1271,7 @@ class TunerModel:
         d, _end, clr, link = self._table_way(j, start, ways, f"{plan['total_deg']:.0f}° speed test")
         return d, clr, link
 
-    def sweep_note(self, kind, speed_pct=None, distance_deg=None) -> str:
+    def sweep_note(self, kind, speed_pct=None, distance_deg=None, record="voltage") -> str:
         """For the page's Move dialog: how far above the table the arm stays over the test's sweep from where it is now
         ("speed": speed_pct + distance_deg as speed_test takes them; "motion": distance_deg) — or why it would be
         refused. Never raises; moves nothing."""
@@ -1264,7 +1283,7 @@ class TunerModel:
             lo = math.degrees(float(self.xml_cfg["software_joint_limit_negative"][j - 1]))
             hi = math.degrees(float(self.xml_cfg["software_joint_limit_positive"][j - 1]))
             if kind == "speed":
-                plan = self.speed_preview(speed_pct, distance_deg)
+                plan = self.speed_preview(speed_pct, distance_deg, record=record)
                 if "error" in plan:
                     return f"J{j}: {plan['error']}."
                 d, clr, link = self._speed_way(j, start, plan, lo, hi)
@@ -1309,14 +1328,18 @@ class TunerModel:
         finally:
             robot.enter_idle_mode(wait=True)
 
-    def speed_test(self, speed_pct=lt.SPEED_DEFAULT_PCT, distance_deg=None, label="") -> dict | None:
+    def speed_test(self, speed_pct=lt.SPEED_DEFAULT_PCT, distance_deg=None, label="", record="voltage") -> dict | None:
         """The selected joint JOGS out at `speed_pct` % of its speed limit and back (utility/loop_tuning.run_speed;
         `distance_deg` None = the ramps + a short cruise, up where there is room, else down) while its drive records its
         speed and the d / q voltages — where the voltage limit caps its speed. The arm ENABLED, homed, in IDLE; JOG is
         entered for the test and left after; the joint ends where it began. The motion guard watches the motor current
         (a buzz: jog_stop from the guard's own connection, the XML's gains back). -> the run, or None (the guard, or no
-        data)."""
+        data). `record` "ripple" (2026-12-02, T4): the drive records the speed, the torque current and the position
+        error at ~1 kHz from the moment the jog reaches its cruise (lt.RIPPLE_SIGNALS) instead of the voltages — a run
+        of kind "ripple" with lt.ripple_metrics."""
         sp = float(speed_pct)
+        if record not in SPEED_RECORDS:
+            raise Refused(f"The speed test records {' or '.join(SPEED_RECORDS)}, not {record!r}.")
         if not 1.0 <= sp <= lt.SPEED_MAX_PCT:
             raise Refused(f"The speed test's speed: 1 to {lt.SPEED_MAX_PCT:g} % of the joint's speed limit.")
         if distance_deg is not None and not 1.0 <= float(distance_deg) <= lt.SPEED_MAX_DEG:
@@ -1330,7 +1353,7 @@ class TunerModel:
                 raise Refused("Home the arm first.")
             if st.get("mode") != "IDLE":
                 raise Refused(f"The robot is in {st.get('mode')}: the speed test runs from IDLE.")
-            plan = self.speed_preview(sp, distance_deg)
+            plan = self.speed_preview(sp, distance_deg, record=record)
             if "error" in plan:
                 raise Refused(f"J{j}: {plan['error']}.")
             cfg = self.xml_cfg
@@ -1348,7 +1371,12 @@ class TunerModel:
             ext, ext_limit = self._contact_watch(j, "speed test")
             start = [float(x) for x in robot.get_joints()]
             direction, _clr, _link = self._speed_way(j, start, plan, lo, hi)
-            divider = lt.speed_divider(plan["move_s"])
+            dpt = lt.joint_deg_per_tick(gear, bits)
+            if record == "ripple":
+                signals, divider, pre = lt.RIPPLE_SIGNALS, lt.RIPPLE_DIVIDER, lt.RIPPLE_PRETRIGGER
+                trig, level = lt.ripple_trigger(plan["v_dps"], dpt, direction * sign)
+            else:
+                signals, divider, pre, trig, level = lt.SPEED_SIGNALS, lt.speed_divider(plan["move_s"]), 0, "now", 0
             facts = lt.joint_facts(lt.read_joint(robot, j))
             read_deg, read_speed, read_cmd = self._joint_readers(robot, j)
             cmd = self._commanded_speed()
@@ -1368,6 +1396,7 @@ class TunerModel:
                     guard.start()
                 cap = lt.run_speed(robot, j, start[j - 1], direction, sp, plan["go_deg"], plan["ramp_deg"], divider,
                                    read_deg, read_speed, sleep=self._sleep, clock=self._clock, read_cmd_deg=read_cmd,
+                                   signals=signals, trigger=trig, level=level, pretrigger=pre,
                                    abort=lambda: guard.tripped is not None,
                                    on_fail=lambda: (self._revert_locked(robot, j, read_speed)
                                                     if guard.tripped is not None else None))
@@ -1405,9 +1434,10 @@ class TunerModel:
                 self.say(f"J{j}: the speed test's recording ended as {(cap or {}).get('state')!r} — no data (the joint "
                          "moved and is back).", "warning")
                 return None
-            dpt = lt.joint_deg_per_tick(gear, bits)
             t = np.asarray(cap["time_s"], dtype=np.float64)
             ch = [np.asarray(c, dtype=np.float64) for c in cap["channels"]]
+            if record == "ripple":
+                return self._ripple_run(j, cap, t, ch, dpt, sign, gear, plan, row0, label, sp, facts)
             speed, uq, ud = ch[0] * dpt * sign, ch[1], ch[2]
             u = np.hypot(uq, ud)
             m = lt.speed_metrics(t, speed, uq, ud, facts["vlim_mv"], plan["v_dps"])
@@ -1423,6 +1453,21 @@ class TunerModel:
                      + (" — THE VOLTAGE LIMIT CAPS THE SPEED HERE." if capped else ""),
                      "warning" if ("error" in m or capped) else "positive")
             return run
+
+    def _ripple_run(self, j, cap, t, ch, dpt, sign, gear, plan, row0, label, sp, facts) -> dict:
+        """A finished ripple record as a run of kind "ripple" (saved as <UTC>_J<n>_ripple)."""
+        speed, iq, perr = ch[0] * dpt * sign, ch[1], ch[2] * dpt
+        m = lt.ripple_metrics(t, speed, iq, perr, plan["v_dps"], gear)
+        label = label or f"ripple {sp:g} %"
+        row = {**row0, "label": label, "state": "done", "ripple": m, "gear": gear, "lost": cap.get("lost", 0)}
+        folder = lt.save_record(self.out_root, j, {**cap, "channels": [speed, iq, perr], "signals": list(RIPPLE_SHOWN),
+                                                   "units": list(RIPPLE_UNITS)}, label, kind="ripple",
+                                extra={"row": {k: v for k, v in row.items() if k != "ripple"}, "resolution_deg": dpt})
+        run = self._add_run("ripple", j, label, RIPPLE_SHOWN, RIPPLE_UNITS, t * 1e3, (speed, iq, perr), row=row,
+                            note=(f"{cap['lost']} samples lost" if cap.get("lost") else ""), folder=folder)
+        self.say(f"J{j}: ripple record {sp:g} % ({plan['v_dps']:.0f}°/s asked, {facts['bandwidth_hz']:.0f} Hz current "
+                 f"loop, KPV {facts['kpv']:.4g}) — {ripple_note(m)}", "warning" if "error" in m else "positive")
+        return run
 
     # ---- runs --------------------------------------------------------------------------------------------------------
     def saved_folders(self, limit=60) -> list:
@@ -1463,6 +1508,17 @@ class TunerModel:
             ud = np.sqrt(np.maximum(u * u - uq * uq, 0.0))     # |Ud| from |U| and Uq (the record keeps those)
             row["speed"] = lt.speed_metrics(rec["t"], speed, uq, ud, row.get("vlim_mv", 0.0), row.get("asked_dps", 0.0))
             self._add_run("speed", joint, rec.get("label") or short, SPEED_SHOWN, SPEED_UNITS, rec["t"] * 1e3,
+                          rec["channels"], row=row, note=f"loaded {short}", folder=folder)
+            return 1
+        if folder.endswith("_ripple"):
+            try:
+                rec = lt.load_record(folder)
+            except (OSError, KeyError, ValueError) as e:
+                raise Refused(f"{os.path.basename(folder)} could not be read ({e}).") from None
+            speed, iq, perr = rec["channels"]
+            row = dict((rec.get("extra") or {}).get("row") or {})
+            row["ripple"] = lt.ripple_metrics(rec["t"], speed, iq, perr, row.get("asked_dps", 0.0), row.get("gear", 1.0))
+            self._add_run("ripple", joint, rec.get("label") or short, RIPPLE_SHOWN, RIPPLE_UNITS, rec["t"] * 1e3,
                           rec["channels"], row=row, note=f"loaded {short}", folder=folder)
             return 1
         if folder.endswith("_record"):
@@ -1695,6 +1751,9 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                             spd_dist = ui.number("Distance, ° (empty: automatic)", value=None, min=1,
                                                  max=lt.SPEED_MAX_DEG, step=5, format="%g").props(
                                 "dense outlined").classes("w-52")
+                            spd_rec = ui.select({"voltage": "Record: speed + voltages",
+                                                 "ripple": "Record: ripple (speed, Iq, position error ~1 kHz)"},
+                                                value="voltage").props("dense outlined").classes("w-80")
                         spd_plan = ui.label("").classes("text-xs text-gray-700")
                         with ui.row().classes("items-center gap-2"):
                             spd_label = ui.input("Label (optional)").props("dense outlined").classes("w-44")
@@ -1829,7 +1888,7 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
             await act(model.motion_test, d, sp, str(mot_label.value or "").strip())
 
     def plan_text():
-        p = model.speed_preview(spd_speed.value or 0, spd_dist.value or None)
+        p = model.speed_preview(spd_speed.value or 0, spd_dist.value or None, record=spd_rec.value or "voltage")
         if "error" in p:
             return f"J{model.joint}: {p['error']}."
         return (f"J{model.joint} at {p['speed_pct']:g} %: {p['v_dps']:.0f}°/s (its limit {p['v_lim_dps']:.0f}); speeds up "
@@ -1840,7 +1899,7 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
     async def on_speed():
         sp, d = float(spd_speed.value or 0), (float(spd_dist.value) if spd_dist.value else None)
         text = plan_text()
-        note = await run.io_bound(model.sweep_note, "speed", sp, d)
+        note = await run.io_bound(model.sweep_note, "speed", sp, d, spd_rec.value or "voltage")
         with ui.dialog() as dlg, ui.card().classes("max-w-xl"):
             ui.label(f"Jog J{model.joint}?").classes("text-lg font-bold")
             ui.label(text + ". Up where there is room (the soft limits and the table), else down; every other joint "
@@ -1852,7 +1911,7 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                 ui.button("Cancel", on_click=lambda: dlg.submit(False)).props("outline")
                 ui.button("Move", on_click=lambda: dlg.submit(True)).props("color=warning")
         if await dlg:
-            await act(model.speed_test, sp, d, str(spd_label.value or "").strip())
+            await act(model.speed_test, sp, d, str(spd_label.value or "").strip(), spd_rec.value or "voltage")
 
     async def on_load():
         if not load_sel.value:
@@ -2014,4 +2073,4 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                         "record": rec_btn, "motion": mot_btn, "speed": spd_btn, "load": load_btn, "clear": clear_btn,
                         "reference": ref_btn},
             "motion_distance": mot_dist, "motion_speed": mot_speed, "speed_speed": spd_speed,
-            "speed_distance": spd_dist, "speed_plan": spd_plan}
+            "speed_distance": spd_dist, "speed_plan": spd_plan, "speed_record": spd_rec}
