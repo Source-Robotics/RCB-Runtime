@@ -76,6 +76,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
   together with the estimate's bandwidth (arm disabled; in the drive's memory until it loses power). Gains tuned with
   another kind than the default are not saved to the robot's configuration, and putting the configuration's gains
   back also puts the default kind back — an enabled arm is disabled for that, and the page says so.
+- The loop tuner's **step tests** (`tools/loop_steps.py`): one control loop at a time. The speed test commands speeds
+  only (no position loop) and records the joint's response to a small speed step at a chosen base speed; the position
+  test commands a small position step with no speed feedforward. Either can sweep one gain over a list of values and
+  stops at the first that rings, overshoots too far or that the motion guard stops; it then puts the gain back and
+  suggests a value. They run in real-time mode with its rate limiter switched off for the test, from their own
+  process.
 - The loop tuner's motion and speed tests check the table first: the arm's lowest point (every link and the gripper,
   from their collision shapes) must stay 20 mm above the plane the arm's base stands on over the test's whole
   sweep, or the test goes the other way, or is refused, before anything moves; the Move dialog shows the result. A

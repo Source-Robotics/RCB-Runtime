@@ -1260,3 +1260,265 @@ class MotionGuard:
         self._done.set()
         if self._thread is not None:
             self._thread.join(1.0)
+
+
+# ---- the loops one at a time: step tests in RTI mode (2026-12-02) ----------------------------------------------------
+# The user, 2026-12-02: "why didn't [we test] the speed loop's stability in raw speed mode, so no position loop involved?
+# ... first tune the raw current loop, then velocity loop and then position loop". A jog runs the drive in POSITION mode
+# (KPP in the loop: J4's 20 Hz oscillation at speed was KPP 94 over its speed loop, invisible in slow jogs). These two
+# tests take one loop at a time through hard RTI with the RATE LIMITER OFF (the user's choice: the PC's commands reach
+# the drives unshaped, a true step; the soft limits, gravity, the first-command check and the 40 ms watchdog still
+# apply; rti_connect() switches it on again):
+#   SPEED     velocity commands: the drive runs its speed loop alone (no position setpoint). The joint ramps to a base
+#             speed (shaped HERE, within STEP_RAMP_SHARE of its <rti_limits>), settles, a true step of +dv, holds, a
+#             step back, holds, ramps to 0; every other joint is commanded 0 (its speed loop holds it).
+#   POSITION  position commands with NO speed feedforward (no generator with the limiter off): a true step of +dq,
+#             held, a step back, held; every other joint holds where it began.
+# The drive records the step at ~1 kHz, triggered by the step itself. Step sizes are capped so the loop's first current
+# kick (KPV x dv, or KPP x dq x KPV) stays under a share of the drive's current limit, with the LARGEST gain a sweep
+# will try: a kick under the motion guard's 200 mA margin is not read as a buzz, a real oscillation (>= 300 mA) is.
+RTI_TICK_S = 0.004
+STEP_RAMP_SHARE = 0.5             # the speed test's own ramps: at most this share of the joint's RTI accel / jerk limits
+SPEED_STEP_SIGNALS = ("velocity_16", "iq", "iq_setpoint")
+SPEED_STEP_DIVIDER = 5            # 1250 Hz: 1024 samples = 0.82 s
+SPEED_STEP_PRETRIGGER = 125       # 0.1 s before the trigger
+SPEED_STEP_TRIGGER_SHARE = 0.6    # the record starts as the speed passes base + this share of dv
+SPEED_SETTLE_S = 0.25             # at the base speed before the step
+SPEED_HOLD_S = 0.3                # at base + dv, then at base again (both inside the record)
+SPEED_REST_S = 0.2                # at rest before and after
+SPEED_STEP_PCT = 10.0             # the step, % of the joint's speed limit (then capped by the kick)
+SPEED_KICK_SHARE = 0.25           # KPV x dv <= this share of the current limit
+POSITION_STEP_SIGNALS = ("position_error", "iq", "velocity_16")
+POSITION_STEP_DIVIDER = 7         # 893 Hz: 1024 samples = 1.15 s (not a multiple of 5)
+POSITION_STEP_PRETRIGGER = 100
+POSITION_HOLD_S = 0.5             # at +dq, then back at the start
+POSITION_REST_S = 0.2             # at the start before the step
+POSITION_STEP_DEG = 0.5           # the step (then capped by the kick)
+POSITION_KICK_SHARE = 0.2         # KPP x dq x KPV <= this share of the current limit
+STEP_DRIFT_DEG = 2.0              # another joint further than this from where it began: the run stops
+STEP_TRAVEL_MARGIN_DEG = 2.0      # the tested joint's whole travel stays this far inside its soft limits
+SPEED_OVERSHOOT_STOP = 50.0       # a sweep ends at a speed step overshooting more than this (%) ...
+POSITION_OVERSHOOT_STOP = 30.0    # ... or at a position step overshooting more than this (%)
+POSITION_WELL_DAMPED = 10.0       # the KPP to use: the highest whose steps overshoot at most this (%) — damping ~0.6
+SWEEP_KEYS = ("KPV", "KIV", "KPP")
+SWEEP_MAX_VALUES = 12
+
+
+def smooth_ramp(v_from, v_to, a_max, j_max, dt=RTI_TICK_S) -> np.ndarray:
+    """Speeds every `dt` from v_from to v_to (both ends included) along a raised cosine whose peak acceleration
+    (pi/2 x dv / T) and peak jerk (pi^2/2 x dv / T^2) stay within a_max / j_max."""
+    dv = abs(float(v_to) - float(v_from))
+    if dv == 0.0:
+        return np.array([float(v_to)])
+    if not (a_max > 0 and j_max > 0):
+        raise ValueError("a ramp needs an acceleration and a jerk limit above 0")
+    duration = max(math.pi * dv / (2.0 * a_max), math.sqrt(math.pi ** 2 * dv / (2.0 * j_max)), dt)
+    n = max(2, int(math.ceil(duration / dt)) + 1)
+    s = np.linspace(0.0, 1.0, n)
+    return float(v_from) + (float(v_to) - float(v_from)) * 0.5 * (1.0 - np.cos(math.pi * s))
+
+
+def speed_step_profile(v_base, dv, a_max, j_max, dt=RTI_TICK_S) -> dict:
+    """The speed test's command for the tested joint (deg/s, along the way it goes; the caller signs it), one value per
+    RTI tick: rest, a smooth ramp to v_base (0: the step starts from rest), settle, a TRUE step to v_base + dv, hold, a
+    true step back to v_base, hold, a smooth ramp to 0, rest. a_max / j_max (deg/s^2, deg/s^3) bound the ramps only.
+    -> {"v", "t_step" (the step's time from the start, s), "travel_deg", "seconds", "v_base", "dv"}."""
+    if not (v_base >= 0.0 and dv > 0.0):
+        raise ValueError("a speed step needs a base speed of 0 or more and a step above 0")
+    rest = np.zeros(int(round(SPEED_REST_S / dt)))
+    up = smooth_ramp(0.0, v_base, a_max, j_max, dt) if v_base > 0 else np.zeros(0)
+    settle = np.full(int(round(SPEED_SETTLE_S / dt)), float(v_base))
+    high = np.full(int(round(SPEED_HOLD_S / dt)), float(v_base + dv))
+    back = np.full(int(round(SPEED_HOLD_S / dt)), float(v_base))
+    down = smooth_ramp(v_base, 0.0, a_max, j_max, dt) if v_base > 0 else np.zeros(0)
+    v = np.concatenate([rest, up, settle, high, back, down, rest])
+    return {"v": v, "t_step": (rest.size + up.size + settle.size) * dt, "travel_deg": float(np.sum(v) * dt),
+            "seconds": v.size * dt, "v_base": float(v_base), "dv": float(dv)}
+
+
+def position_step_profile(dq, dt=RTI_TICK_S) -> dict:
+    """The position test's command for the tested joint, deg from where it began, one value per tick: rest, a TRUE step
+    to +dq held, a true step back held. -> {"q", "t_step", "seconds", "dq"}."""
+    if not float(dq) != 0.0:
+        raise ValueError("a position step needs a size")
+    rest = np.zeros(int(round(POSITION_REST_S / dt)))
+    hold = np.full(int(round(POSITION_HOLD_S / dt)), float(dq))
+    back = np.zeros(int(round(POSITION_HOLD_S / dt)))
+    q = np.concatenate([rest, hold, back])
+    return {"q": q, "t_step": rest.size * dt, "seconds": q.size * dt, "dq": float(dq)}
+
+
+def speed_step_cap(kpv_max, ilim_ma, deg_per_tick, share=SPEED_KICK_SHARE) -> float:
+    """The largest speed step (joint deg/s) whose first current kick — KPV x dv, dv in motor ticks/s — stays under
+    `share` of the current limit at the largest KPV a sweep will try."""
+    return float(share) * float(ilim_ma) / float(kpv_max) * float(deg_per_tick)
+
+
+def position_step_cap(kpp_max, kpv_max, ilim_ma, deg_per_tick, share=POSITION_KICK_SHARE) -> float:
+    """The largest position step (joint deg) whose first current kick — KPP x dq x KPV, dq in motor ticks — stays
+    under `share` of the current limit at the largest KPP and KPV a sweep will try."""
+    return float(share) * float(ilim_ma) / (float(kpp_max) * float(kpv_max)) * float(deg_per_tick)
+
+
+def parse_sweep(text) -> tuple:
+    """"KEY=a,b,c" or "KEY=start:stop:factor" (each value the last x factor, up to stop) -> (KEY, [values]). KEY one of
+    SWEEP_KEYS; values above 0, at most SWEEP_MAX_VALUES. ValueError with what is wrong."""
+    if "=" not in str(text):
+        raise ValueError(f"a sweep is KEY=a,b,c or KEY=start:stop:factor (KEY: {', '.join(SWEEP_KEYS)})")
+    key, spec = (s.strip() for s in str(text).split("=", 1))
+    key = key.upper()
+    if key not in SWEEP_KEYS:
+        raise ValueError(f"the sweep's gain is one of {', '.join(SWEEP_KEYS)}, not {key!r}")
+    try:
+        if ":" in spec:
+            a, b, f = (float(x) for x in spec.split(":"))
+            if not (a > 0 and b >= a and 1.01 <= f <= 3.0):
+                raise ValueError
+            values = [a]
+            while values[-1] * f <= b * (1 + 1e-9) and len(values) <= SWEEP_MAX_VALUES:
+                values.append(values[-1] * f)
+        else:
+            values = [float(x) for x in spec.split(",") if x.strip()]
+    except ValueError:
+        raise ValueError(f"{text!r}: KEY=a,b,c or KEY=start:stop:factor (start <= stop, factor 1.01-3)") from None
+    if not values or any(not (v > 0 and math.isfinite(v)) for v in values) or len(values) > SWEEP_MAX_VALUES:
+        raise ValueError(f"{text!r}: 1 to {SWEEP_MAX_VALUES} values, each above 0")
+    return key, values
+
+
+def step_trigger(level_deg, deg_per_tick, motor_sign, velocity16=False) -> tuple:
+    """A step test's trigger on the drive's own signal: ("rising" / "falling", level) as it passes `level_deg` (joint
+    deg or deg/s, along the way the joint goes) — in motor ticks, or ticks/s / 16 for velocity_16."""
+    raw = abs(float(level_deg)) / float(deg_per_tick) / (16.0 if velocity16 else 1.0)
+    raw = max(1, int(round(raw)))
+    return ("rising", raw) if motor_sign > 0 else ("falling", -raw)
+
+
+def run_rti_profile(rti, kind, joint, q0_rad, cmd, abort, check=None, sleep=time.sleep, clock=time.perf_counter,
+                    dt=RTI_TICK_S, check_every=25) -> str:
+    """Stream one step test's commands through an RTIClient whose control is CLAIMED, one every `dt`, paced on `clock`
+    (no drift; a late tick is not made up). `kind` "speed": `cmd` is the tested joint's speed per tick (rad/s, signed),
+    every other joint 0; "position": `cmd` is the tested joint's position per tick (rad), every other joint at
+    q0_rad, no speed feedforward. Every tick `abort()` True -> rti.stop() (the robot brakes to rest within its limits
+    and holds) and "aborted"; every `check_every` ticks `check()` -> a reason (str) -> rti.stop() and that reason.
+    Drains the state stream every tick. -> "done", "aborted" or the check's reason."""
+    j = int(joint) - 1
+    q0 = [float(x) for x in q0_rad]
+    out = [0.0] * len(q0) if kind == "speed" else list(q0)
+    t_next = clock()
+    for k, c in enumerate(cmd):
+        if abort():
+            rti.stop()
+            return "aborted"
+        if check is not None and k % int(check_every) == 0:
+            why = check()
+            if why:
+                rti.stop()
+                return str(why)
+        out[j] = float(c)
+        if kind == "speed":
+            rti.send_joint_velocity(out)
+        else:
+            rti.send_joint_position(out)
+        with contextlib.suppress(Exception):
+            rti.read_state()
+        t_next += dt
+        wait = t_next - clock()
+        if wait > 0:
+            sleep(wait)
+        else:
+            t_next = clock()
+    return "done"
+
+
+def _segment_step(t, y, t_on, t_end, pre_s=0.1) -> dict:
+    sel = (t >= t_on - pre_s) & (t <= t_end)
+    if int(sel.sum()) < 30:
+        return {"error": "the step is not inside the record"}
+    return step_metrics(t[sel], y[sel], t_step=t_on)
+
+
+def speed_step_metrics(t, speed_dps, iq_ma, iq_set_ma, hold_s=SPEED_HOLD_S) -> dict:
+    """A speed step's numbers. The record (seconds from its trigger) holds the step up at its onset — the current
+    SETPOINT's jump (the speed loop's output steps by KPV x dv in one sample; utility/loop_analysis.step_onset) — and the
+    step back `hold_s` later. -> {"up": step_metrics of the speed over the step up, "down": over the step back (rise_ms,
+    overshoot_pct, settle_ms, bandwidth_hz = 0.35 / rise: comparable between runs), "ring_ma" / "band_ma" / "band_hz" /
+    "line_ma": the torque current in BAND_HZ over the second half of the high hold (ring_ma = band and 250 Hz line
+    together, as the edge test), "speed_sd_dps": the speed's sd there, "t_on"} or {"error": why}."""
+    t = np.asarray(t, dtype=np.float64)
+    v, iq, iqs = (np.asarray(x, dtype=np.float64) for x in (speed_dps, iq_ma, iq_set_ma))
+    if t.size < 64:
+        return {"error": "no record"}
+    t_on = step_onset(t, iqs, 0.0)
+    if t_on is None:
+        t_on = step_onset(t, v, 0.0)
+    if t_on is None:
+        return {"error": "no step found in the record (the current setpoint never jumped)"}
+    up = _segment_step(t, v, t_on, t_on + hold_s)
+    down = _segment_step(t, v, t_on + hold_s, t_on + 2.0 * hold_s)
+    dt = float(np.median(np.diff(t)))
+    late = (t >= t_on + 0.5 * hold_s) & (t < t_on + hold_s)
+    levels = band_levels(iq[late], dt) if int(late.sum()) >= 64 else {"band": float("nan"), "band_hz": float("nan"),
+                                                                       "line": float("nan")}
+    out = {"t_on": float(t_on), "up": up, "down": down, "band_ma": levels["band"], "band_hz": levels["band_hz"],
+           "line_ma": levels["line"], "speed_sd_dps": float(np.std(v[late])) if late.any() else float("nan")}
+    out["ring_ma"] = (ring_ma({"iq_band_ma": levels["band"], "iq_line_ma": levels["line"]})
+                      if levels["band"] == levels["band"] else float("nan"))
+    if "error" in up and "error" in down:
+        out["error"] = up["error"]
+    return out
+
+
+def position_step_metrics(t, perr_deg, dq, hold_s=POSITION_HOLD_S) -> dict:
+    """A position step's numbers. The record (seconds from its trigger) holds the step at its onset — the position
+    error's jump to dq (the setpoint steps in one sample) — and the step back `hold_s` later. The joint's position from
+    where it began is the setpoint (dq while held, else 0) minus the error. -> {"up", "down": step_metrics of that
+    position over each step (rise_ms, overshoot_pct, settle_ms, bandwidth_hz), "ring_hz": the main frequency of what is
+    left about the final value over the step up (when it overshoots), "t_on"} or {"error": why}."""
+    t = np.asarray(t, dtype=np.float64)
+    e = np.asarray(perr_deg, dtype=np.float64)
+    dq = float(dq)
+    if t.size < 64 or dq == 0.0:
+        return {"error": "no record"}
+    jump = np.nonzero(np.sign(dq) * e >= 0.5 * abs(dq))[0]
+    if jump.size == 0:
+        return {"error": "no step found in the record (the position error never jumped)"}
+    k = int(jump[0])
+    t_on = float(t[k - 1]) if k > 0 else float(t[0])
+    setpoint = np.where((t > t_on) & (t <= t_on + hold_s), dq, 0.0)
+    y = setpoint - e
+    up = _segment_step(t, y, t_on, t_on + hold_s)
+    down = _segment_step(t, y, t_on + hold_s, t_on + 2.0 * hold_s)
+    ring = float("nan")
+    if "error" not in up and up["overshoot_pct"] >= 3.0:
+        sel = (t > t_on) & (t <= t_on + hold_s)
+        r = y[sel] - up["final"]
+        n = r.size
+        if n >= 32:
+            dt = float(np.median(np.diff(t)))
+            spec = np.abs(np.fft.rfft((r - r.mean()) * np.hanning(n)))
+            freq = np.fft.rfftfreq(n, dt)
+            ok = freq >= 3.0
+            if ok.any():
+                ring = float(freq[ok][int(np.argmax(spec[ok]))])
+    out = {"t_on": t_on, "up": up, "down": down, "ring_hz": ring}
+    if "error" in up and "error" in down:
+        out["error"] = up["error"]
+    return out
+
+
+def step_verdict(kind, m: dict) -> str:
+    """Why a sweep ends at this run ("" = it goes on): its numbers missing; a step overshooting more than the kind's
+    stop share, or still oscillating (step_metrics' oscillating)."""
+    if not m or "error" in m:
+        return f"no numbers ({(m or {}).get('error', 'no record')})"
+    limit = SPEED_OVERSHOOT_STOP if kind == "speed" else POSITION_OVERSHOOT_STOP
+    for name in ("up", "down"):
+        s = m.get(name) or {}
+        if "error" in s:
+            continue
+        if s["overshoot_pct"] > limit:
+            return f"the step {name} overshoots {s['overshoot_pct']:.0f} % (the limit {limit:g} %)"
+        if s.get("oscillating"):
+            return f"the step {name} still oscillates ({s['ripple_pct']:.0f} % of the step)"
+    return ""
