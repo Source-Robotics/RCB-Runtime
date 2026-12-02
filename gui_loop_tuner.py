@@ -1081,13 +1081,16 @@ class TunerModel:
         return lt.JOG_DEFAULTS
 
     def _joint_readers(self, robot, j) -> tuple:
-        """(position deg, speed deg/s) readers of joint j: RTI's shared memory (every tick; the filtered speed), or the
-        robot's answers where there is none (the speed from successive positions)."""
+        """(position deg, speed deg/s, commanded position deg) readers of joint j: RTI's shared memory (every tick; the
+        filtered speed; the commanded position = the jog's target), or the robot's answers where there is none (the
+        speed from successive positions; the commanded position from `get_joints_commanded` when the robot has it, else
+        the measured one)."""
         if self._state_fn is None:
             try:
                 jd = self._shm().joint
-                pos, spd = jd["joint_position"], jd["joint_speed_filtered"]
-                return (lambda: math.degrees(float(pos[j - 1]))), (lambda: math.degrees(float(spd[j - 1])))
+                pos, spd, cmd = jd["joint_position"], jd["joint_speed_filtered"], jd["joint_position_commanded"]
+                return ((lambda: math.degrees(float(pos[j - 1]))), (lambda: math.degrees(float(spd[j - 1]))),
+                        (lambda: math.degrees(float(cmd[j - 1]))))
             except Exception:                                  # noqa: BLE001 — the robot's answers then
                 pass
         last = {"t": None, "q": 0.0, "v": 0.0}
@@ -1102,7 +1105,9 @@ class TunerModel:
         def read_speed():
             read_deg()
             return last["v"]
-        return read_deg, read_speed
+        get_cmd = getattr(robot, "get_joints_commanded", None)
+        read_cmd = (lambda: float(get_cmd()[j - 1])) if get_cmd is not None else read_deg
+        return read_deg, read_speed, read_cmd
 
     def speed_preview(self, speed_pct, distance_deg=None, joint=None) -> dict:
         """The speed test's plan for a joint (the selected one) without moving anything: utility/loop_tuning.speed_plan
@@ -1182,7 +1187,7 @@ class TunerModel:
                 raise Refused(f"J{j}: {e} — move it toward the middle of its range, or ask for less distance.") from None
             divider = lt.speed_divider(plan["move_s"])
             facts = lt.joint_facts(lt.read_joint(robot, j))
-            read_deg, read_speed = self._joint_readers(robot, j)
+            read_deg, read_speed, read_cmd = self._joint_readers(robot, j)
             cmd = self._commanded_speed()
             guard = lt.MotionGuard(self.hold_ref_of(j), lambda: current[j - 1],
                                    stop_fn=lambda: self._guard_client().jog_stop(),
@@ -1197,7 +1202,7 @@ class TunerModel:
                 if self._guard_threads:
                     guard.start()
                 cap = lt.run_speed(robot, j, start[j - 1], direction, sp, plan["go_deg"], plan["ramp_deg"], divider,
-                                   read_deg, read_speed, sleep=self._sleep, clock=self._clock,
+                                   read_deg, read_speed, sleep=self._sleep, clock=self._clock, read_cmd_deg=read_cmd,
                                    abort=lambda: guard.tripped is not None,
                                    on_fail=lambda: self._revert_locked(robot, j) if guard.tripped is not None else None)
             except Exception:

@@ -712,7 +712,8 @@ SPEED_DEFAULT_PCT = 50.0          # the user: 50 % for the first runs
 SPEED_MAX_PCT = 100.0             # the joint's own speed limit (the jog never goes above it)
 SPEED_MAX_DEG = 270.0
 SPEED_CRUISE_S = 0.3              # the cruise the automatic distance leaves (J1 at 50 %: ~125 deg in all)
-SPEED_MIN_CRUISE_S = 0.15         # a distance shorter than both ramps + this much cruise is refused
+SPEED_MIN_CRUISE_S = 0.05         # a distance shorter than both ramps + this much cruise is refused (0.15 until
+                                  # 2026-12-01: J4 / J5 at full speed need a short top to fit their range)
 SPEED_PAUSE_S = 0.5               # at rest between out and back
 SPEED_REST_DPS = 2.0              # at rest: the (filtered) speed under this ...
 SPEED_REST_S = 0.15               # ... for this long
@@ -721,6 +722,7 @@ SPEED_PLATEAU = 0.8               # the cruise: the samples at this share of the
 SPEED_ALIVE_S = 0.2               # jog_alive this often (the robot stops a jog 0.6 s after the last one)
 SPEED_MARGIN_DEG = 2.0            # room kept from the soft limits
 SPEED_POLL_S = 0.005              # the jog loop's pace (the stop is sent within about this of its point)
+SPEED_CAUGHT_UP_DEG = 1.0         # at rest also means the joint within this of the jog's target (a lagging joint)
 JOG_DEFAULTS = (0.55, 3.0, True)  # (ramp time s, jerk factor, S-curve): system.xml <jog_defaults> as shipped
 
 
@@ -767,12 +769,17 @@ def speed_divider(move_s, margin_s=1.5) -> int:
 
 
 def run_speed(robot, joint, start_deg, direction, speed_pct, go_deg, back_deg, divider, read_deg, read_speed_dps,
-              sleep=time.sleep, abort=None, on_fail=None, clock=time.monotonic, leg_timeout_s=10.0) -> dict:
+              sleep=time.sleep, abort=None, on_fail=None, clock=time.monotonic, leg_timeout_s=10.0,
+              read_cmd_deg=None) -> dict:
     """The joint's drive records SPEED_SIGNALS from now while it jogs at `speed_pct` % in `direction` until it is
     `go_deg` from `start_deg` (jog_stop: the braking runs the rest), comes to rest, pauses, then jogs back until it is
     `back_deg` (the braking distance) short of the start and comes to rest; the robot must be in JOG. `read_deg()` /
-    `read_speed_dps()`: the joint's position / speed now. jog_alive every SPEED_ALIVE_S all along — the pause included
-    — and right before each jog (a stalled test stops the jog 0.6 s later). `abort()` (the motion guard has tripped) is asked all along: True -> GuardStop. Whatever fails:
+    `read_speed_dps()`: the joint's position / speed now; `read_cmd_deg()`: the jog's TARGET (the commanded position) —
+    the legs are judged by it (2026-12-01 on the arm: J1 capped by the voltage lagged its target; judged by the measured
+    position, jog_stop came late and the joint ran ~48 deg past the plan, catching the target up), and at rest means the
+    joint also within SPEED_CAUGHT_UP_DEG of it. None: the measured position for both (no commanded one known).
+    jog_alive every SPEED_ALIVE_S all along — the pause included — and right before each jog (a stalled test stops the
+    jog 0.6 s later). `abort()` (the motion guard has tripped) is asked all along: True -> GuardStop. Whatever fails:
     jog_stop, `on_fail()`, and only then the capture is let end. -> the capture as get_drive_capture returns it."""
     robot.start_drive_capture(int(joint), SPEED_SIGNALS, divider=int(divider), trigger="now", pretrigger=0,
                               timeout=2.0)
@@ -786,12 +793,14 @@ def run_speed(robot, joint, start_deg, direction, speed_pct, go_deg, back_deg, d
             robot.jog_alive()
             alive[0] = clock()
 
+    target = read_cmd_deg if read_cmd_deg is not None else read_deg
+
     def leg(sign, arrived):
         alive[0] = -math.inf                         # a fresh jog_alive right before the jog (the dead-man's clock)
         check()
         robot.jog(int(joint), int(sign), float(speed_pct))
         t_end = clock() + leg_timeout_s
-        while not arrived(float(read_deg())):
+        while not arrived(float(target())):
             check()
             if clock() > t_end:
                 raise RuntimeError(f"J{joint} did not get there within {leg_timeout_s:g} s (a limit, a jog refused?)")
@@ -800,7 +809,8 @@ def run_speed(robot, joint, start_deg, direction, speed_pct, go_deg, back_deg, d
         t_end, since = clock() + 5.0, None
         while True:
             check()
-            if abs(float(read_speed_dps())) < SPEED_REST_DPS:
+            if (abs(float(read_speed_dps())) < SPEED_REST_DPS
+                    and abs(float(target()) - float(read_deg())) <= SPEED_CAUGHT_UP_DEG):
                 since = clock() if since is None else since
                 if clock() - since >= SPEED_REST_S:
                     return
