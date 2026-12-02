@@ -79,7 +79,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - The loop tuner's **step tests** (`tools/loop_steps.py`): one control loop at a time. The speed test commands speeds
   only (no position loop) and records the joint's response to a small speed step at a chosen base speed; the position
   test commands a small position step with no speed feedforward. Either can sweep one gain over a list of values and
-  stops at the first that rings, overshoots too far or that the motion guard stops; it then puts the gain back and
+  stops at the first that rings, overshoots too far (a position sweep: and more than the value before) or that the
+  motion guard stops; it then puts the gain back and
   suggests a value. They run in real-time mode with its rate limiter switched off for the test, from their own
   process.
 - The loop tuner's motion and speed tests check the table first: the arm's lowest point (every link and the gripper,

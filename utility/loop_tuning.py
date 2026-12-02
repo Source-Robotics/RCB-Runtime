@@ -1589,18 +1589,27 @@ def position_step_metrics(t, perr_deg, dq, hold_s=POSITION_HOLD_S) -> dict:
     dq = float(dq)
     if t.size < 64 or dq == 0.0:
         return {"error": "no record"}
-    pre = t < -0.02
-    trail = float(np.median(e[pre])) if int(pre.sum()) >= 8 else 0.0
+    # the step and the step back: ONE-SAMPLE jumps of +-dq in the error (2026-12-02 on the arm: on a ramp the record
+    # can start in the ramp-up, where the error's own transient passes any level; and RTI's packets land +-4 ms
+    # around the nominal hold, so the step back is found, not assumed)
+    d = np.sign(dq) * np.diff(e)
+    k_up = int(np.argmax(d))
+    if not d[k_up] >= 0.5 * abs(dq):
+        return {"error": "no step found in the record (the position error never jumped by half the step)"}
+    t_on = float(t[k_up])
+    later = np.arange(d.size) > k_up + int(0.2 * hold_s / max(float(np.median(np.diff(t))), 1e-9))
+    k_back = int(np.argmin(np.where(later, d, np.inf))) if later.any() else -1
+    t_back = float(t[k_back]) if k_back >= 0 and d[k_back] <= -0.5 * abs(dq) else t_on + hold_s
+    before = (t > t_on - 0.06) & (t <= t_on)
+    trail = float(np.median(e[before])) if int(before.sum()) >= 5 else 0.0
     e = e - trail
-    jump = np.nonzero(np.sign(dq) * e >= 0.5 * abs(dq))[0]
-    if jump.size == 0:
-        return {"error": "no step found in the record (the position error never jumped)"}
-    k = int(jump[0])
-    t_on = float(t[k - 1]) if k > 0 else float(t[0])
-    setpoint = np.where((t > t_on) & (t <= t_on + hold_s), dq, 0.0)
+    setpoint = np.where((t > t_on) & (t <= t_back), dq, 0.0)
     y = setpoint - e
-    up = _segment_step(t, y, t_on, t_on + hold_s)
-    down = _segment_step(t, y, t_on + hold_s, t_on + 2.0 * hold_s)
+    up = _segment_step(t, y, t_on, t_back, pre_s=0.05)
+    down = _segment_step(t, y, t_back, t_back + hold_s, pre_s=0.05)
+    for st in (up, down):                 # judged by the raw response (see step_overshoot); the fit only for reference
+        if "fit" in st:
+            st["fit_info"] = st.pop("fit")
     ring = float("nan")
     if "error" not in up and up["overshoot_pct"] >= 3.0:
         sel = (t > t_on) & (t <= t_on + hold_s)
@@ -1613,7 +1622,7 @@ def position_step_metrics(t, perr_deg, dq, hold_s=POSITION_HOLD_S) -> dict:
             ok = freq >= 3.0
             if ok.any():
                 ring = float(freq[ok][int(np.argmax(spec[ok]))])
-    out = {"t_on": t_on, "up": up, "down": down, "ring_hz": ring, "trail_deg": trail}
+    out = {"t_on": t_on, "t_back": t_back, "up": up, "down": down, "ring_hz": ring, "trail_deg": trail}
     if "error" in up and "error" in down:
         out["error"] = up["error"]
     return out
@@ -1621,7 +1630,8 @@ def position_step_metrics(t, perr_deg, dq, hold_s=POSITION_HOLD_S) -> dict:
 
 def step_overshoot(s: dict) -> float:
     """A step's overshoot, %: its second-order fit's (the motors' ripple does not move it) when there is one, else the
-    raw peak's (step_metrics)."""
+    raw peak's (step_metrics) — a POSITION step has no fit (its "fit_info" is for reference: the position is smooth,
+    and a position loop over a speed PI is third-order, which a second-order fit misreads)."""
     fit = s.get("fit") or {}
     return float(fit["overshoot_pct"]) if fit and "error" not in fit else float(s["overshoot_pct"])
 
@@ -1657,6 +1667,25 @@ def sweep_verdict(kind, ms) -> str:
                     f"{st.get('ripple_rms', math.inf) / max(st.get('noise_rms', 0.0), 1e-12):.1f} x the ripple before "
                     "it)" if len(steps) == 1 else f"the steps {name} still oscillate ({len(osc)} of {len(steps)})")
     return ""
+
+
+def sweep_overshoot(ms) -> float:
+    """One value's overshoot over all its steps: the median of each way's (step_overshoot), the larger of the two."""
+    ways = []
+    for name in ("up", "down"):
+        vals = [step_overshoot(m[name]) for m in ms if m and "error" not in m and m.get(name)
+                and "error" not in m[name]]
+        if vals:
+            ways.append(float(np.median(vals)))
+    return max(ways) if ways else float("nan")
+
+
+def position_keeps_going(why, over, prev) -> bool:
+    """A position sweep's overshoot verdict is let pass while the overshoot is not RISING (2026-12-02: J4's overshoot
+    is high at very low KPP too — the speed loop's integral acts as an integral on position — falls, then rises as KPP
+    nears the speed loop): `why` an overshoot verdict, `over` this value's sweep_overshoot, `prev` the last value's
+    (None: the first). Every other verdict ends the sweep."""
+    return "overshoot" in str(why) and (prev is None or not over > prev)
 
 
 def step_verdict(kind, m: dict) -> str:

@@ -88,7 +88,9 @@ SPEED_RECORDS = ("voltage", "ripple")
 EDGE_SIGNALS, EDGE_UNITS = ("ring_current",), ("mA",)      # an edge test's row has no plot of its own
 # The step tests (2026-12-02): one loop at a time in RTI mode (utility/loop_tuning "the loops one at a time").
 SSTEP_SHOWN, SSTEP_UNITS = ("speed_joint", "iq", "iq_setpoint"), ("deg/s", "mA", "mA")
-PSTEP_SHOWN, PSTEP_UNITS = ("position_rel", "iq", "speed_joint"), ("deg", "mA", "deg/s")
+PSTEP_SHOWN, PSTEP_UNITS = ("position_error_joint", "iq", "speed_joint"), ("deg", "mA", "deg/s")
+# (until 2026-12-02 19:10 a position step's record kept the rebuilt position, "position_rel", with the nominal step-back
+# time baked in: it could not be analysed again; such records still load)
 STEP_KINDS = ("speed", "position")
 STEP_MAX_LEVEL_PCT = 60.0       # the speed test's base speed: at most this share of the joint's speed limit
 STEP_SWEEP_RANGE = (0.1, lt.EDGE_FACTOR_LIMIT)   # a sweep's values: this many times the gain in force (a typing slip)
@@ -231,7 +233,7 @@ def step_note(m: dict) -> str:
         if "error" in st or not st:
             parts.append(f"{name}: {st.get('error', '-')}")
         else:
-            fit = st.get("fit") or {}
+            fit = st.get("fit") or st.get("fit_info") or {}
             parts.append(f"{name}: " + (f"fit {fit['bandwidth_hz']:.0f} Hz, damping {fit['zeta']:.2f} ("
                                         f"{fit['overshoot_pct']:.0f} % overshoot) · " if fit and "error" not in fit
                                         else "") +
@@ -2022,7 +2024,7 @@ class TunerModel:
                      + " …")
             runs: list = []
             ended, guard_stop, changed, rti, connected = "", "", False, None, False
-            base_ring, edge_value, value = None, None, None
+            base_ring, edge_value, value, prev_over = None, None, None, None
             try:
                 guard.baseline()
                 if self._guard_threads:
@@ -2061,6 +2063,11 @@ class TunerModel:
                         break
                     m_val = [r["step"] for r in runs if r.get("value") == value and r.get("step")]
                     why = lt.sweep_verdict(kind, m_val)
+                    if kind == "position":
+                        over_now = lt.sweep_overshoot(m_val)
+                        if why and lt.position_keeps_going(why, over_now, prev_over):
+                            why = ""
+                        prev_over = over_now if over_now == over_now else prev_over
                     if kind == "speed":
                         rings = [float(m["ring_ma"]) for m in m_val
                                  if m.get("ring_ma") is not None and m["ring_ma"] == m["ring_ma"]]
@@ -2194,10 +2201,7 @@ class TunerModel:
         else:
             perr = ch[0] * dpt * motor
             m = lt.position_step_metrics(t, perr, plan["dq"])
-            t_on = m.get("t_on", 0.0) if "error" not in m else 0.0
-            rel = (np.where((t > t_on) & (t <= t_on + lt.POSITION_HOLD_S), plan["dq"], 0.0) - perr
-                   + (m.get("trail_deg", 0.0) if "error" not in m else 0.0))
-            ys, shown, units = (rel, ch[1], ch[2] * dpt * motor), PSTEP_SHOWN, PSTEP_UNITS
+            ys, shown, units = (perr, ch[1], ch[2] * dpt * motor), PSTEP_SHOWN, PSTEP_UNITS
         out["step"] = m
         tag = "sstep" if kind == "speed" else "pstep"
         named = "" if plan["key"] is None or value is None else f" {plan['key']} {value:.4g}"
@@ -2205,6 +2209,7 @@ class TunerModel:
         row = {"state": "done" if not stopped else "stopped", "leg": leg, "step": m, "dv": plan.get("dv"),
                "v_base": plan.get("v_base"), "dq": plan.get("dq"), "stopped": stopped,
                "t_on": m.get("t_on", 0.0) if "error" not in m else 0.0,
+               "t_back": m.get("t_back") if "error" not in m else None,
                "trail_deg": m.get("trail_deg", 0.0) if "error" not in m else 0.0}
         folder = lt.save_record(self.out_root, j, {**cap, "channels": list(ys), "signals": list(shown),
                                                    "units": list(units)}, lab, kind=tag,
@@ -2225,12 +2230,7 @@ class TunerModel:
         def worst_over(ms):
             """The median overshoot of each way's steps, the larger of the two (2026-12-02: one noisy fit must not
             decide)."""
-            ways = []
-            for name in ("up", "down"):
-                vals = [lt.step_overshoot(m[name]) for m in ms if m and m.get(name) and "error" not in m[name]]
-                if vals:
-                    ways.append(float(np.median(vals)))
-            return max(ways) if ways else float("nan")
+            return lt.sweep_overshoot(ms)
 
         def bw(ms):
             vals = [lt.step_bandwidth(s) for m in ms for s in (m.get("up") or {}, m.get("down") or {})
@@ -2347,9 +2347,13 @@ class TunerModel:
                 shown, units, kind = SSTEP_SHOWN, SSTEP_UNITS, "sstep"
             else:
                 t_on0 = float(row.get("t_on") or 0.0)
+                t_back0 = float(row.get("t_back") or t_on0 + lt.POSITION_HOLD_S)
                 dq = float(row.get("dq") or 0.0)
-                perr = (np.where((rec["t"] > t_on0) & (rec["t"] <= t_on0 + lt.POSITION_HOLD_S), dq, 0.0) - a
-                        + float(row.get("trail_deg") or 0.0))
+                if (rec.get("signals") or [""])[0] == "position_rel":       # an older record: the rebuilt position
+                    perr = (np.where((rec["t"] > t_on0) & (rec["t"] <= t_back0), dq, 0.0) - a
+                            + float(row.get("trail_deg") or 0.0))
+                else:
+                    perr = a
                 row["step"] = lt.position_step_metrics(rec["t"], perr, dq) if dq else {"error": "no step size"}
                 shown, units, kind = PSTEP_SHOWN, PSTEP_UNITS, "pstep"
             t_on = float(row["step"].get("t_on", 0.0)) if "error" not in row["step"] else 0.0
