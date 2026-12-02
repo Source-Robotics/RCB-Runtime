@@ -231,8 +231,12 @@ def step_note(m: dict) -> str:
         if "error" in st or not st:
             parts.append(f"{name}: {st.get('error', '-')}")
         else:
-            parts.append(f"{name}: rise {st['rise_ms']:.1f} ms (~{st['bandwidth_hz']:.0f} Hz), overshoot "
-                         f"{st['overshoot_pct']:.0f} %, settled {st['settle_ms']:.0f} ms")
+            fit = st.get("fit") or {}
+            parts.append(f"{name}: " + (f"fit {fit['bandwidth_hz']:.0f} Hz, damping {fit['zeta']:.2f} ("
+                                        f"{fit['overshoot_pct']:.0f} % overshoot) · " if fit and "error" not in fit
+                                        else "") +
+                         f"raw rise {st['rise_ms']:.1f} ms, overshoot {st['overshoot_pct']:.0f} %, settled "
+                         f"{st['settle_ms']:.0f} ms")
     if m.get("ring_ma") == m.get("ring_ma") and m.get("ring_ma") is not None:
         parts.append(f"Iq {lt.BAND_HZ[0]:.0f}-{lt.BAND_HZ[1]:.0f} Hz {m['ring_ma']:.1f} mA (largest at "
                      f"{m.get('band_hz', float('nan')):.0f} Hz)")
@@ -2196,13 +2200,13 @@ class TunerModel:
             per.setdefault(r.get("value"), []).append(r.get("step") or {})
 
         def worst_over(ms):
-            vals = [s["overshoot_pct"] for m in ms for s in (m.get("up") or {}, m.get("down") or {})
+            vals = [lt.step_overshoot(s) for m in ms for s in (m.get("up") or {}, m.get("down") or {})
                     if s and "error" not in s]
             return max(vals) if vals else float("nan")
 
         def bw(ms):
-            vals = [s["bandwidth_hz"] for m in ms for s in (m.get("up") or {}, m.get("down") or {})
-                    if s and "error" not in s and s["bandwidth_hz"] == s["bandwidth_hz"]]
+            vals = [lt.step_bandwidth(s) for m in ms for s in (m.get("up") or {}, m.get("down") or {})
+                    if s and "error" not in s and lt.step_bandwidth(s) == lt.step_bandwidth(s)]
             return float(np.median(vals)) if vals else float("nan")
 
         lines = []

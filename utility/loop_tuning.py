@@ -1302,6 +1302,8 @@ POSITION_OVERSHOOT_STOP = 30.0    # ... or at a position step overshooting more 
 POSITION_WELL_DAMPED = 10.0       # the KPP to use: the highest whose steps overshoot at most this (%) — damping ~0.6
 SWEEP_KEYS = ("KPV", "KIV", "KPP")
 SWEEP_MAX_VALUES = 12
+STEP_RIPPLE_GROWTH = 2.0          # "still oscillates": the ripple after the step this many times the ripple before it
+STEP_FIT_WINDOW_S = (0.03, 0.15)  # the second-order fit: from this long before the step's onset to this long after it
 
 
 def smooth_ramp(v_from, v_to, a_max, j_max, dt=RTI_TICK_S) -> np.ndarray:
@@ -1431,11 +1433,71 @@ def run_rti_profile(rti, kind, joint, q0_rad, cmd, abort, check=None, sleep=time
     return "done"
 
 
+def second_order_step(t, t0, wn, zeta) -> np.ndarray:
+    """The unit step response of a second-order system (natural frequency wn rad/s, damping 0 < zeta < 1) starting at
+    t0; 0 before it."""
+    x = np.maximum(np.asarray(t, dtype=np.float64) - t0, 0.0)
+    rz = math.sqrt(1.0 - zeta * zeta)
+    out = 1.0 - np.exp(-zeta * wn * x) / rz * np.sin(wn * rz * x + math.acos(zeta))
+    return np.where(x > 0.0, out, 0.0)
+
+
+def fit_step(t, y, t_on, window=STEP_FIT_WINDOW_S) -> dict:
+    """A second-order step fitted to `y` around a step at `t_on` (seconds): base + size x second_order_step(t0, wn,
+    zeta), least squares with a robust (soft L1) loss so that a steady ripple on top — the motors' own, at their
+    electrical frequency and its harmonics — counts as noise. -> {"wn_hz", "zeta", "t0" (s), "overshoot_pct" (what
+    zeta means: 100 exp(-pi zeta / sqrt(1 - zeta^2))), "bandwidth_hz" (the second order's -3 dB), "rms" (what the fit
+    leaves), "size"} or {"error": why}. zeta is bounded to 0.05-0.99: a fit at 0.99 means no overshoot."""
+    from scipy.optimize import least_squares
+    t = np.asarray(t, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    sel = (t >= t_on - window[0]) & (t <= t_on + window[1])
+    if int(sel.sum()) < 40:
+        return {"error": "too few samples around the step"}
+    ts, ys = t[sel], y[sel]
+    pre = ts < t_on
+    post = ts > t_on + 0.6 * window[1]
+    if int(pre.sum()) < 5 or int(post.sum()) < 5:
+        return {"error": "the step is not inside the record"}
+    b0 = float(np.mean(ys[pre]))
+    g0 = float(np.mean(ys[post])) - b0
+    if g0 == 0.0:
+        return {"error": "no step"}
+
+    def resid(p):
+        b, g, t0, wn, z = p
+        return b + g * second_order_step(ts, t0, wn, z) - ys
+
+    scale = max(float(np.std(ys[pre])), abs(g0) * 0.01, 1e-9)
+    best = None
+    for wn0 in (2 * math.pi * 10, 2 * math.pi * 30, 2 * math.pi * 80):
+        for z0 in (0.3, 0.7):
+            try:
+                r = least_squares(resid, [b0, g0, t_on, wn0, z0], loss="soft_l1", f_scale=scale,
+                                  bounds=([-np.inf, -np.inf, t_on - window[0], 2 * math.pi * 1.0, 0.05],
+                                          [np.inf, np.inf, t_on + 0.6 * window[1], 2 * math.pi * 400.0, 0.99]))
+            except ValueError:
+                continue
+            if best is None or r.cost < best.cost:
+                best = r
+    if best is None:
+        return {"error": "the fit did not converge"}
+    b, g, t0, wn, z = (float(x) for x in best.x)
+    bw = wn * math.sqrt(1 - 2 * z * z + math.sqrt(4 * z ** 4 - 4 * z * z + 2)) / (2 * math.pi)
+    return {"wn_hz": wn / (2 * math.pi), "zeta": z, "t0": t0, "size": g, "bandwidth_hz": bw,
+            "overshoot_pct": 100.0 * math.exp(-math.pi * z / math.sqrt(1.0 - z * z)),
+            "rms": float(np.sqrt(np.mean(resid(best.x) ** 2)))}
+
+
 def _segment_step(t, y, t_on, t_end, pre_s=0.1) -> dict:
     sel = (t >= t_on - pre_s) & (t <= t_end)
     if int(sel.sum()) < 30:
         return {"error": "the step is not inside the record"}
-    return step_metrics(t[sel], y[sel], t_step=t_on)
+    out = step_metrics(t[sel], y[sel], t_step=t_on)
+    if "error" not in out:
+        out["fit"] = fit_step(t[sel], y[sel], t_on, (min(STEP_FIT_WINDOW_S[0], pre_s), min(STEP_FIT_WINDOW_S[1],
+                                                                                            t_end - t_on)))
+    return out
 
 
 def speed_step_metrics(t, speed_dps, iq_ma, iq_set_ma, hold_s=SPEED_HOLD_S) -> dict:
@@ -1507,9 +1569,24 @@ def position_step_metrics(t, perr_deg, dq, hold_s=POSITION_HOLD_S) -> dict:
     return out
 
 
+def step_overshoot(s: dict) -> float:
+    """A step's overshoot, %: its second-order fit's (the motors' ripple does not move it) when there is one, else the
+    raw peak's (step_metrics)."""
+    fit = s.get("fit") or {}
+    return float(fit["overshoot_pct"]) if fit and "error" not in fit else float(s["overshoot_pct"])
+
+
+def step_bandwidth(s: dict) -> float:
+    """A step's bandwidth, Hz: its second-order fit's when there is one, else 0.35 / the rise time."""
+    fit = s.get("fit") or {}
+    return float(fit["bandwidth_hz"]) if fit and "error" not in fit else float(s["bandwidth_hz"])
+
+
 def step_verdict(kind, m: dict) -> str:
     """Why a sweep ends at this run ("" = it goes on): its numbers missing; a step overshooting more than the kind's
-    stop share, or still oscillating (step_metrics' oscillating)."""
+    stop share (step_overshoot: the fit's); or still oscillating — step_metrics' oscillating (the ripple after the step
+    over 10 % of it) AND that ripple over STEP_RIPPLE_GROWTH x the ripple before the step (on the arm, 2026-12-02: the
+    motors' own speed ripple, 2-6 deg/s sd, is there before and after every speed step and is no loop's oscillation)."""
     if not m or "error" in m:
         return f"no numbers ({(m or {}).get('error', 'no record')})"
     limit = SPEED_OVERSHOOT_STOP if kind == "speed" else POSITION_OVERSHOOT_STOP
@@ -1517,8 +1594,10 @@ def step_verdict(kind, m: dict) -> str:
         s = m.get(name) or {}
         if "error" in s:
             continue
-        if s["overshoot_pct"] > limit:
-            return f"the step {name} overshoots {s['overshoot_pct']:.0f} % (the limit {limit:g} %)"
-        if s.get("oscillating"):
-            return f"the step {name} still oscillates ({s['ripple_pct']:.0f} % of the step)"
+        over = step_overshoot(s)
+        if over > limit:
+            return f"the step {name} overshoots {over:.0f} % (the limit {limit:g} %)"
+        if s.get("oscillating") and s.get("ripple_rms", math.inf) > STEP_RIPPLE_GROWTH * s.get("noise_rms", 0.0):
+            return (f"the step {name} still oscillates ({s['ripple_pct']:.0f} % of the step, "
+                    f"{s.get('ripple_rms', math.inf) / max(s.get('noise_rms', 0.0), 1e-12):.1f} x the ripple before it)")
     return ""
