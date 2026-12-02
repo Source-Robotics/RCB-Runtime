@@ -977,7 +977,14 @@ GUARD_TICK_S = 0.004
 GUARD_AVG_SAMPLES = 25                 # 100 ms at 4 ms
 GUARD_WINDOW_S = 0.3                   # the window judged
 GUARD_STEP_S = 0.1                     # judged this often
-GUARD_MARGIN_MA = 100.0                # a buzz: over HOLD_FACTOR x the joint's quiet level AND this far above it
+GUARD_MARGIN_MA = 200.0                # a buzz: over HOLD_FACTOR x the joint's quiet level AND this far above it
+# 200 mA since 2026-12-02 (was 100; the user's OK): CLEAN fast wrist moves read 104-161 mA (J4 at 75 %, 331 deg/s, 6 and
+# 10 V: the hard braking, the 250 Hz setpoint ripple and a ~2 Hz load swing as the wrist turns) and stopped every test,
+# while every REAL oscillation caught so far read >= 300 mA (J4 KPV 0.06: 312; J1's faster current loops: 337-549; J5
+# KPV 0.05: 331 in EXEC, 756 in its record; J5's hold at 350 Hz: 390). The measure stays the 100 ms average: a local
+# quadratic fit follows a fast stop better but drops what LOOKS like 10-20 Hz at 4 ms sampling — J5's real ~270 Hz buzz
+# looks like 20 Hz (a 60 ms fit kept 41 % of it) — and J4's fast moves carry real ~20 Hz content anyway: amplitude,
+# not frequency, tells them apart. The hold's limit at rest (HOLD_MARGIN_MA, 40 mA) is unchanged.
 GUARD_ESCALATE_S = 0.5                 # still buzzing this long after the stop -> the arm is disabled
 # A CONTACT stops a test too (2026-12-02, after J2's speed test hit the table): the MOVING joint's external torque
 # (the momentum observer's estimate, RTI's tcp['torque_external']) minus its value at rest just before the move, over

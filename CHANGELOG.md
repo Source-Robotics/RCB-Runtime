@@ -57,6 +57,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
   and ends where it began; the motion guard stops the jog on a buzz. It can instead record the joint's speed, torque
   current and position error at about 1 kHz from the moment the jog reaches its cruise ("Record: ripple"), with the
   ripple's size and frequency, to tell a real vibration from a measuring artifact.
+- The loop tuner's motion guard counts a buzz in motion from 200 mA above the joint's quiet hold (was 100 mA): fast
+  wrist moves stopped every test at 104-161 mA, while every real oscillation seen so far was 300 mA or more. At rest
+  the limit is unchanged.
 - The loop tuner's motion and speed tests check the table first: the arm's lowest point (every link and the gripper,
   from their collision shapes) must stay 20 mm above the plane the arm's base stands on over the test's whole
   sweep, or the test goes the other way, or is refused, before anything moves; the Move dialog shows the result. A

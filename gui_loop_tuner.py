@@ -1423,12 +1423,25 @@ class TunerModel:
                     self._read_locked(robot, j)
                 note = (f"STOPPED by the motion guard: {guard.what()} — the XML's gains are back"
                         + (f"; the arm was DISABLED (the {guard.kind} went on)" if guard.disabled else ""))
-                self._add_run("speed", j, label or "speed test", SPEED_SHOWN, SPEED_UNITS, None, None,
-                              row={**row0, "state": "stopped", "stopped_by": guard.kind}, note=note)
+                kept = None
+                if record == "ripple":                         # the drive's record ended inside run_speed: keep it
+                    with contextlib.suppress(Exception):       # (2026-12-02: J4 tripped the guard at 75 %; what
+                        c2 = robot.get_drive_capture()         # tripped it is what the record shows)
+                        if c2.get("state") == "done":
+                            kept = self._ripple_run(j, c2, np.asarray(c2["time_s"], dtype=np.float64),
+                                                    [np.asarray(c, dtype=np.float64) for c in c2["channels"]], dpt,
+                                                    sign, gear, plan, {**row0, "state": "stopped",
+                                                                       "stopped_by": guard.kind}, label, sp, facts,
+                                                    note=note)
+                if kept is None:
+                    self._add_run("speed", j, label or "speed test", SPEED_SHOWN, SPEED_UNITS, None, None,
+                                  row={**row0, "state": "stopped", "stopped_by": guard.kind}, note=note)
                 self.say(f"J{j}: THE SPEED TEST WAS STOPPED — {guard.what()}. The XML's gains are back"
                          + (f"; the arm was DISABLED because the {guard.kind} went on" if guard.disabled else "")
                          + (". LOOK AT THE ARM: did it touch something?" if guard.kind == "contact" else "")
-                         + ". The joint is where the jog braked: move it back yourself.", "negative")
+                         + ". The joint is where the jog braked: move it back yourself."
+                         + (f" Its ripple record up to the stop is kept — {ripple_note(kept['row']['ripple'])}"
+                            if kept is not None else ""), "negative")
                 return None
             if cap is None or cap.get("state") != "done":
                 self.say(f"J{j}: the speed test's recording ended as {(cap or {}).get('state')!r} — no data (the joint "
@@ -1454,17 +1467,22 @@ class TunerModel:
                      "warning" if ("error" in m or capped) else "positive")
             return run
 
-    def _ripple_run(self, j, cap, t, ch, dpt, sign, gear, plan, row0, label, sp, facts) -> dict:
-        """A finished ripple record as a run of kind "ripple" (saved as <UTC>_J<n>_ripple)."""
+    def _ripple_run(self, j, cap, t, ch, dpt, sign, gear, plan, row0, label, sp, facts, note="") -> dict:
+        """A finished ripple record as a run of kind "ripple" (saved as <UTC>_J<n>_ripple). `note` given (a test the
+        guard stopped): the run carries it and row0's state, and says nothing itself (the caller does)."""
         speed, iq, perr = ch[0] * dpt * sign, ch[1], ch[2] * dpt
         m = lt.ripple_metrics(t, speed, iq, perr, plan["v_dps"], gear)
         label = label or f"ripple {sp:g} %"
-        row = {**row0, "label": label, "state": "done", "ripple": m, "gear": gear, "lost": cap.get("lost", 0)}
+        row = {**row0, "label": label, "state": row0.get("state", "done"), "ripple": m, "gear": gear,
+               "lost": cap.get("lost", 0)}
         folder = lt.save_record(self.out_root, j, {**cap, "channels": [speed, iq, perr], "signals": list(RIPPLE_SHOWN),
                                                    "units": list(RIPPLE_UNITS)}, label, kind="ripple",
                                 extra={"row": {k: v for k, v in row.items() if k != "ripple"}, "resolution_deg": dpt})
         run = self._add_run("ripple", j, label, RIPPLE_SHOWN, RIPPLE_UNITS, t * 1e3, (speed, iq, perr), row=row,
-                            note=(f"{cap['lost']} samples lost" if cap.get("lost") else ""), folder=folder)
+                            note=(note + (f" · {cap['lost']} samples lost" if cap.get("lost") else "")).strip(" ·")
+                            if note else (f"{cap['lost']} samples lost" if cap.get("lost") else ""), folder=folder)
+        if note:
+            return run
         self.say(f"J{j}: ripple record {sp:g} % ({plan['v_dps']:.0f}°/s asked, {facts['bandwidth_hz']:.0f} Hz current "
                  f"loop, KPV {facts['kpv']:.4g}) — {ripple_note(m)}", "warning" if "error" in m else "positive")
         return run
