@@ -1421,7 +1421,8 @@ def run_rti_profile(rti, kind, joint, q0_rad, cmd, abort, check=None, sleep=time
     (no drift; a late tick is not made up). `kind` "speed": `cmd` is the tested joint's speed per tick (rad/s, signed),
     every other joint 0; "position": `cmd` is the tested joint's position per tick (rad), every other joint at
     q0_rad, no speed feedforward. Every tick `abort()` True -> rti.stop() (the robot brakes to rest within its limits
-    and holds) and "aborted"; every `check_every` ticks `check()` -> a reason (str) -> rti.stop() and that reason.
+    and holds) and "aborted"; every `check_every` ticks `check(k)` (k: the command's index) -> a reason (str) ->
+    rti.stop() and that reason.
     Drains the state stream every tick. -> "done", "aborted" or the check's reason."""
     j = int(joint) - 1
     q0 = [float(x) for x in q0_rad]
@@ -1432,7 +1433,7 @@ def run_rti_profile(rti, kind, joint, q0_rad, cmd, abort, check=None, sleep=time
             rti.stop()
             return "aborted"
         if check is not None and k % int(check_every) == 0:
-            why = check()
+            why = check(k)
             if why:
                 rti.stop()
                 return str(why)

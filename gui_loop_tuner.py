@@ -2154,13 +2154,22 @@ class TunerModel:
         else:
             cmd = [q0[j - 1] + math.radians(leg * q) for q in prof["q"]]
 
-        def check():
+        kpp_run = float(value) if plan["key"] == "KPP" and value is not None else float(plan["kpp_in_force"] or 0.0)
+        lag_deg = (plan.get("v_base") or 0.0) / kpp_run if kpp_run > 0 else 0.0
+
+        def check(k=0):
+            """Every other joint where it began (STEP_DRIFT_DEG); position: the tested joint near where it is COMMANDED
+            at tick k (2026-12-02: on a ramp it travels by design) — the trailing v / KPP, the step and STEP_DRIFT_DEG
+            allowed."""
             now = self._positions_deg(robot)
             for i, (a, b) in enumerate(zip(now, start)):
                 if i != j - 1 and abs(a - b) > lt.STEP_DRIFT_DEG:
                     return f"J{i + 1} moved {a - b:+.1f}° from where it began (more than {lt.STEP_DRIFT_DEG:g}°)"
-            if kind == "position" and abs(now[j - 1] - start[j - 1]) > abs(plan["dq"]) + lt.STEP_DRIFT_DEG:
-                return f"J{j} went {now[j - 1] - start[j - 1]:+.1f}° — further than its step"
+            if kind == "position":
+                want = math.degrees(cmd[min(int(k), len(cmd) - 1)])
+                off = now[j - 1] - want
+                if abs(off) > lag_deg + abs(plan["dq"]) + lt.STEP_DRIFT_DEG:
+                    return f"J{j} is {off:+.1f}° from where it is commanded — more than its step and trailing allow"
             return None
 
         rti.claim()
