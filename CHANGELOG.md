@@ -55,6 +55,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
   while its drive records its speed and the voltages it applies — where the voltage limit caps the joint's speed. It
   shows its plan (speed, ramps, distance) before asking to move, uses the robot's jog settings without changing them,
   and ends where it began; the motion guard stops the jog on a buzz.
+- The loop tuner's motion and speed tests check the table first: the arm's lowest point (every link and the gripper,
+  from their collision shapes) must stay 20 mm above the plane the arm's base stands on over the test's whole
+  sweep, or the test goes the other way, or is refused, before anything moves; the Move dialog shows the result. A
+  contact stops a test too: the moving joint's external torque over twice its `<collision_torque_nm>`. After a stop,
+  the joint's gains go back at once and its voltage limit once it is at rest. Only the tuner's tests are checked:
+  jogs and programs are not.
 - The loop tuner's **motion test**: with the arm enabled and homed, the chosen joint moves a set distance and back
   (it asks first) while its drive records the position error, the torque current and the speed at the joint; the run
   shows the tracking error while moving, the error and the settling after each stop, and the torque current's noise,

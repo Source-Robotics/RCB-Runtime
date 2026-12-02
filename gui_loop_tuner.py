@@ -49,6 +49,7 @@ HOLD_REF_MAX_MA = 20.0          # a joint's quiet-hold reference is never taken 
 HOLD_WINDOW_S = 0.3             # the watcher's window
 SETTLE_AFTER_CHANGE_S = 0.5     # after the robot's state or mode changed, the watcher waits this long before it judges
 SHM_RETRY_S = 10.0              # a failed attach to RTI's shared memory is tried again after this long
+VLIM_REST_WAIT_S = 5.0          # a guard's revert sends the voltage limit once the joint rests, at most this long after
 NOT_WATCHED = ("THE HOLD IS NOT WATCHED here (no access to RTI's shared memory): listen to the joint, and put the "
                "gains back yourself if it buzzes")
 REST_MODES = ("IDLE", "ACTIVE_ERROR")      # the modes in which a joint is commanded still (a disabled arm is in one)
@@ -309,11 +310,12 @@ def hold_plot_options(history, reference) -> dict:
 class TunerModel:
     """The tuner's state and actions, without a page (see the module text). One per process: every page shows it.
     Every use of the RobotClient is under `lock`; an action marks `busy` while it runs (a second one is refused).
-    For tests: `robot` (a stand-in client), `current` (the motor-current array), `state_fn() -> (state, mode)`."""
+    For tests: `robot` (a stand-in client), `current` (the motor-current array), `state_fn() -> (state, mode)`,
+    `external` (the external-torque array), `table_fn(poses) -> (clearance m, index, link)` (the table check)."""
 
     def __init__(self, xml_cfg, joint_num=6, out_root=None, robot=None, shared=None, current=None, state_fn=None,
                  sleep=time.sleep, clock=time.monotonic, host="127.0.0.1", port=29000, watcher=True, guard_robot=None,
-                 guard_threads=True, commanded=None, freedrive_fn=None):
+                 guard_threads=True, commanded=None, freedrive_fn=None, external=None, table_fn=None):
         self.xml_cfg, self.joint_num = xml_cfg, int(joint_num)
         self.out_root = out_root or os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp_data", "joint_tune")
         self.host, self.port = host, int(port)
@@ -329,6 +331,9 @@ class TunerModel:
         self._freedrive_fn = freedrive_fn      # -> gravity compensation is on (shared memory when None)
         self._settle_until = -1e9              # the watcher does not judge before this (just after a mode change)
         self._shared, self._current, self._state_fn = shared, current, state_fn
+        self._external = external              # the joints' external torque, Nm (shared memory when None)
+        self._table_fn = table_fn              # the table check (utility/table_check on the real arm when None)
+        self._table_model = None               # utility/table_check's model, built at the first test
         self._sleep, self._clock = sleep, clock
         self.joint = 1
         self.params: dict = {}                 # the selected joint's drive parameters as last read
@@ -409,6 +414,66 @@ class TunerModel:
                 self.hold_error = self.hold_error or f"{type(e).__name__}: {e}"
                 return None
         return self._current
+
+    def _external_torque(self):
+        """The joints' external torque, Nm (RTI's tcp['torque_external']: the momentum observer's estimate), or None
+        where there is none (another computer)."""
+        if self._external is None:
+            try:
+                self._external = self._shm().tcp["torque_external"]
+            except Exception as e:                             # noqa: BLE001 — the test is refused; the page says so
+                self.hold_error = self.hold_error or f"{type(e).__name__}: {e}"
+                return None
+        return self._external
+
+    def _contact_watch(self, j, what) -> tuple:
+        """(the external-torque array, joint j's contact limit in Nm = CONTACT_FACTOR x its <collision_torque_nm>) for
+        a test's motion guard; Refused when either is missing — no test moves without it."""
+        ext = self._external_torque()
+        if ext is None:
+            raise Refused(f"{NOT_WATCHED}: the {what} needs its contact watch (the external torque) — run the tuner "
+                          "on the robot.")
+        try:
+            limit = lt.CONTACT_FACTOR * float(self.xml_cfg["collision_torque_nm"][j - 1])
+        except (KeyError, IndexError, TypeError, ValueError):
+            limit = float("nan")
+        if not limit > 0:
+            raise Refused(f"The robot XML gives J{j} no <collision_torque_nm>: the {what}'s contact watch needs it.")
+        return ext, limit
+
+    def _table_clearance(self, poses) -> tuple:
+        """(the arm's lowest point above the table over `poses` (deg), m; the pose's index; the link) — utility/
+        table_check with the robot and the active gripper of config/system.xml (the model built again when the gripper
+        changes). Refused when it cannot be built: no test moves without the table check."""
+        if self._table_fn is not None:
+            return self._table_fn(poses)
+        from utility import table_check as tc
+        try:
+            import config.xml_parser as xp
+            from project_paths import ROBOTS_DIR, SYSTEM_XML
+            gripper = xp.load_system_config(SYSTEM_XML, ROBOTS_DIR).get("active_gripper")
+            if self._table_model is None or self._table_model["gripper"] != gripper:
+                self._table_model = tc.load_model()
+            return tc.sweep_clearance(self._table_model, poses)
+        except Exception as e:                                 # noqa: BLE001 — refused, with the reason
+            raise Refused(f"The table check cannot run ({type(e).__name__}: {e}) — no test moves without it.") from None
+
+    def _table_way(self, j, start, ways, what) -> tuple:
+        """The first of `ways` [(sign, the pose at the far end), ...] whose sweep (joint j from start to that end and
+        back, utility/table_check.joint_sweep) keeps the arm CLEARANCE_M above the table. -> (sign, end pose, clearance
+        m, link); Refused naming each way's lowest point when none does."""
+        from utility import table_check as tc
+        said = []
+        for sign, end in ways:
+            poses = tc.joint_sweep(start, j, start[j - 1], end[j - 1])
+            clr, i, link = self._table_clearance(poses)
+            if clr >= tc.CLEARANCE_M:
+                return sign, end, clr, link
+            said.append(f"{'up' if sign > 0 else 'down'}: the {link} {clr * 1e3:.0f} mm above it at J{j} "
+                        f"{poses[i][j - 1]:.1f}°")
+        raise Refused(f"J{j}: the {what} would bring the arm too near the table ({'; '.join(said)}; it must keep "
+                      f"{tc.CLEARANCE_M * 1e3:.0f} mm) — start from a pose with more room below the arm, or ask for "
+                      "less distance.")
 
     def _commanded_speed(self):
         """The joints' commanded speeds (RTI's shared memory), or None where there is none (a net's stand-in)."""
@@ -738,10 +803,35 @@ class TunerModel:
                 self._release(robot)
             return result
 
-    def _revert_locked(self, robot, joint) -> None:
+    def _revert_locked(self, robot, joint, read_speed=None) -> None:
         """The XML's gains to a joint (the caller holds the lock) — its speed estimate in the same command, so a fast
-        current loop never meets an estimate it was not tuned with (RTI sends the estimate first; any state)."""
-        robot.set_pid_gains(joint, **self.xml_of(joint))
+        current loop never meets an estimate it was not tuned with (RTI sends the estimate first; any state).
+        `read_speed()` (deg/s) given = the joint may still be MOVING (a guard stopped a test): every gain at once, the
+        voltage limit only once it is at rest (2026-12-01: J2's revert cut its limit from 22 to 6 V while it braked into
+        the table — at speed the voltage is also what brakes it) or the arm is disabled, at most VLIM_REST_WAIT_S on."""
+        gains = self.xml_of(joint)
+        if read_speed is None or "vlim" not in gains:
+            robot.set_pid_gains(joint, **gains)
+            return
+        robot.set_pid_gains(joint, **{k: v for k, v in gains.items() if k != "vlim"})
+        t_end, since, how = self._clock() + VLIM_REST_WAIT_S, None, "still moving"
+        while self._clock() < t_end:
+            if self.state()[0] == "DISABLED":
+                how = "disabled"
+                break
+            with contextlib.suppress(Exception):
+                if abs(float(read_speed())) < lt.SPEED_REST_DPS:
+                    since = self._clock() if since is None else since
+                    if self._clock() - since >= lt.SPEED_REST_S:
+                        how = "at rest"
+                        break
+                else:
+                    since = None
+            self._sleep(0.01)
+        robot.set_pid_gains(joint, vlim=gains["vlim"])
+        if how == "still moving":
+            self.say(f"J{joint} was still moving {VLIM_REST_WAIT_S:g} s after the stop: its voltage limit went back to "
+                     f"the XML's {gains['vlim'] / 1000.0:g} V all the same.", "warning")
 
     def back_to_xml(self, joint=None) -> None:
         """The XML's gains back on a joint (the selected one by default)."""
@@ -987,27 +1077,38 @@ class TunerModel:
             current = self._motor_current()
             if current is None:
                 raise Refused(f"{NOT_WATCHED}: the motion test needs its guard — run the tuner on the robot.")
+            ext, ext_limit = self._contact_watch(j, "motion test")
             start = [float(x) for x in robot.get_joints()]
-            target = lt.motion_target(start, j, d, lo, hi)
+            ways = []
+            for s in (1.0, -1.0):
+                with contextlib.suppress(ValueError):
+                    ways.append((s, lt.motion_target(start, j, d, lo, hi, signs=(s,))))
+            if not ways:
+                lt.motion_target(start, j, d, lo, hi)          # raises the soft limits' reason
+            _sign, target, _clr, _link = self._table_way(j, start, ways, f"{d:g}° motion test")
             divider = lt.motion_divider(d, v_dps, a_dps2, j_dps3=j_dps3)
             facts = lt.joint_facts(lt.read_joint(robot, j))
+            read_speed = self._joint_readers(robot, j)[1]
             cmd = self._commanded_speed()
             guard = lt.MotionGuard(self.hold_ref_of(j), lambda: current[j - 1],
                                    stop_fn=lambda: self._guard_client().stop(wait=False),
                                    disable_fn=lambda: self._guard_client().disable(wait=False),
                                    sleep=self._sleep, clock=self._clock,
-                                   still_fn=(None if cmd is None else (lambda: abs(float(cmd[j - 1])) < 1e-6)))
+                                   still_fn=(None if cmd is None else (lambda: abs(float(cmd[j - 1])) < 1e-6)),
+                                   ext_fn=lambda: ext[j - 1], ext_limit=ext_limit)
             self._guard = guard
             entered, cap = False, None
             try:
                 if mode != "EXEC":
                     robot.enter_exec_mode(wait=True)
                     entered = True
+                guard.baseline()                               # the external torque at rest, before the move
                 if self._guard_threads:
                     guard.start()
                 cap = lt.run_motion(robot, j, start, target, sp, divider, sleep=self._sleep, clock=self._clock,
                                     abort=lambda: guard.tripped is not None,
-                                    on_fail=lambda: self._revert_locked(robot, j) if guard.tripped is not None else None)
+                                    on_fail=lambda: (self._revert_locked(robot, j, read_speed)
+                                                     if guard.tripped is not None else None))
             except Exception:
                 if guard.tripped is None:
                     raise
@@ -1021,16 +1122,16 @@ class TunerModel:
             if guard.tripped is not None:
                 with contextlib.suppress(Exception):
                     self._read_locked(robot, j)
-                note = (f"STOPPED by the motion guard: {guard.tripped:.0f} mA of buzz (its limit {guard.tripped_limit:.0f}) — "
-                        "the XML's gains are back" + ("; the arm was DISABLED (it went on buzzing)" if guard.disabled
-                                                      else ""))
+                note = (f"STOPPED by the motion guard: {guard.what()} — the XML's gains are back"
+                        + (f"; the arm was DISABLED (the {guard.kind} went on)" if guard.disabled else ""))
                 self._add_run("motion", j, label or "motion test", MOTION_SHOWN, MOTION_UNITS, None, None,
                               row={"state": "stopped", "kp": facts["kpiq"], "ki": facts["kiiq"], "kpv": facts["kpv"],
-                                   "bandwidth_hz": facts["bandwidth_hz"], "speed_pll_hz": facts.get("speed_pll_hz")},
+                                   "bandwidth_hz": facts["bandwidth_hz"], "speed_pll_hz": facts.get("speed_pll_hz"),
+                                   "stopped_by": guard.kind},
                               note=note)
-                self.say(f"J{j}: THE MOTION TEST WAS STOPPED — J{j} buzzed ({guard.tripped:.0f} mA, the limit "
-                         f"{guard.tripped_limit:.0f}). The XML's gains are back"
-                         + ("; the arm was DISABLED because the buzz went on" if guard.disabled else "") + ".",
+                self.say(f"J{j}: THE MOTION TEST WAS STOPPED — {guard.what()}. The XML's gains are back"
+                         + (f"; the arm was DISABLED because the {guard.kind} went on" if guard.disabled else "")
+                         + (". LOOK AT THE ARM: did it touch something?" if guard.kind == "contact" else "."),
                          "negative")
                 return None
             if cap is None or cap.get("state") != "done":
@@ -1132,11 +1233,75 @@ class TunerModel:
         return {**plan, "joint": j, "speed_pct": sp, "v_lim_dps": v_lim, "jog_ramp_s": ramp, "jog_jerk_factor": jf,
                 "jog_scurve": scurve}
 
+    def _speed_way(self, j, start, plan, lo, hi) -> tuple:
+        """The speed test's direction from `start`: up where its soft limits leave room (less SPEED_MARGIN_DEG), else
+        down, and only a way whose sweep keeps the arm clear of the table (_table_way). -> (direction, clearance m,
+        link); Refused with the soft limits' or the table's reason."""
+        ways = []
+        for s in (1, -1):
+            with contextlib.suppress(ValueError):
+                d = lt.speed_direction(start[j - 1], plan["total_deg"], lo, hi, signs=(s,))
+                end = list(start)
+                end[j - 1] = start[j - 1] + d * plan["total_deg"]
+                ways.append((d, end))
+        if not ways:
+            try:
+                lt.speed_direction(start[j - 1], plan["total_deg"], lo, hi)
+            except ValueError as e:
+                raise Refused(f"J{j}: {e} — move it toward the middle of its range, or ask for less distance.") from None
+        d, _end, clr, link = self._table_way(j, start, ways, f"{plan['total_deg']:.0f}° speed test")
+        return d, clr, link
+
+    def sweep_note(self, kind, speed_pct=None, distance_deg=None) -> str:
+        """For the page's Move dialog: how far above the table the arm stays over the test's sweep from where it is now
+        ("speed": speed_pct + distance_deg as speed_test takes them; "motion": distance_deg) — or why it would be
+        refused. Never raises; moves nothing."""
+        from utility import table_check as tc
+        j = self.joint
+        try:
+            with self.lock:
+                start = [float(x) for x in self._client().get_joints()]
+            lo = math.degrees(float(self.xml_cfg["software_joint_limit_negative"][j - 1]))
+            hi = math.degrees(float(self.xml_cfg["software_joint_limit_positive"][j - 1]))
+            if kind == "speed":
+                plan = self.speed_preview(speed_pct, distance_deg)
+                if "error" in plan:
+                    return f"J{j}: {plan['error']}."
+                d, clr, link = self._speed_way(j, start, plan, lo, hi)
+                way = "up" if d > 0 else "down"
+            else:
+                ways = []
+                for s in (1.0, -1.0):
+                    with contextlib.suppress(ValueError):
+                        ways.append((s, lt.motion_target(start, j, float(distance_deg), lo, hi, signs=(s,))))
+                if not ways:
+                    return f"J{j}: no room for {float(distance_deg):g}° either way inside its soft limits."
+                d, _end, clr, link = self._table_way(j, start, ways, f"{float(distance_deg):g}° motion test")
+                way = "+" if d > 0 else "-"
+        except Refused as e:
+            return f"REFUSED: {e}"
+        except Exception as e:                                 # noqa: BLE001 — the dialog says it; the test checks again
+            return f"The table check could not run here ({type(e).__name__}: {e}); the test checks again before it moves."
+        return (f"Table check: J{j} goes {way} first; the arm's lowest point over the whole sweep is {clr * 1e3:.0f} mm "
+                f"above the table (the {link}; at least {tc.CLEARANCE_M * 1e3:.0f} mm is kept). Anything else on the "
+                "table is NOT checked.")
+
     def _back_to_start(self, robot, j, start) -> None:
         """A jog ends within a few tenths of a degree of where it began: put the joint back EXACTLY, slowly (EXEC at 10
-        %), when it is more than 0.2 deg off."""
+        %), when it is more than 0.2 deg off — unless the move's path would come too near the table (then it says so
+        and leaves the joint where it is)."""
+        from utility import table_check as tc
         q = [float(x) for x in robot.get_joints()]
         if abs(q[j - 1] - start[j - 1]) <= 0.2:
+            return
+        try:
+            clr, _i, link = self._table_clearance(tc.line_sweep(q, start))
+        except Refused as e:
+            self.say(f"J{j} is {q[j - 1] - start[j - 1]:+.1f}° off its start: NOT moved back ({e}).", "warning")
+            return
+        if clr < tc.CLEARANCE_M:
+            self.say(f"J{j} is {q[j - 1] - start[j - 1]:+.1f}° off its start; the move back would bring the {link} to "
+                     f"{clr * 1e3:.0f} mm above the table: NOT moved — move it yourself.", "warning")
             return
         robot.enter_exec_mode(wait=True)
         try:
@@ -1180,11 +1345,9 @@ class TunerModel:
             current = self._motor_current()
             if current is None:
                 raise Refused(f"{NOT_WATCHED}: the speed test needs its guard — run the tuner on the robot.")
+            ext, ext_limit = self._contact_watch(j, "speed test")
             start = [float(x) for x in robot.get_joints()]
-            try:
-                direction = lt.speed_direction(start[j - 1], plan["total_deg"], lo, hi)
-            except ValueError as e:
-                raise Refused(f"J{j}: {e} — move it toward the middle of its range, or ask for less distance.") from None
+            direction, _clr, _link = self._speed_way(j, start, plan, lo, hi)
             divider = lt.speed_divider(plan["move_s"])
             facts = lt.joint_facts(lt.read_joint(robot, j))
             read_deg, read_speed, read_cmd = self._joint_readers(robot, j)
@@ -1193,18 +1356,21 @@ class TunerModel:
                                    stop_fn=lambda: self._guard_client().jog_stop(),
                                    disable_fn=lambda: self._guard_client().disable(wait=False),
                                    sleep=self._sleep, clock=self._clock,
-                                   still_fn=(None if cmd is None else (lambda: abs(float(cmd[j - 1])) < 1e-6)))
+                                   still_fn=(None if cmd is None else (lambda: abs(float(cmd[j - 1])) < 1e-6)),
+                                   ext_fn=lambda: ext[j - 1], ext_limit=ext_limit)
             self._guard = guard
             entered, cap = False, None
             try:
                 robot.enter_jog_mode(wait=True)
                 entered = True
+                guard.baseline()                               # the external torque at rest, before the jog
                 if self._guard_threads:
                     guard.start()
                 cap = lt.run_speed(robot, j, start[j - 1], direction, sp, plan["go_deg"], plan["ramp_deg"], divider,
                                    read_deg, read_speed, sleep=self._sleep, clock=self._clock, read_cmd_deg=read_cmd,
                                    abort=lambda: guard.tripped is not None,
-                                   on_fail=lambda: self._revert_locked(robot, j) if guard.tripped is not None else None)
+                                   on_fail=lambda: (self._revert_locked(robot, j, read_speed)
+                                                    if guard.tripped is not None else None))
             except Exception:
                 if guard.tripped is None:
                     raise
@@ -1226,14 +1392,13 @@ class TunerModel:
             if guard.tripped is not None:
                 with contextlib.suppress(Exception):
                     self._read_locked(robot, j)
-                note = (f"STOPPED by the motion guard: {guard.tripped:.0f} mA of buzz (its limit {guard.tripped_limit:.0f}) — "
-                        "the XML's gains are back" + ("; the arm was DISABLED (it went on buzzing)" if guard.disabled
-                                                      else ""))
+                note = (f"STOPPED by the motion guard: {guard.what()} — the XML's gains are back"
+                        + (f"; the arm was DISABLED (the {guard.kind} went on)" if guard.disabled else ""))
                 self._add_run("speed", j, label or "speed test", SPEED_SHOWN, SPEED_UNITS, None, None,
-                              row={**row0, "state": "stopped"}, note=note)
-                self.say(f"J{j}: THE SPEED TEST WAS STOPPED — J{j} buzzed ({guard.tripped:.0f} mA, the limit "
-                         f"{guard.tripped_limit:.0f}). The XML's gains are back"
-                         + ("; the arm was DISABLED because the buzz went on" if guard.disabled else "")
+                              row={**row0, "state": "stopped", "stopped_by": guard.kind}, note=note)
+                self.say(f"J{j}: THE SPEED TEST WAS STOPPED — {guard.what()}. The XML's gains are back"
+                         + (f"; the arm was DISABLED because the {guard.kind} went on" if guard.disabled else "")
+                         + (". LOOK AT THE ARM: did it touch something?" if guard.kind == "contact" else "")
                          + ". The joint is where the jog braked: move it back yourself.", "negative")
                 return None
             if cap is None or cap.get("state") != "done":
@@ -1648,12 +1813,14 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
 
     async def on_motion():
         d, sp = float(mot_dist.value or 0), float(mot_speed.value or 0)
+        note = await run.io_bound(model.sweep_note, "motion", None, d)
         with ui.dialog() as dlg, ui.card().classes("max-w-xl"):
             ui.label(f"Move J{model.joint}?").classes("text-lg font-bold")
-            ui.label(f"J{model.joint} moves {d:g}° (the other way when a soft limit is near) and back at {sp:g} % "
-                     "speed (the planner's scale: acceleration at its square), with the gains in force. Every other "
-                     "joint holds.").classes(
+            ui.label(f"J{model.joint} moves {d:g}° (the other way when a soft limit or the table is near) and back at "
+                     f"{sp:g} % speed (the planner's scale: acceleration at its square), with the gains in force. "
+                     "Every other joint holds.").classes(
                 "text-sm")
+            ui.label(note).classes("text-sm" + (" text-red-700 font-semibold" if note.startswith("REFUSED") else ""))
             ui.label("Is the arm's path clear? Keep a hand near the E-stop.").classes("text-sm font-semibold")
             with ui.row().classes("gap-2 justify-end w-full mt-2"):
                 ui.button("Cancel", on_click=lambda: dlg.submit(False)).props("outline")
@@ -1673,10 +1840,12 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
     async def on_speed():
         sp, d = float(spd_speed.value or 0), (float(spd_dist.value) if spd_dist.value else None)
         text = plan_text()
+        note = await run.io_bound(model.sweep_note, "speed", sp, d)
         with ui.dialog() as dlg, ui.card().classes("max-w-xl"):
             ui.label(f"Jog J{model.joint}?").classes("text-lg font-bold")
-            ui.label(text + ". Up where there is room, else down; every other joint holds; it ends where it "
-                     "began.").classes("text-sm")
+            ui.label(text + ". Up where there is room (the soft limits and the table), else down; every other joint "
+                     "holds; it ends where it began.").classes("text-sm")
+            ui.label(note).classes("text-sm" + (" text-red-700 font-semibold" if note.startswith("REFUSED") else ""))
             ui.label("Is the arm's path clear for that whole distance? Keep a hand near the E-stop.").classes(
                 "text-sm font-semibold")
             with ui.row().classes("gap-2 justify-end w-full mt-2"):

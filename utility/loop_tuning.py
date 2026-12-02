@@ -636,12 +636,13 @@ def motion_divider(distance_deg, v_dps, a_dps2, margin_s=1.2, j_dps3=None) -> in
     return max(1, min(64, int(math.ceil(window / (1024 * LOOP_S)))))
 
 
-def motion_target(start_deg, joint, distance_deg, soft_min_deg, soft_max_deg, margin_deg=MOTION_LIMIT_MARGIN_DEG):
+def motion_target(start_deg, joint, distance_deg, soft_min_deg, soft_max_deg, margin_deg=MOTION_LIMIT_MARGIN_DEG,
+                  signs=(1.0, -1.0)):
     """The joint angles to move to: `joint` + distance, or - distance when + would come within margin_deg of its
-    soft limit; every other joint where it is. ValueError when neither way fits."""
+    soft limit; every other joint where it is. `signs`: the ways tried, in order. ValueError when none fits."""
     q = [float(x) for x in start_deg]
     i, d = int(joint) - 1, abs(float(distance_deg))
-    for sign in (1.0, -1.0):
+    for sign in signs:
         a = q[i] + sign * d
         if soft_min_deg + margin_deg <= a <= soft_max_deg - margin_deg:
             out = list(q)
@@ -751,15 +752,17 @@ def speed_plan(v_dps, a_dps2, jerk_factor=3.0, scurve=True, distance_deg=None) -
             "move_s": 2.0 * t_r + cruise, "v_dps": v, "a_dps2": float(a_dps2)}
 
 
-def speed_direction(start_deg, total_deg, soft_min_deg, soft_max_deg, margin_deg=SPEED_MARGIN_DEG) -> int:
+def speed_direction(start_deg, total_deg, soft_min_deg, soft_max_deg, margin_deg=SPEED_MARGIN_DEG, signs=(1, -1)) -> int:
     """+1 when the joint has room for `total_deg` up (inside its soft limits less the margin), else -1 down; ValueError
-    when neither."""
-    if start_deg + total_deg <= soft_max_deg - margin_deg:
-        return 1
-    if start_deg - total_deg >= soft_min_deg + margin_deg:
-        return -1
-    raise ValueError(f"no room for {total_deg:.0f} deg either way from {start_deg:.1f} deg (soft limits "
-                     f"{soft_min_deg:.0f} / {soft_max_deg:.0f}, {margin_deg:g} deg kept)")
+    when neither. `signs`: the ways tried, in order."""
+    for sign in signs:
+        if sign > 0 and start_deg + total_deg <= soft_max_deg - margin_deg:
+            return 1
+        if sign < 0 and start_deg - total_deg >= soft_min_deg + margin_deg:
+            return -1
+    raise ValueError(f"no room for {total_deg:.0f} deg {'either way' if len(signs) > 1 else ('up' if signs[0] > 0 else 'down')} "
+                     f"from {start_deg:.1f} deg (soft limits {soft_min_deg:.0f} / {soft_max_deg:.0f}, {margin_deg:g} deg "
+                     "kept)")
 
 
 def speed_divider(move_s, margin_s=1.5) -> int:
@@ -907,6 +910,15 @@ GUARD_WINDOW_S = 0.3                   # the window judged
 GUARD_STEP_S = 0.1                     # judged this often
 GUARD_MARGIN_MA = 100.0                # a buzz: over HOLD_FACTOR x the joint's quiet level AND this far above it
 GUARD_ESCALATE_S = 0.5                 # still buzzing this long after the stop -> the arm is disabled
+# A CONTACT stops a test too (2026-12-02, after J2's speed test hit the table): the MOVING joint's external torque
+# (the momentum observer's estimate, RTI's tcp['torque_external']) minus its value at rest just before the move, over
+# CONTACT_FACTOR x the joint's <collision_torque_nm>, for CONTACT_SUSTAIN samples in a row. 2 x (the user): the safety
+# monitor's own CONTACT / COLLISION warnings fired on every clean fast J2 run (braking: J2 up to 5.5 Nm, 1.2 x its
+# 4.47 Nm threshold; J1's lag incident 1.9 x), the crash reached 12.1 Nm (2.7 x). Still over the limit
+# GUARD_ESCALATE_S after the stop (pushing on whatever it hit) -> the arm is disabled, as for a buzz.
+CONTACT_FACTOR = 2.0
+CONTACT_SUSTAIN = 3                    # samples (12 ms at 4 ms): one noisy sample is not a contact
+CONTACT_BASE_SAMPLES = 25              # the baseline: the mean over 100 ms at rest before the move
 
 
 def buzz_rms(samples, k=GUARD_AVG_SAMPLES) -> float:
@@ -925,56 +937,101 @@ def motion_buzz(rms, ref) -> bool:
 
 
 class MotionGuard:
-    """Watches one joint's motor current while a test moves the arm (see above). `read_fn()` -> the current now, mA;
-    `stop_fn()` stops the motion (a second client's stop: open to every client while the test's own connection waits
-    for its move); `disable_fn()` disables the arm; `still_fn()` -> the joint is commanded still now (its commanded
-    speed 0: a window still all through is judged by the hold's limit — a hum while holding, as J5's 44 mA with KPV
-    0.05; None: always the motion limit). poll() samples for one step and judges; start() runs it on a thread until
-    close(). `tripped`: the buzz's rms that tripped it (None while quiet); `tripped_limit`: the limit it passed."""
+    """Watches one joint's motor current while a test moves the arm (see above) — and, given `ext_fn`, its external
+    torque (a CONTACT, see above). `read_fn()` -> the current now, mA; `stop_fn()` stops the motion (a second client's
+    stop: open to every client while the test's own connection waits for its move); `disable_fn()` disables the arm;
+    `still_fn()` -> the joint is commanded still now (its commanded speed 0: a window still all through is judged by
+    the hold's limit — a hum while holding, as J5's 44 mA with KPV 0.05; None: always the motion limit). `ext_fn()` ->
+    the joint's external torque now, Nm; `ext_limit`: the contact limit, Nm (over the baseline, which baseline() takes
+    at rest before the move). poll() samples for one step and judges; start() runs it on a thread until close().
+    `tripped`: not None once tripped — the buzz's rms (mA) or the contact's torque (Nm); `kind`: "buzz" / "contact";
+    `tripped_limit`: the limit it passed (mA or Nm)."""
 
-    def __init__(self, ref, read_fn, stop_fn, disable_fn=None, sleep=time.sleep, clock=time.monotonic, still_fn=None):
+    def __init__(self, ref, read_fn, stop_fn, disable_fn=None, sleep=time.sleep, clock=time.monotonic, still_fn=None,
+                 ext_fn=None, ext_limit=None):
         self.ref = float(ref)
         self._read, self._stop_fn, self._disable_fn, self._still_fn = read_fn, stop_fn, disable_fn, still_fn
+        self._ext_fn = ext_fn
+        self.ext_limit = float(ext_limit) if ext_limit is not None else float("nan")
+        self.ext_base = 0.0
+        self.ext_peak = 0.0                    # the largest |external torque - baseline| seen, Nm
+        self._over = 0                         # samples in a row over the contact limit
         self.stills: collections.deque = collections.deque(maxlen=int(round(GUARD_WINDOW_S / GUARD_TICK_S)))
         self.tripped_limit = float("nan")
         self._sleep, self._clock = sleep, clock
         self._n = int(round(GUARD_WINDOW_S / GUARD_TICK_S))
         self.samples: collections.deque = collections.deque(maxlen=self._n)
         self.tripped = None
+        self.kind = None
         self.t_trip = None
         self.disabled = False
         self.last = float("nan")
         self._done = threading.Event()
         self._thread = None
 
+    def baseline(self, samples=CONTACT_BASE_SAMPLES) -> float:
+        """The external torque at rest, before the move: the mean of `samples` readings GUARD_TICK_S apart (no ext_fn:
+        0). -> the baseline, Nm."""
+        if self._ext_fn is None:
+            return 0.0
+        vals = []
+        for _ in range(int(samples)):
+            vals.append(float(self._ext_fn()))
+            self._sleep(GUARD_TICK_S)
+        self.ext_base = float(np.mean(vals))
+        return self.ext_base
+
     def limit(self, still=False) -> float:
         """The rms over which a window counts as a buzz: the hold's limit when the joint was still all through it."""
         return max(HOLD_FACTOR * self.ref, self.ref + (HOLD_MARGIN_MA if still else GUARD_MARGIN_MA))
 
+    def _trip(self, value, kind, limit) -> None:
+        self.tripped, self.kind, self.t_trip, self.tripped_limit = value, kind, self._clock(), limit
+        with contextlib.suppress(Exception):
+            self._stop_fn()
+
     def poll(self, seconds=GUARD_STEP_S) -> float:
-        """Sample for `seconds`, then judge the last GUARD_WINDOW_S: a buzz -> stop_fn() (once); still buzzing
-        GUARD_ESCALATE_S after that -> disable_fn() (once). -> the window's buzz_rms (NaN until the window is full)."""
+        """Sample for `seconds`, then judge: a contact (CONTACT_SUSTAIN samples in a row over the contact limit) or a
+        buzz (the last GUARD_WINDOW_S) -> stop_fn() (once); either still there GUARD_ESCALATE_S after that ->
+        disable_fn() (once). -> the window's buzz_rms (NaN until the window is full)."""
         t_end = self._clock() + seconds
+        contact = False
         while self._clock() < t_end:
             self.samples.append(float(self._read()))
             self.stills.append(bool(self._still_fn()) if self._still_fn is not None else False)
+            if self._ext_fn is not None and self.ext_limit == self.ext_limit:
+                e = abs(float(self._ext_fn()) - self.ext_base)
+                self.ext_peak = max(self.ext_peak, e)
+                self._over = self._over + 1 if e > self.ext_limit else 0
+                contact = contact or self._over >= CONTACT_SUSTAIN
             self._sleep(GUARD_TICK_S)
-        if len(self.samples) < self._n:
-            return float("nan")
-        rms = buzz_rms(self.samples)
-        self.last = rms
-        still = len(self.stills) >= self._n and all(self.stills)
-        if (hold_oscillates if still else motion_buzz)(rms, self.ref):
-            if self.tripped is None:
-                self.tripped, self.t_trip, self.tripped_limit = rms, self._clock(), self.limit(still)
-                with contextlib.suppress(Exception):
-                    self._stop_fn()
-            elif (not self.disabled and self._disable_fn is not None
-                  and self._clock() - self.t_trip >= GUARD_ESCALATE_S):
-                self.disabled = True
-                with contextlib.suppress(Exception):
-                    self._disable_fn()
+        rms = float("nan")
+        buzz, still = False, False
+        if len(self.samples) >= self._n:
+            rms = buzz_rms(self.samples)
+            self.last = rms
+            still = len(self.stills) >= self._n and all(self.stills)
+            buzz = (hold_oscillates if still else motion_buzz)(rms, self.ref)
+        if self.tripped is None:
+            if contact:
+                self._trip(self.ext_peak, "contact", self.ext_limit)
+            elif buzz:
+                self._trip(rms, "buzz", self.limit(still))
+        elif ((contact or buzz) and not self.disabled and self._disable_fn is not None
+              and self._clock() - self.t_trip >= GUARD_ESCALATE_S):
+            self.disabled = True
+            with contextlib.suppress(Exception):
+                self._disable_fn()
         return rms
+
+    def what(self) -> str:
+        """The trip in words, for the tuner's messages: 'a buzz: ... mA (the limit ...)' or 'a CONTACT: ... Nm ...'."""
+        if self.tripped is None:
+            return "not tripped"
+        if self.kind == "contact":
+            return (f"a CONTACT: {self.tripped:.2f} Nm of external torque (the limit {self.tripped_limit:.2f} Nm = "
+                    f"{CONTACT_FACTOR:g} x its collision threshold)")
+        return f"a buzz: {self.tripped:.0f} mA (the limit {self.tripped_limit:.0f})"
 
     def start(self) -> None:
         def run():
