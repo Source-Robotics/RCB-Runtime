@@ -1870,7 +1870,7 @@ class TunerModel:
                 pass
         return [float(x) for x in robot.get_joints()]
 
-    def step_plan(self, kind, level_pct=0.0, step=None, sweep=None, facts=None, joint=None) -> dict:
+    def step_plan(self, kind, level_pct=0.0, step=None, sweep=None, facts=None, joint=None, repeats=1) -> dict:
         """A step test's plan, nothing moved: {"kind", "joint", "key", "values" (None = the gains in force), "in_force"
         (the key's value now), "dv" (deg/s) / "dq" (deg) — the step, capped so its first current kick stays under the
         kick share at the LARGEST gain of the sweep —, "capped" (the step asked was larger), "v_base", "profile",
@@ -1915,12 +1915,19 @@ class TunerModel:
                               f"(a typing slip?): {', '.join(f'{v:.4g}' for v in bad)}.")
         kpv_max = max([gains["KPV"]] + (values if key == "KPV" else []))
         kpp_max = max([gains["KPP"] or 0.0] + (values if key == "KPP" else []))
+        try:
+            reps = int(repeats)
+        except (TypeError, ValueError):
+            reps = 0
+        if not 1 <= reps <= lt.STEP_MAX_REPEATS or float(repeats) != reps:
+            raise Refused(f"Repeats: a whole number, 1 to {lt.STEP_MAX_REPEATS}.")
+        lvl = float(level_pct)
+        if not 0.0 <= lvl <= STEP_MAX_LEVEL_PCT:
+            raise Refused(f"The base speed: 0 to {STEP_MAX_LEVEL_PCT:g} % of the joint's limit.")
         plan = {"kind": kind, "joint": j, "key": key, "values": values, "in_force": gains.get(key) if key else None,
-                "dpt": dpt, "sign": sign, "gear": gear, "a_max": a_max, "j_max": j_max, "capped": False}
+                "dpt": dpt, "sign": sign, "gear": gear, "a_max": a_max, "j_max": j_max, "capped": False,
+                "repeats": reps, "kpp_in_force": gains["KPP"]}
         if kind == "speed":
-            lvl = float(level_pct)
-            if not 0.0 <= lvl <= STEP_MAX_LEVEL_PCT:
-                raise Refused(f"The speed test's base speed: 0 to {STEP_MAX_LEVEL_PCT:g} % of the joint's limit.")
             cap = lt.speed_step_cap(kpv_max, f["ilim_ma"], dpt)
             dv = (lt.SPEED_STEP_PCT if step is None else float(step)) / 100.0 * v_lim
             if not dv > 0:
@@ -1942,17 +1949,20 @@ class TunerModel:
                 raise Refused("The position step: above 0 degrees.")
             if dq > cap:
                 dq, plan["capped"] = cap, True
-            prof = lt.position_step_profile(dq)
-            plan.update({"dq": dq, "profile": prof, "travel_deg": dq, "cap": cap})
+            v_base = lvl / 100.0 * v_lim
+            prof = lt.position_step_profile(dq, v_base, a_max, j_max)
+            plan.update({"dq": dq, "v_base": v_base, "profile": prof, "travel_deg": prof["travel_deg"], "cap": cap})
         return plan
 
-    def step_test(self, kind, level_pct=0.0, step=None, sweep=None, label="") -> dict | None:
+    def step_test(self, kind, level_pct=0.0, step=None, sweep=None, label="", repeats=1) -> dict | None:
         """ONE LOOP AT A TIME (the user, 2026-12-02): the selected joint's speed loop alone ("speed") or its position loop
         alone ("position"), by true steps in RTI mode with the rate limiter OFF (utility/loop_tuning "the loops one at a
         time"; the user's choice). "speed": velocity commands — no position setpoint, KPP out of the loop —, a smooth
         ramp to `level_pct` % of the joint's speed limit (0: from rest), a step of `step` % of it (SPEED_STEP_PCT when
         None) and back; out and back again the other way. "position": position commands with no speed feedforward, a
-        step of `step` deg (POSITION_STEP_DEG when None) and back. Either step is capped so its first current kick stays
+        step of `step` deg (POSITION_STEP_DEG when None) and back — from rest (`level_pct` 0), or while the command moves
+        at `level_pct` % (out and back: kinetic friction only). `repeats`: each value run that many times (each way);
+        the sweep judges the median of its steps (lt.sweep_verdict). Either step is capped so its first current kick stays
         under the kick share at the largest gain of the sweep. `sweep` "KEY=a,b,c" / "KEY=start:stop:factor" (KPV, KIV
         or KPP) runs it at each value in turn, ending at the first run that rings, overshoots past the stop share, gives
         no numbers, or that the guard stops; None: once, at the gains in force. The drive records every step at ~1 kHz.
@@ -1972,7 +1982,7 @@ class TunerModel:
             if st.get("mode") != "IDLE":
                 raise Refused(f"The robot is in {st.get('mode')}: the step tests run from IDLE.")
             facts = lt.joint_facts(lt.read_joint(robot, j))
-            plan = self.step_plan(kind, level_pct, step, sweep, facts=facts)
+            plan = self.step_plan(kind, level_pct, step, sweep, facts=facts, repeats=repeats)
             cfg = self.xml_cfg
             try:
                 lo = math.degrees(float(cfg["software_joint_limit_negative"][j - 1]))
@@ -2030,7 +2040,8 @@ class TunerModel:
                         robot.set_pid_gains(j, **{key: value})
                         changed = True
                         self.tuned.add(j)
-                    legs = (direction, -direction) if kind == "speed" else (direction,)
+                    legs = ((direction, -direction) if (kind == "speed" or plan.get("v_base")) else (direction,)) \
+                        * plan["repeats"]
                     for leg in legs:
                         if abort.is_set():
                             break
@@ -2049,11 +2060,10 @@ class TunerModel:
                     if ended or abort.is_set():
                         break
                     m_val = [r["step"] for r in runs if r.get("value") == value and r.get("step")]
-                    why = ""
-                    for m in m_val:
-                        why = why or lt.step_verdict(kind, m)
+                    why = lt.sweep_verdict(kind, m_val)
                     if kind == "speed":
-                        rings = [m.get("ring_ma") for m in m_val if m.get("ring_ma") == m.get("ring_ma")]
+                        rings = [float(m["ring_ma"]) for m in m_val
+                                 if m.get("ring_ma") is not None and m["ring_ma"] == m["ring_ma"]]
                         ring = max(rings) if rings else float("nan")
                         base_ring = ring if base_ring is None else base_ring
                         if not why and lt.edge_reached(ring, base_ring):
@@ -2131,7 +2141,9 @@ class TunerModel:
                                           velocity16=True)
         else:
             signals, divider, pre = lt.POSITION_STEP_SIGNALS, lt.POSITION_STEP_DIVIDER, lt.POSITION_STEP_PRETRIGGER
-            trig, level = lt.step_trigger(0.5 * plan["dq"], dpt, motor)
+            kpp = float(value) if plan["key"] == "KPP" and value is not None else float(plan["kpp_in_force"])
+            trail = plan.get("v_base", 0.0) / kpp if kpp > 0 else 0.0      # with no feedforward the joint trails by v/KPP
+            trig, level = lt.step_trigger(trail + lt.POSITION_TRIGGER_SHARE * plan["dq"], dpt, motor)
         robot.start_drive_capture(int(j), signals, divider=divider, trigger=trig, level=int(level), pretrigger=pre,
                                   timeout=15.0)
         start = self._positions_deg(robot)
@@ -2174,7 +2186,8 @@ class TunerModel:
             perr = ch[0] * dpt * motor
             m = lt.position_step_metrics(t, perr, plan["dq"])
             t_on = m.get("t_on", 0.0) if "error" not in m else 0.0
-            rel = np.where((t > t_on) & (t <= t_on + lt.POSITION_HOLD_S), plan["dq"], 0.0) - perr
+            rel = (np.where((t > t_on) & (t <= t_on + lt.POSITION_HOLD_S), plan["dq"], 0.0) - perr
+                   + (m.get("trail_deg", 0.0) if "error" not in m else 0.0))
             ys, shown, units = (rel, ch[1], ch[2] * dpt * motor), PSTEP_SHOWN, PSTEP_UNITS
         out["step"] = m
         tag = "sstep" if kind == "speed" else "pstep"
@@ -2182,7 +2195,8 @@ class TunerModel:
         lab = f"{kind} step{named} {'+' if leg > 0 else '-'}"
         row = {"state": "done" if not stopped else "stopped", "leg": leg, "step": m, "dv": plan.get("dv"),
                "v_base": plan.get("v_base"), "dq": plan.get("dq"), "stopped": stopped,
-               "t_on": m.get("t_on", 0.0) if "error" not in m else 0.0}
+               "t_on": m.get("t_on", 0.0) if "error" not in m else 0.0,
+               "trail_deg": m.get("trail_deg", 0.0) if "error" not in m else 0.0}
         folder = lt.save_record(self.out_root, j, {**cap, "channels": list(ys), "signals": list(shown),
                                                    "units": list(units)}, lab, kind=tag,
                                 extra={"row": {k: v for k, v in row.items() if k != "step"}, "resolution_deg": dpt})
@@ -2200,9 +2214,14 @@ class TunerModel:
             per.setdefault(r.get("value"), []).append(r.get("step") or {})
 
         def worst_over(ms):
-            vals = [lt.step_overshoot(s) for m in ms for s in (m.get("up") or {}, m.get("down") or {})
-                    if s and "error" not in s]
-            return max(vals) if vals else float("nan")
+            """The median overshoot of each way's steps, the larger of the two (2026-12-02: one noisy fit must not
+            decide)."""
+            ways = []
+            for name in ("up", "down"):
+                vals = [lt.step_overshoot(m[name]) for m in ms if m and m.get(name) and "error" not in m[name]]
+                if vals:
+                    ways.append(float(np.median(vals)))
+            return max(ways) if ways else float("nan")
 
         def bw(ms):
             vals = [lt.step_bandwidth(s) for m in ms for s in (m.get("up") or {}, m.get("down") or {})
@@ -2213,7 +2232,7 @@ class TunerModel:
         for value, ms in per.items():
             tag = "in force" if value is None else f"{key} {value:.4g}"
             ring = [m.get("ring_ma") for m in ms if m.get("ring_ma") == m.get("ring_ma") and m.get("ring_ma") is not None]
-            lines.append(f"{tag}: ~{bw(ms):.0f} Hz, overshoot up to {worst_over(ms):.0f} %"
+            lines.append(f"{tag}: ~{bw(ms):.0f} Hz, overshoot {worst_over(ms):.0f} % (median, the worse way)"
                          + (f", Iq ring {max(ring):.0f} mA" if ring else ""))
         use = None
         if kind == "position" and key == "KPP":
@@ -2226,7 +2245,7 @@ class TunerModel:
         text = "; ".join(lines) + (f" — ended: {ended}" if ended else " — every value ran")
         if kind == "position" and key == "KPP":
             text += (f". KPP to use: {use:.4g} (the highest whose steps overshoot at most "
-                     f"{lt.POSITION_WELL_DAMPED:g} %)" if use is not None else
+                     f"{lt.POSITION_WELL_DAMPED:g} %, the median)" if use is not None else
                      f". No KPP here kept its steps under {lt.POSITION_WELL_DAMPED:g} % overshoot")
         if isinstance(use, tuple):
             text += f". KPV with a margin ({lt.EDGE_DESIGN_SHARE[0]:g}-{lt.EDGE_DESIGN_SHARE[1]:g} x where it ended): " \
@@ -2320,7 +2339,8 @@ class TunerModel:
             else:
                 t_on0 = float(row.get("t_on") or 0.0)
                 dq = float(row.get("dq") or 0.0)
-                perr = np.where((rec["t"] > t_on0) & (rec["t"] <= t_on0 + lt.POSITION_HOLD_S), dq, 0.0) - a
+                perr = (np.where((rec["t"] > t_on0) & (rec["t"] <= t_on0 + lt.POSITION_HOLD_S), dq, 0.0) - a
+                        + float(row.get("trail_deg") or 0.0))
                 row["step"] = lt.position_step_metrics(rec["t"], perr, dq) if dq else {"error": "no step size"}
                 shown, units, kind = PSTEP_SHOWN, PSTEP_UNITS, "pstep"
             t_on = float(row["step"].get("t_on", 0.0)) if "error" not in row["step"] else 0.0
