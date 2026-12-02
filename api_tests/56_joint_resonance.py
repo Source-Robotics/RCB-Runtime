@@ -30,6 +30,7 @@ joint faster than 200 deg/s; a ringing is stopped within ~75 ms of being seen (D
     .venv/bin/python api_tests/56_joint_resonance.py                 # dry run: the plan, nothing moves
     .venv/bin/python api_tests/56_joint_resonance.py --go            # J5 at the pose it is in now
     .venv/bin/python api_tests/56_joint_resonance.py --joint 6 --go
+    .venv/bin/python api_tests/56_joint_resonance.py --joint 4 --sweep-only --go   # the sweep alone (~35 s)
 
 Saved to temp_data/resonance/<time>_J<n>.json (+ .npz of the telemetry).
 """
@@ -564,6 +565,9 @@ def main():
     ap.add_argument("--joint", type=int, default=5, help="1-based: 1, 4, 5 or 6 (default 5)")
     ap.add_argument("--max", type=float, default=None, help="Nm, the largest torque (default 0.6, <= 40%% of the drive)")
     ap.add_argument("--go", action="store_true")
+    ap.add_argument("--sweep-only", action="store_true",
+                    help="the frequency response alone, no damping limit (2026-12-02: the loop tuning needs only the "
+                         "drivetrain's numbers; the damping limit is for the freedrive walls and rings on purpose)")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:
@@ -606,7 +610,7 @@ def main():
         print(f"J{args.joint} at {qd[j]:.1f} deg (soft limits [{lo:.1f}, {hi:.1f}], {room:.0f} deg of room); model inertia "
               f"{j_total:.5f} kg m^2 (motor's share {j_motor:.5f}). Sine {FREQS[0]}-{FREQS[-1]} Hz, ~±{X_TARGET_DEG} deg "
               f"(<= {V_MAX_DEG:g} deg/s), torque <= {tau_max:.2f} Nm (drive {drive:.2f}), ~{len(FREQS) * (SETTLE_S + MEASURE_S):.0f} s; "
-              f"then the damping limit for 0 / 4 / 8 ms filters, ~30 s each.")
+              + ("" if args.sweep_only else "then the damping limit for 0 / 4 / 8 ms filters, ~30 s each."))
         if room < 15.0:
             print("Less than 15 deg of room to a soft limit — move the joint first. Nothing moved.")
             return 2
@@ -634,7 +638,7 @@ def main():
             try:
                 windows, why = run_sweep(j, FREQS, rti.send_joint_torque, lambda: rti.send_joint_velocity([0.0] * 6),
                                          rti.read_state, pace, tau_max, rate)
-                for tau_ms in (() if why else (0, 4, 8)):
+                for tau_ms in (() if (why or args.sweep_only) else (0, 4, 8)):
                     print(f"2/2 Damping limit, speed filter {tau_ms} ms (~30 s): it slides slowly back and forth; "
                           f"a short buzz when it starts to ring is expected.")
                     limits[tau_ms] = damping_limit_measured(j, tau_ms / 1000.0, rti.send_joint_torque,
