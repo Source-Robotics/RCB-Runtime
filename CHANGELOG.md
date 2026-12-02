@@ -121,6 +121,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
   55 % of its speed limit, and J2 and J3 sat at the limit lifting at half of theirs. Now J1, J3 and J6 run their whole
   speed limit (96-98 % of it) and J2 three quarters of it (the most measured so far) without reaching the voltage
   limit. The tracking in short moves and the hold at rest are unchanged.
+- PAR6's J4: voltage limit 20 V (was 6 V) and speed-loop integral gain KIV 0.00015 (was 0.0005). With the old gain the
+  joint's speed loop lost most of its damping at speed and J4 oscillated at about 20 Hz at 75 % of its speed limit;
+  now it runs at 75 % and 97 % of its speed limit without oscillating. J5 is unchanged so far.
 - PAR6: every joint states the drive's own 60 Hz speed estimate; the gains are unchanged. (A 500 Hz current loop on
   J4 / J5 with a 40 Hz estimate tracked short moves 12-21 % better but let the speed oscillate in fast jogs; it waits
   for the speed loops to be tuned across the whole speed range.)

@@ -308,7 +308,7 @@
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.183</kt>
             <Ilim>2100</Ilim> 
-            <voltage_limit>6000</voltage_limit>  <!-- 2026-12-02: kept. Not capped by the voltage at speed; its speed loop is tuned first --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <voltage_limit>20000</voltage_limit>  <!-- 2026-12-02: 6000 -> 20000 with KIV 0.00015 (below): J4's position-mode jog at 75 % and 97 % of its speed limit clean at 20 V (TODO/loop_tuning_reevaluation_2026-12-02.md) --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
             <Velocity_limit>80000</Velocity_limit>
             <joint_velocity_limit>7.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
             <joint_acceleration_limit>51.3</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 15.4. See joint 0. Shared with EXEC and JOG. -->
@@ -332,7 +332,7 @@
             <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 5, KPV 0.015, KIV 0.0005, KIIQ 1, KPIQ 7 -->
             <KPP>94</KPP>
             <KPV>0.04</KPV>
-            <KIV>0.0005</KIV>
+            <KIV>0.00015</KIV> <!-- 2026-12-02: was 0.0005 (integral corner 12 Hz, close to the ~20 Hz speed loop): the speed loop's damping fell to 0.2-0.3 at 221 deg/s and the 75 % jog oscillated at ~20 Hz. 0.00015 (3.7 Hz) restores ~0.55-0.6 at speed (speed steps in raw speed mode, tools/loop_steps.py) -->
             <!-- 2026-12-01: TRIED the current loop at 500 Hz (KIIQ 0.55292, KPIQ 8.44772, from Grey Carbon's stored R and L) with a 40 Hz speed estimate: 12-21 % better tracking in short moves, but in the speed tests (jogs at 110-154 deg/s) the speed OSCILLATED ~5 Hz and the guard stopped J4 from 132 deg/s and J5 at 110 deg/s; this tune wobbles less (TODO/gains_tuning_plan.md T3). Back to it (the user) until the speed loops are tuned across the whole speed range (T4); then the faster current loop again. 500 Hz with a 60 Hz estimate OSCILLATES at rest. -->
             <KIIQ>0.1</KIIQ>
             <KPIQ>1.2</KPIQ>
