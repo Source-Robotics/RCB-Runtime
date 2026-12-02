@@ -45,7 +45,7 @@
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.28</kt> <!-- Torque constant in Nm/A -->
             <Ilim>2400</Ilim>  <!-- 2026-10-09: was 1800 (user's new tune) --> <!-- Current limit in mA -->
-            <voltage_limit>6000</voltage_limit>  <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <voltage_limit>20000</voltage_limit>  <!-- 2026-12-02: was 6000. On the arm (no payload): full speed 266 deg/s with 12.7 V at the peak; 6 V capped it at ~150 deg/s --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
             <Velocity_limit>88000</Velocity_limit>  <!-- 2026-10-09: was 80000 (user's new tune) --> <!-- (Motor) Velocity limit in ticks/s -->
             <joint_velocity_limit>4.8</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
             <joint_acceleration_limit>32.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. **LIBERAL TEST VALUE 2026-08-06 — was 9.6.** Raised from the velocity/0.5s convention to velocity/0.15s (~3.3x) to open up headroom for finding the real numbers; the physically correct value is (available torque / effective inertia), is pose-dependent, and is still NOT MEASURED. SHARED FIELD: command_executor.py (every EXEC move) and robotics/jog.py (every jog) read this too, so raising it made those ~3.3x punchier as well — it is not RTI-only. Revert with robots/PAR6.xml.conservative-backup. -->
@@ -153,7 +153,7 @@
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.31</kt>
             <Ilim>2800</Ilim>  <!-- 2026-10-09: was 2500 (user's new tune) --> <!-- Current limit in mA -->
-            <voltage_limit>6000</voltage_limit>  <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <voltage_limit>22000</voltage_limit>  <!-- 2026-12-02: was 6000. On the arm (no payload): 50 % and 75 % of its speed limit clean, never at the limit (9.9 V at the peak); a full-speed run is still to do --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
             <Velocity_limit>80000</Velocity_limit>
             <joint_velocity_limit>1.2</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-11-19 (review K3, user): was 1.5 — the drive's Velocity_limit 80000 ticks/s caps J2 at 1.23 rad/s (14-bit, 25:1), so above ~82 % it fell behind; this is what J2 always really reached -->
             <joint_acceleration_limit>10.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 3.0. See joint 0. Shared with EXEC and JOG. -->
@@ -230,7 +230,7 @@
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.3</kt>
             <Ilim>2800</Ilim>  <!-- 2026-10-09: was 2500 (user's new tune) -->
-            <voltage_limit>6000</voltage_limit>  <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <voltage_limit>22000</voltage_limit>  <!-- 2026-12-02: was 6000. On the arm (no payload): full speed 95 deg/s with 10.6 V at the peak; 6 V could not lift it at 50 % --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
             <Velocity_limit>80000</Velocity_limit>
             <joint_velocity_limit>1.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
             <joint_acceleration_limit>11.3</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 3.4. See joint 0. Shared with EXEC and JOG. -->
@@ -308,7 +308,7 @@
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.183</kt>
             <Ilim>2100</Ilim> 
-            <voltage_limit>6000</voltage_limit>  <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <voltage_limit>6000</voltage_limit>  <!-- 2026-12-02: kept. Not capped by the voltage at speed; its speed loop is tuned first --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
             <Velocity_limit>80000</Velocity_limit>
             <joint_velocity_limit>7.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
             <joint_acceleration_limit>51.3</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 15.4. See joint 0. Shared with EXEC and JOG. -->
@@ -385,7 +385,7 @@
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.183</kt>
             <Ilim>2100</Ilim> 
-            <voltage_limit>6000</voltage_limit>  <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <voltage_limit>6000</voltage_limit>  <!-- 2026-12-02: kept. Not capped by the voltage at speed; its speed loop is tuned first --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
             <Velocity_limit>80000</Velocity_limit>
             <joint_velocity_limit>7.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
             <joint_acceleration_limit>51.3</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 15.4. See joint 0. Shared with EXEC and JOG. -->
@@ -466,7 +466,7 @@
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.151</kt>
             <Ilim>1200</Ilim> 
-            <voltage_limit>6000</voltage_limit>  <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <voltage_limit>18000</voltage_limit>  <!-- 2026-12-02: was 6000. On the arm (no payload): full speed 173 deg/s, never at the limit --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
             <Velocity_limit>80000</Velocity_limit>
             <joint_velocity_limit>3.1</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
             <joint_acceleration_limit>20.7</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 6.2. See joint 0. Shared with EXEC and JOG. -->

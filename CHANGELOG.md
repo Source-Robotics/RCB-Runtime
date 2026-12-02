@@ -82,6 +82,11 @@ What changed in each version of the RCB runtime. The newest version is at the to
   gains to both current loops then too. `set_pid_gains()` takes it as `speed_est`, sent with the gains in the same
   command; `save_drive_parameter_to_xml()` saves it (parameter 51); `write_drive_parameter()` no longer writes a
   joint's (the gripper's still). The start-up drive check reports a joint that does not hold it and sends it again.
+- PAR6's voltage limits (the most voltage a joint's drive applies to its motor): J1 20 V, J2 and J3 22 V, J6 18 V
+  (was 6 V on every joint); J4 and J5 stay at 6 V. Measured on the arm without a payload: at 6 V J1 reached only about
+  55 % of its speed limit, and J2 and J3 sat at the limit lifting at half of theirs. Now J1, J3 and J6 run their whole
+  speed limit (96-98 % of it) and J2 three quarters of it (the most measured so far) without reaching the voltage
+  limit. The tracking in short moves and the hold at rest are unchanged.
 - PAR6: every joint states the drive's own 60 Hz speed estimate; the gains are unchanged. (A 500 Hz current loop on
   J4 / J5 with a 40 Hz estimate tracked short moves 12-21 % better but let the speed oscillate in fast jogs; it waits
   for the speed loops to be tuned across the whole speed range.)
