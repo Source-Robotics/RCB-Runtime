@@ -44,6 +44,7 @@ from utility.loop_analysis import LOOP_S, current_bandwidth, current_pi_gains, f
 # the drive's parameter numbers used here
 P_KPP, P_KPV, P_KIV, P_KPIQ, P_KIIQ, P_KP, P_KD, P_VEL_LIM, P_ILIM, P_VLIM = 8, 9, 10, 11, 12, 13, 14, 15, 16, 17
 P_BANDWIDTH, P_SPEED_PLL, P_ID_SETPOINT, P_R, P_L = 49, 51, 58, 76, 77
+P_EST_KIND, P_INPUT_FILTER = 50, 74      # the speed estimate's kind (0 average, 1 PLL, 2 direct PLL); the setpoint filter, Hz
 SIGNALS = ("id", "ud_applied", "iq")
 PRETRIGGER = 100
 MAX_STEP_MA = 1000
@@ -173,6 +174,8 @@ def joint_facts(params: dict) -> dict:
             "ilim_ma": float(params[P_ILIM]), "vlim_mv": float(params[P_VLIM]),
             "id_setpoint_ma": float(params[P_ID_SETPOINT]),
             "speed_pll_hz": (float(params[P_SPEED_PLL]) if params.get(P_SPEED_PLL) is not None else None),
+            "est_kind": (int(params[P_EST_KIND]) if params.get(P_EST_KIND) is not None else None),
+            "input_filter_hz": (float(params[P_INPUT_FILTER]) if params.get(P_INPUT_FILTER) is not None else None),
             "bandwidth_hz": (current_bandwidth(kp, r_ohm, l_h) if r_ohm > 0 and l_h > 0 else float("nan"))}
 
 
@@ -586,6 +589,25 @@ def save_record(root, joint, cap: dict, label="", stamp=None, kind="record", ext
     return out_dir
 
 
+def save_summary(root, joint, kind, label, row: dict, stamp=None) -> str:
+    """A result without a record of its own (the edge test: its steps' ripple records are saved one by one) as the
+    folder <stamp>_J<n>_<kind> under `root` with summary.json: {"joint", "label", "extra": {"row": row}}. -> the
+    folder."""
+    out_dir = _new_folder(root, joint, kind, stamp)
+    with open(os.path.join(out_dir, "summary.json"), "w") as fh:
+        json.dump({"joint": int(joint), "label": str(label), "extra": {"row": _plain(row)}}, fh, indent=1)
+    return out_dir
+
+
+def load_summary(folder) -> dict:
+    """save_summary's file again: {"joint", "label", "extra": {"row": ...}}. OSError / ValueError when it is not one."""
+    with open(os.path.join(folder, "summary.json")) as fh:
+        out = dict(json.load(fh))
+    if not isinstance((out.get("extra") or {}).get("row"), dict):
+        raise ValueError("no result row in the folder")
+    return out
+
+
 def load_record(folder) -> dict:
     """A saved recording again: {"label", "signals", "units", "divider", "trigger", "t", "channels": [a, b, c], ...}.
     OSError / KeyError / ValueError when the folder is not one."""
@@ -605,6 +627,16 @@ MOTION_SIGNALS = ("position_error", "iq", "velocity_16")
 MOTION_MAX_DEG, MOTION_MAX_SPEED_PCT = 30.0, 50.0
 MOTION_PAUSE_S = 0.3                   # between the move out and the move back
 MOTION_LIMIT_MARGIN_DEG = 2.0          # the target stays this far inside the soft limits
+# The robot sends a drive one position setpoint every 4 ms (RTI's tick) = PACKET_LOOPS of the drive's loops, and the
+# drive holds it: every signal that follows the setpoint carries a 250 Hz pattern and its harmonics ("the staircase";
+# J4 at 110 deg/s: the position error saws 0.44 deg peak to peak, the current setpoint ~190 mA). A record's divider
+# decides where that pattern lands (2026-12-02, TODO/loop_tuning_reevaluation_2026-12-02.md):
+#   NOT a multiple of 5: any 25 consecutive samples hold each of the period's 25 loops once, so their mean is free of
+#     the pattern, exactly, whatever its shape (measured on J4's records: the cruise's position error 0.13 deg sd raw,
+#     0.014 averaged) — the motion test's tracking error. At other rates the harmonics fold everywhere.
+#   5: every harmonic folds onto 250 Hz, 500 Hz or 0 — a spectrum with ONE line to leave out (the ripple record).
+PACKET_LOOPS = 25
+PACKET_HZ = 1.0 / (PACKET_LOOPS * LOOP_S)
 
 
 def joint_deg_per_tick(gear_ratio, encoder_bits=14) -> float:
@@ -631,9 +663,18 @@ def move_time_s(distance_deg, v_dps, a_dps2, j_dps3=None) -> float:
 def motion_divider(distance_deg, v_dps, a_dps2, margin_s=1.2, j_dps3=None) -> int:
     """The capture's divider (1..64) so its 1024 samples hold the move out, the pause and the move back — each move's
     time x 1.25 — and margin_s for the command's way to RTI, the sync client's return between the moves, and the
-    settling (on the arm, 2026-12-01: the move began ~0.15 s after the record)."""
+    settling (on the arm, 2026-12-01: the move began ~0.15 s after the record); one more when that is a multiple of 5
+    (the tracking error is read from the mean of 25 samples: staircase_samples)."""
     window = 2.0 * move_time_s(distance_deg, v_dps, a_dps2, j_dps3) * 1.25 + MOTION_PAUSE_S + float(margin_s)
-    return max(1, min(64, int(math.ceil(window / (1024 * LOOP_S)))))
+    d = max(1, min(64, int(math.ceil(window / (1024 * LOOP_S)))))
+    return d + 1 if d % 5 == 0 else d                      # never a multiple of 5: staircase_samples
+
+
+def staircase_samples(divider) -> int:
+    """How many consecutive samples of a record taken every `divider` loops hold each loop of the 4 ms setpoint period
+    once — their mean has no staircase: PACKET_LOOPS when the divider shares no factor with it (not a multiple of 5),
+    else 0 (such a record sees only 5 phases, or 1: no mean of it is free of the staircase)."""
+    return PACKET_LOOPS if math.gcd(int(divider), PACKET_LOOPS) == 1 else 0
 
 
 def motion_target(start_deg, joint, distance_deg, soft_min_deg, soft_max_deg, margin_deg=MOTION_LIMIT_MARGIN_DEG,
@@ -730,13 +771,44 @@ JOG_DEFAULTS = (0.55, 3.0, True)  # (ramp time s, jerk factor, S-curve): system.
 # per second) passes ~60 Hz — a resonance driven by a per-electrical-cycle ripple, or the speed ESTIMATE's own ripple
 # that the speed loop then makes real? The position error tells them apart (a real vibration moves the joint), the
 # torque current shows what the loop does. So: those three at ~1 kHz, triggered as the jog reaches its cruise.
+# (What it found: the "55-70 Hz" was the 250 Hz setpoint pattern read at ~190 Hz — a 190 Hz record names no frequency.)
 RIPPLE_SIGNALS = ("velocity_16", "iq", "position_error")
-RIPPLE_DIVIDER = 6                # 1042 Hz: 1024 samples = 0.98 s, Nyquist 521 Hz
-RIPPLE_PRETRIGGER = 100           # samples kept before the trigger (~0.1 s of the ramp's end)
-RIPPLE_TRIGGER_SHARE = 0.85       # the record starts as the speed passes this share of the speed asked
+RIPPLE_DIVIDER = 5                # 1250 Hz: 1024 samples = 0.82 s, Nyquist 625 Hz. 5, not 6 (until 2026-12-02): at 5
+                                  # every harmonic of the 4 ms setpoint pattern folds onto 250 / 500 / 0 Hz; at 6 its
+                                  # third harmonic read as a line at 292 Hz and its fourth at 42 Hz
+RIPPLE_PRETRIGGER = 0             # the record starts at the trigger
+RIPPLE_TRIGGER_SHARE = 0.5        # the record starts as the speed passes this share of the speed asked: the end of
+                                  # the speed-up (at most ~0.45 s with the shipped jog ramp), then the cruise. 0.5, not
+                                  # 0.85 (until 2026-12-02): a joint its voltage limit caps below 85 % of the speed asked
+                                  # never triggered, and its record ended as "timeout" where it was wanted most
+RIPPLE_CRUISE_SHARE = 0.85        # the cruise: the samples at this share of the speed reached (or asked) or above
 RIPPLE_CRUISE_S = 0.45            # the automatic distance's cruise in a ripple run (the record covers it)
 RIPPLE_MIN_CRUISE_S = 0.15        # less cruise in the record than this: no numbers
+RIPPLE_CAPPED_PCT = 90.0          # a cruise under this share of the speed asked counts as capped (the voltage limit)
 POLE_PAIRS = 50                   # the joints' 1.8 deg (200-step) motors: electrical turns per motor turn
+# Where a speed loop near its edge rings: the band's rms WITHOUT the setpoint pattern's own line. The joints are two
+# masses (rotor - belt - link); the gain a speed loop can take is bounded where the rotor alone answers: J5's buzz on
+# the arm was ~270 Hz with a fast current loop, the model rings at 170-180 Hz with the XML's 71 Hz one, and a slower
+# estimate rings lower still — hence from 100 Hz. At SPEED the 250 Hz pattern excites that very band, so the line
+# itself says nothing about the loop there (J4: 4 mA at 44 deg/s, 28 at 154) and the band around it does; mind the
+# motor's electrical frequency too (J4 at 331 deg/s: 184 Hz, the band's largest line in that record).
+BAND_HZ = (100.0, 400.0)
+BAND_NOTCH_HZ = 12.0              # the 250 Hz line, left out of the band: PACKET_HZ +- this
+# The EDGE test (2026-12-02): a joint's stability edge IN MOTION. A hold cannot show it — at rest the friction locks the
+# rotor ("quiet in the hold, buzzes in motion": J1, J4, J5 on the arm). The joint cruises slowly (little staircase,
+# little voltage) with the ripple record while its speed gain goes up step by step, until the band's current has grown
+# or the motion guard stops it; the speed loop is then designed from that gain (~0.6-0.7 of it).
+EDGE_SPEED_PCT = 5.0              # the cruise, % of the joint's speed limit: ~4000 motor ticks/s on every PAR6 joint
+                                  # (J4 / J5: 22 deg/s), where the setpoint pattern is 16 ticks peak to peak
+EDGE_MAX_SPEED_PCT = 25.0         # ... never faster than this: the test is about the loop, not the speed
+EDGE_STEP = 1.15                  # KPV x this per step
+EDGE_MAX_FACTOR = 2.0             # ... to at most this many times the KPV it started with
+EDGE_FACTOR_LIMIT = 4.0           # the most the page lets anyone ask
+EDGE_GROWTH = 3.0                 # the edge: the ring current over this many times the first step's ...
+EDGE_MARGIN_MA = 15.0             # ... AND this far above it (J4's band at 44 deg/s: 3 mA — 3 x that is nothing)
+EDGE_ABS_MA = 100.0               # ... or over this whatever the first step read (a test that STARTS past the edge;
+                                  # every real oscillation on the arm read >= 300 mA, J4's clean 331 deg/s 18)
+EDGE_DESIGN_SHARE = (0.6, 0.7)    # the speed gain to use: this share of the edge
 
 
 def jog_ramp(v_dps, a_dps2, jerk_factor=3.0, scurve=True) -> tuple:
@@ -787,11 +859,73 @@ def ripple_trigger(v_dps, deg_per_tick, motor_sign) -> tuple:
     return ("rising", raw) if motor_sign > 0 else ("falling", -raw)
 
 
+def band_levels(x, dt, band=BAND_HZ, notch_hz=BAND_NOTCH_HZ) -> dict:
+    """How much of a signal lies where a speed loop rings: {"band": the rms of `x` (sampled every `dt` s) between the
+    band's two frequencies WITHOUT PACKET_HZ +- notch_hz, "band_hz": the largest line there, "line": the rms within
+    the notch — the 4 ms setpoint pattern itself} in x's unit, about x's own linear trend (Hann window). Record at
+    RIPPLE_DIVIDER: at another rate the pattern's harmonics fold into the band. NaN where the record's rate does not
+    reach the band or it is too short."""
+    y = np.asarray(x, dtype=np.float64)
+    n, nan = y.size, float("nan")
+    if n < 64 or not float(dt) > 0 or 0.5 / float(dt) < band[1]:
+        return {"band": nan, "band_hz": nan, "line": nan}
+    k = np.arange(n)
+    y = y - np.polyval(np.polyfit(k, y, 1), k)
+    w = np.hanning(n)
+    power = 2.0 * np.abs(np.fft.rfft(y * w)) ** 2 / (n * float(np.sum(w * w)))     # sums to the signal's mean square
+    freq = np.fft.rfftfreq(n, float(dt))
+    line = np.abs(freq - PACKET_HZ) <= notch_hz
+    sel = (freq >= band[0]) & (freq <= band[1]) & ~line
+    if not sel.any():
+        return {"band": nan, "band_hz": nan, "line": nan}
+    return {"band": float(np.sqrt(np.sum(power[sel]))), "band_hz": float(freq[sel][int(np.argmax(power[sel]))]),
+            "line": float(np.sqrt(np.sum(power[line])))}
+
+
+def edge_steps(kpv, step=EDGE_STEP, max_factor=EDGE_MAX_FACTOR) -> list:
+    """The speed gains an edge test tries, the one in force first: x `step` each time, the last at most `max_factor`
+    times the first. ValueError for a gain that is not above 0, a step outside 1.02-1.5 or a factor outside
+    1-EDGE_FACTOR_LIMIT."""
+    kpv, step, max_factor = float(kpv), float(step), float(max_factor)
+    if not kpv > 0.0:
+        raise ValueError("the speed gain in force must be above 0")
+    if not 1.02 <= step <= 1.5:
+        raise ValueError("the edge test's step: 2 to 50 % more speed gain each time")
+    if not 1.0 < max_factor <= EDGE_FACTOR_LIMIT:
+        raise ValueError(f"the edge test goes to more than 1 and at most {EDGE_FACTOR_LIMIT:g} times the speed gain in "
+                         "force")
+    out, f = [kpv], step
+    while f <= max_factor * (1.0 + 1e-9):
+        out.append(kpv * f)
+        f *= step
+    return out
+
+
+def ring_ma(metrics: dict) -> float:
+    """An edge step's judge from its ripple record's numbers: the torque current's rms over the whole of BAND_HZ, the
+    250 Hz line INCLUDED — at the test's slow cruise the setpoint pattern's own line is small (2 mA on J4), and a loop
+    that rings right at 250 Hz shows nowhere else (the motion guard, sampling every 4 ms, is blind there too)."""
+    return float(math.hypot(float(metrics["iq_band_ma"]), float(metrics["iq_line_ma"])))
+
+
+def edge_reached(ring, base) -> bool:
+    """A step's ring current (ring_ma) against the first step's: the edge — over EDGE_GROWTH times it AND
+    EDGE_MARGIN_MA above it, or over EDGE_ABS_MA whatever the first read. A value that is not a number (no band in the
+    record) is never the edge."""
+    b, b0 = float(ring), float(base)
+    if b != b:
+        return False
+    return b > EDGE_ABS_MA or (b0 == b0 and b > EDGE_GROWTH * b0 and b > b0 + EDGE_MARGIN_MA)
+
+
 def ripple_metrics(t, speed_dps, iq_ma, perr_deg, asked_dps, gear) -> dict:
     """The ripple record's numbers over its cruise — the longest run of samples whose 50 ms average stays at
-    RIPPLE_TRIGGER_SHARE of the speed asked or above: the cruise speed; the speed's ripple (sd about its own linear
-    trend) and its main frequency; the position error's (sd, peak to peak, frequency) — a real vibration of the joint;
-    the torque current's (sd, frequency); the motor's turns per second and electrical frequency (POLE_PAIRS x that).
+    RIPPLE_CRUISE_SHARE of the speed asked or above (of the speed REACHED when that is lower: a joint its voltage
+    limit caps): the cruise speed and its share of the speed asked ("reached_pct"; "capped" under RIPPLE_CAPPED_PCT);
+    the speed's ripple (sd about its own linear trend) and its main frequency; the position error's (sd, peak to peak,
+    frequency) — a real vibration of the joint; the torque current's (sd, frequency), its rms in BAND_HZ without the
+    250 Hz setpoint line ("iq_band_ma", its largest line "iq_band_hz") and at that line ("iq_line_ma"): band_levels;
+    the motor's turns per second and electrical frequency (POLE_PAIRS x that).
     {"error": why} with less than RIPPLE_MIN_CRUISE_S of cruise."""
     t = np.asarray(t, dtype=np.float64)
     v, iq, pe = (np.asarray(x, dtype=np.float64) for x in (speed_dps, iq_ma, perr_deg))
@@ -800,7 +934,7 @@ def ripple_metrics(t, speed_dps, iq_ma, perr_deg, asked_dps, gear) -> dict:
     dt = float(np.median(np.diff(t)))
     k = max(1, int(round(0.05 / dt)))
     avg = np.convolve(np.abs(v), np.ones(k) / k, mode="same")
-    ok = avg >= RIPPLE_TRIGGER_SHARE * float(asked_dps)
+    ok = avg >= RIPPLE_CRUISE_SHARE * min(float(asked_dps), float(np.max(avg)))
     best, start = (0, 0), None
     for i, flag in enumerate(ok):
         if flag:
@@ -827,10 +961,13 @@ def ripple_metrics(t, speed_dps, iq_ma, perr_deg, asked_dps, gear) -> dict:
     _yi, iq_sd, iq_hz = ripple(iq)
     cruise = float(np.mean(np.abs(v[a:b])))
     rps = cruise * float(gear) / 360.0
+    reached = 100.0 * cruise / float(asked_dps)
+    levels = band_levels(iq[a:b], dt)
     return {"asked_dps": float(asked_dps), "cruise_dps": cruise, "cruise_s": (b - a) * dt, "speed_sd_dps": v_sd,
             "speed_hz": v_hz, "perr_sd_deg": pe_sd, "perr_pp_deg": float(np.ptp(ype)), "perr_hz": pe_hz,
             "iq_sd_ma": iq_sd, "iq_hz": iq_hz, "motor_rps": rps, "electrical_hz": POLE_PAIRS * rps,
-            "sample_hz": 1.0 / dt}
+            "sample_hz": 1.0 / dt, "reached_pct": reached, "capped": reached < RIPPLE_CAPPED_PCT,
+            "iq_band_ma": levels["band"], "iq_band_hz": levels["band_hz"], "iq_line_ma": levels["line"]}
 
 
 def speed_divider(move_s, margin_s=1.5) -> int:

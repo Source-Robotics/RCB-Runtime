@@ -15,7 +15,13 @@ What it does:
             the same code: utility/loop_tuning.py), a plain recording of any three of the drive's signals, started
             now or by a signal passing a level (any state: for a jog or a program's move), and the MOTION TEST
             (2026-12-01; the arm ENABLED and homed): the joint moves a set distance and back while its drive records
-            the position error, the torque current and the speed — how the gains in force follow a move.
+            the position error, the torque current and the speed — how the gains in force follow a move (its tracking
+            numbers without the 4 ms setpoint staircase since 2026-12-02); the SPEED TEST (a jog out and back: where
+            the voltage limit caps the speed, or the ripple record at 1250 Hz); the EDGE TEST (2026-12-02: the speed
+            gain up step by step in slow jogs until the joint rings — its stability edge IN MOTION).
+  estimate  the speed estimate's KIND (the drive's parameter 50) shown, and set together with its Hz (arm DISABLED):
+            the drive's own value — never saved to the XML, and put back with the XML's gains (set_estimate,
+            _kind_back_locked).
   plots     every run's three signals over time, runs overlaid; a table of each run's numbers; saved runs loaded again.
 Every run is saved under temp_data/joint_tune/.
 
@@ -45,6 +51,14 @@ GAINS = ((11, "KPIQ", "Current loop Kp"), (12, "KIIQ", "Current loop Ki"), (51, 
          (9, "KPV", "Speed loop Kp"), (10, "KIV", "Speed loop Ki"), (8, "KPP", "Position loop Kp"),
          (13, "KP", "PD mode: stiffness"), (14, "KD", "PD mode: damping"), (17, "vlim", "Voltage limit, mV"))
 GAIN_KEYS = tuple(key for _n, key, _t in GAINS)
+# The speed estimate's KIND (the drive's parameter 50; 2026-12-02) is the drive's OWN value: RTI does not send it yet
+# (TODO/loop_tuning_reevaluation_2026-12-02.md, stage 4), so it is not one of GAINS — it is written to the drive's RAM
+# with the arm DISABLED (set_estimate), it cannot be saved to the robot XML, and its way back (_kind_back_locked)
+# disables an enabled arm. Every gain in the robot XML was tuned with the firmware's default kind, the direct PLL.
+P_EST_KIND = lt.P_EST_KIND
+EST_KINDS = {0: "average of 20 loops", 1: "PLL (smooth, lags)", 2: "direct PLL (no lag, more noise)"}
+EST_KIND_DEFAULT = 2
+KIND_BACK_WAIT_S = 3.0          # the robot DISABLED within this of the disable the kind's way back sends
 HOLD_REF_MAX_MA = 20.0          # a joint's quiet-hold reference is never taken above this (a quiet hold is 1-10 mA rms)
 HOLD_WINDOW_S = 0.3             # the watcher's window
 SETTLE_AFTER_CHANGE_S = 0.5     # after the robot's state or mode changed, the watcher waits this long before it judges
@@ -71,6 +85,7 @@ SPEED_SHOWN = ("speed_joint", "u_applied", "uq_applied")    # the speed test's (
 RIPPLE_SHOWN = ("speed_joint", "iq", "position_error_joint")   # its ripple record (2026-12-02): deg/s, mA, deg
 RIPPLE_UNITS = ("deg/s", "mA", "deg")
 SPEED_RECORDS = ("voltage", "ripple")
+EDGE_SIGNALS, EDGE_UNITS = ("ring_current",), ("mA",)      # an edge test's row has no plot of its own
 SPEED_UNITS = ("deg/s", "mV", "mV")
 X_NAMES = {"step": "ms from the step's start", "motion": "ms from the motion's start",
            "speed": "ms from the recording's start"}
@@ -184,7 +199,25 @@ def table_row(run: dict) -> dict:
         out["note"] = (speed_note(row.get("speed") or {}) + ("  " + out["note"] if out["note"] else "")).strip()
     elif run["kind"] == "ripple":
         out["note"] = (ripple_note(row.get("ripple") or {}) + ("  " + out["note"] if out["note"] else "")).strip()
+    elif run["kind"] == "edge":
+        out["note"] = (edge_note(row) + ("  " + out["note"] if out["note"] else "")).strip()
+    kind = row.get("est_kind")
+    if kind is not None and int(kind) != EST_KIND_DEFAULT and out["est"]:
+        out["est"] += f" ({'PLL' if int(kind) == 1 else 'average'})"
     return out
+
+
+def edge_note(row: dict) -> str:
+    """An edge test's result as one line: what ended it, then each step's speed gain and ring current."""
+    steps = row.get("steps") or []
+    if not steps:
+        return str(row.get("result", ""))
+
+    def one(st):
+        if st.get("ring_ma") is not None:
+            return f"{st['kpv']:.4g}: {st['ring_ma']:.0f} mA"
+        return f"{st['kpv']:.4g}: {st.get('state', '?')}"
+    return f"{row.get('result', '')} · KPV: ring current — " + ", ".join(one(st) for st in steps)
 
 
 def ripple_note(m: dict) -> str:
@@ -193,10 +226,16 @@ def ripple_note(m: dict) -> str:
         return ""
     if "error" in m:
         return m["error"]
-    return (f"cruise {m['cruise_dps']:.0f}°/s ({m['cruise_s']:.2f} s) · speed ripple {m['speed_sd_dps']:.1f}°/s at "
+    band = m.get("iq_band_ma")
+    return (f"cruise {m['cruise_dps']:.0f}°/s ({m['cruise_s']:.2f} s)"
+            + (f" — CAPPED: {m['reached_pct']:.0f} % of the {m['asked_dps']:.0f}°/s asked" if m.get("capped") else "")
+            + f" · speed ripple {m['speed_sd_dps']:.1f}°/s at "
             f"{m['speed_hz']:.0f} Hz · position {m['perr_sd_deg']:.3f}° sd, {m['perr_pp_deg']:.3f}° p-p at "
-            f"{m['perr_hz']:.0f} Hz · Iq {m['iq_sd_ma']:.0f} mA at {m['iq_hz']:.0f} Hz · motor {m['motor_rps']:.2f} "
-            f"rev/s = {m['electrical_hz']:.0f} Hz electrical")
+            f"{m['perr_hz']:.0f} Hz · Iq {m['iq_sd_ma']:.0f} mA at {m['iq_hz']:.0f} Hz"
+            + (f" · {lt.BAND_HZ[0]:.0f}-{lt.BAND_HZ[1]:.0f} Hz without the 250 Hz setpoint line: {band:.1f} mA, largest "
+               f"at {m['iq_band_hz']:.0f} Hz; the line: {m['iq_line_ma']:.1f} mA" if band is not None and band == band
+               else "")
+            + f" · motor {m['motor_rps']:.2f} rev/s = {m['electrical_hz']:.0f} Hz electrical")
 
 
 def motion_note(m: dict) -> str:
@@ -205,7 +244,10 @@ def motion_note(m: dict) -> str:
         return ""
     if "error" in m:
         return m["error"]
-    return (f"track {m['track_peak']:.3f}° peak, {m['track_rms']:.3f}° rms · stop {m['stop_peak']:.3f}°, ends "
+    return (f"track {m['track_peak']:.3f}° peak, {m['track_rms']:.3f}° rms"
+            + (f" without the setpoint staircase (a {m['track_mean_ms']:.0f} ms mean; raw {m['track_peak_raw']:.3f} / "
+               f"{m['track_rms_raw']:.3f})" if "track_mean_ms" in m else " (raw: the 4 ms setpoint staircase is in it)")
+            + f" · stop {m['stop_peak']:.3f}°, ends "
             f"{m.get('stop_offset', float('nan')):.3f}° off, settled in {m['settle_ms']:.0f} ms"
             f"{'' if m.get('settled', True) else ' (NOT within 0.3 s)'} · Iq noise {m['iq_noise_rms']:.1f} mA, peak "
             f"{m['iq_peak']:.0f}")
@@ -357,6 +399,7 @@ class TunerModel:
         self.facts: dict | None = None         # ... in plain units (utility/loop_tuning.joint_facts)
         self.read_seq = 0                      # goes up with every read of the selected joint
         self.tuned: set = set()                # the joints that hold gains that are not the XML's (as last read)
+        self.est_kind: dict = {}               # {joint: its speed estimate's kind as last read (parameter 50)}
         self.hold_ref: dict = {}               # {joint: its quiet hold's motor-current rms, mA}
         self.hold_rms = np.full(self.joint_num, float("nan"))
         self.hold_hist: collections.deque = collections.deque(maxlen=240)     # (time, rms) of the selected joint
@@ -713,7 +756,8 @@ class TunerModel:
         joint's 'tuned' mark is renewed; its hold reference is measured the first time."""
         j = self.joint if joint is None else int(joint)
         params = lt.read_joint(robot, j)
-        if differing(gains_of(params), self.xml_of(j)):
+        self.est_kind[j] = params.get(P_EST_KIND)
+        if self.own_tune(j, params):
             self.tuned.add(j)
         else:
             self.tuned.discard(j)
@@ -754,6 +798,22 @@ class TunerModel:
         """The gains of a joint that are not the XML's (the selected joint, as last read, by default)."""
         j = self.joint if joint is None else joint
         return differing(gains_of(self.params if params is None else params), self.xml_of(j))
+
+    def kind_of(self, joint=None, params=None):
+        """A joint's speed estimate's kind (the drive's parameter 50: EST_KINDS) — from `params` when given, else as
+        last read; None when the drive did not say."""
+        j = self.joint if joint is None else int(joint)
+        k = self.est_kind.get(j) if params is None else params.get(P_EST_KIND)
+        return None if k is None else int(k)
+
+    def kind_other(self, joint=None, params=None) -> bool:
+        """The joint's speed estimate is not the kind the XML's gains were tuned with (EST_KIND_DEFAULT)."""
+        k = self.kind_of(joint, params)
+        return k is not None and k != EST_KIND_DEFAULT
+
+    def own_tune(self, joint=None, params=None) -> bool:
+        """The joint runs something that is not the XML's: a gain, or another kind of speed estimate."""
+        return bool(self.differs(joint, params)) or self.kind_other(joint, params)
 
     def bandwidth_gains(self, hz) -> tuple:
         """(Kp, Ki) of the current loop for a bandwidth in Hz, from the drive's stored R and L."""
@@ -820,35 +880,152 @@ class TunerModel:
                 self._release(robot)
             return result
 
+    def set_estimate(self, kind, hz=None) -> str:
+        """The selected joint's speed estimate: its KIND (the drive's parameter 50, EST_KINDS: 0 the average of 20
+        loops, 1 the PLL — its speed is the integrator: smooth, lags —, 2 the direct PLL — integrator + the
+        proportional part: no lag, more noise; every gain in the robot XML was tuned with 2) and, when given, its Hz
+        (parameter 51, the PLL's bandwidth: set_pid_gains' speed_est) together. The arm DISABLED: the kind is the
+        drive's own value, written to its RAM (gone at the drive's next power-up; the XML cannot hold it yet). The
+        order keeps the estimate's lag low in between: to the direct PLL the kind first, to another kind the Hz first.
+        The hold is watched right after: oscillating -> both go back at once. -> "applied", "oscillates" or
+        "nothing"."""
+        try:
+            kind = int(kind)
+        except (TypeError, ValueError):
+            kind = -1
+        if kind not in EST_KINDS:
+            raise Refused("The speed estimate's kind: " + ", ".join(f"{k} = {t}" for k, t in EST_KINDS.items()) + ".")
+        if hz is not None:
+            if float(hz) != int(hz) or not SPEED_EST_MIN_HZ <= float(hz) <= SPEED_EST_MAX_HZ:
+                raise Refused(f"The speed estimate: a whole number of Hz, {SPEED_EST_MIN_HZ} to {SPEED_EST_MAX_HZ}.")
+            if "speed_est" not in self.xml_of() and not same(hz, gains_of(self.params).get("speed_est")):
+                raise Refused(f"The robot XML sets no speed estimate for J{self.joint}: add <speed_estimate_hz> to that "
+                              "joint first (RTI sends it from there; the tuner puts back only what the XML holds).")
+        with self._action("speed estimate") as robot:
+            j = self.joint
+            self._need_disabled(robot)
+            params = lt.read_joint(robot, j)
+            kind0, hz0 = params.get(P_EST_KIND), params.get(lt.P_SPEED_PLL)
+            if kind0 is None:
+                raise Refused(f"J{j}'s drive did not report its speed estimate's kind (parameter 50) — firmware 110?")
+            kind0 = int(kind0)
+            new_kind = None if kind == kind0 else kind
+            new_hz = None if hz is None or same(hz, hz0) else float(hz)
+            if new_kind is None and new_hz is None:
+                self.say(f"J{j}: nothing to change — its speed estimate is the {EST_KINDS[kind0]}"
+                         + (f" at {float(hz0):g} Hz." if hz0 is not None else "."))
+                return "nothing"
+
+            def send(k, h):
+                steps = []
+                if h is not None:
+                    steps.append(lambda: robot.set_pid_gains(j, speed_est=h))
+                if k is not None:
+                    steps.append(lambda: robot.write_drive_parameter(j, P_EST_KIND, k))
+                if k == EST_KIND_DEFAULT:
+                    steps.reverse()                            # to the direct PLL: the kind first
+                for step in steps:
+                    step()
+
+            what = (EST_KINDS[kind] if new_kind is not None else f"the {EST_KINDS[kind0]}") + (
+                f" at {new_hz:g} Hz" if new_hz is not None else "")
+            result = "applied"
+            try:
+                send(new_kind, new_hz)
+                self.est_kind[j] = kind
+                self.tuned.add(j)                              # the watcher covers it from here
+                self._sleep(lt.HOLD_GAIN_WAIT_S)
+                rms = self._hold_one(j, lt.HOLD_CHECK_S)
+                if self.at_rest() and lt.hold_oscillates(rms, self.hold_ref_of(j)):
+                    send(None if new_kind is None else kind0,
+                         None if new_hz is None or hz0 is None else float(hz0))
+                    self.est_kind[j] = kind0
+                    result = "oscillates"
+                    self.say(f"J{j}: THE HOLD OSCILLATES with the speed estimate as {what} — motor current {rms:.0f} "
+                             f"mA rms (it holds at {self.hold_ref_of(j):.1f}). The estimate from before is back.",
+                             "negative")
+                elif rms != rms:
+                    self.say(f"J{j}: speed estimate: {what}. {NOT_WATCHED}.", "warning")
+                else:
+                    self.say(f"J{j}: speed estimate: {what}; the hold is quiet ({rms:.1f} mA rms). A quiet hold does "
+                             "not clear it: friction holds the motor still at rest — run the edge test.", "positive")
+            finally:
+                self._sleep(0.3)
+                self._read_locked(robot)
+                self._release(robot)
+            return result
+
+    def _wait_rest(self, read_speed) -> str:
+        """Wait until a joint that may still be moving rests (`read_speed()` deg/s under SPEED_REST_DPS for
+        SPEED_REST_S) or the arm is disabled, at most VLIM_REST_WAIT_S: -> "at rest", "disabled" or "still moving"."""
+        t_end, since = self._clock() + VLIM_REST_WAIT_S, None
+        while self._clock() < t_end:
+            if self.state()[0] == "DISABLED":
+                return "disabled"
+            with contextlib.suppress(Exception):
+                if abs(float(read_speed())) < lt.SPEED_REST_DPS:
+                    since = self._clock() if since is None else since
+                    if self._clock() - since >= lt.SPEED_REST_S:
+                        return "at rest"
+                else:
+                    since = None
+            self._sleep(0.01)
+        return "still moving"
+
     def _revert_locked(self, robot, joint, read_speed=None) -> None:
         """The XML's gains to a joint (the caller holds the lock) — its speed estimate in the same command, so a fast
         current loop never meets an estimate it was not tuned with (RTI sends the estimate first; any state).
         `read_speed()` (deg/s) given = the joint may still be MOVING (a guard stopped a test): every gain at once, the
         voltage limit only once it is at rest (2026-12-01: J2's revert cut its limit from 22 to 6 V while it braked into
-        the table — at speed the voltage is also what brakes it) or the arm is disabled, at most VLIM_REST_WAIT_S on."""
+        the table — at speed the voltage is also what brakes it) or the arm is disabled, at most VLIM_REST_WAIT_S on.
+        A joint whose speed estimate is ANOTHER KIND than the XML's gains were tuned with (kind_other): the XML's gains
+        WITHOUT the estimate's Hz at once (the Hz belongs to the kind in force: the XML's 60 Hz on the plain PLL is a
+        slower estimate than any gain here was tuned with), then the kind's own way back (_kind_back_locked)."""
         gains = self.xml_of(joint)
+        other = self.kind_other(joint)
+        if other:
+            gains = {k: v for k, v in gains.items() if k != "speed_est"}
         if read_speed is None or "vlim" not in gains:
             robot.set_pid_gains(joint, **gains)
-            return
-        robot.set_pid_gains(joint, **{k: v for k, v in gains.items() if k != "vlim"})
-        t_end, since, how = self._clock() + VLIM_REST_WAIT_S, None, "still moving"
-        while self._clock() < t_end:
-            if self.state()[0] == "DISABLED":
-                how = "disabled"
-                break
-            with contextlib.suppress(Exception):
-                if abs(float(read_speed())) < lt.SPEED_REST_DPS:
-                    since = self._clock() if since is None else since
-                    if self._clock() - since >= lt.SPEED_REST_S:
-                        how = "at rest"
-                        break
-                else:
-                    since = None
-            self._sleep(0.01)
-        robot.set_pid_gains(joint, vlim=gains["vlim"])
-        if how == "still moving":
-            self.say(f"J{joint} was still moving {VLIM_REST_WAIT_S:g} s after the stop: its voltage limit went back to "
-                     f"the XML's {gains['vlim'] / 1000.0:g} V all the same.", "warning")
+        else:
+            robot.set_pid_gains(joint, **{k: v for k, v in gains.items() if k != "vlim"})
+            how = self._wait_rest(read_speed)
+            robot.set_pid_gains(joint, vlim=gains["vlim"])
+            if how == "still moving":
+                self.say(f"J{joint} was still moving {VLIM_REST_WAIT_S:g} s after the stop: its voltage limit went back "
+                         f"to the XML's {gains['vlim'] / 1000.0:g} V all the same.", "warning")
+        if other:
+            self._kind_back_locked(robot, joint, read_speed)
+
+    def _kind_back_locked(self, robot, joint, read_speed=None) -> None:
+        """A joint's speed estimate back to the kind the XML's gains were tuned with, then the XML's Hz (the caller
+        holds the lock). The kind is the drive's own value, written only with the arm DISABLED: an ENABLED arm is
+        DISABLED for it — once the joint rests, at most VLIM_REST_WAIT_S on; its joints hold meanwhile, as after any
+        disable. To the direct PLL the kind goes first, then the Hz: in between the estimate has less lag, never
+        more. Says what it did; raises when the robot would not take it."""
+        j = int(joint)
+        was_enabled = self.state()[0] != "DISABLED"
+        try:
+            if was_enabled:
+                self._wait_rest(read_speed if read_speed is not None else self._joint_readers(robot, j)[1])
+                robot.disable()
+                t_end = self._clock() + KIND_BACK_WAIT_S
+                while self.state()[0] != "DISABLED" and self._clock() < t_end:
+                    self._sleep(0.02)
+            robot.write_drive_parameter(j, P_EST_KIND, EST_KIND_DEFAULT)
+            hz = self.xml_of(j).get("speed_est")
+            if hz is not None:
+                robot.set_pid_gains(j, speed_est=hz)
+        except Exception as e:                                 # a guard's on_fail swallows what this raises: say it
+            self.say(f"J{j}: ITS SPEED ESTIMATE COULD NOT BE PUT BACK ({type(e).__name__}: {e}) — it is still the "
+                     f"{EST_KINDS.get(self.kind_of(j), 'other kind')}, now with the XML's other gains. Disable the arm "
+                     "and press 'Back to the XML's gains'.", "negative")
+            raise
+        self.est_kind[j] = EST_KIND_DEFAULT
+        self.say(f"J{j}: its speed estimate is the {EST_KINDS[EST_KIND_DEFAULT]} again"
+                 + (f", at the XML's {hz:g} Hz" if hz is not None else "")
+                 + (" — THE ARM WAS DISABLED for that (the estimate's kind is written only with the arm disabled; the "
+                    "joints hold). Enable it again when you are ready." if was_enabled else "."), "warning")
 
     def back_to_xml(self, joint=None) -> None:
         """The XML's gains back on a joint (the selected one by default)."""
@@ -868,6 +1045,14 @@ class TunerModel:
         with self._action("save to the XML") as robot:
             j = self.joint
             now = gains_of(self._read_locked(robot))
+            if self.kind_other(j):
+                # the XML cannot hold the kind and RTI does not send it: after a power cycle the drive would run THESE
+                # gains on the direct PLL, an estimate they were not tuned with
+                raise Refused(f"J{j}'s speed estimate is the {EST_KINDS.get(self.kind_of(j), self.kind_of(j))} "
+                              f"(parameter 50 = {self.kind_of(j)}), not the {EST_KINDS[EST_KIND_DEFAULT]} the robot "
+                              "XML's gains go with. The XML cannot hold the estimate's kind yet and RTI does not send "
+                              "it: gains tuned with it are not saved (a drive that lost power would run them on the "
+                              "direct PLL).")
             names = differing(now, self.xml_of(j))
             if not names:
                 self.say(f"J{j}: the drive holds the XML's values — nothing to save.")
@@ -913,7 +1098,7 @@ class TunerModel:
         speed estimate was changed here — an oscillating hold puts the XML's gains AND the speed estimate back at once
         (not the session's start: on the arm, J5 with a faster estimate kept oscillating with the XML's gains back),
         and a step is watched also without a gain change."""
-        own = bool(self.differs(joint, params))
+        own = self.own_tune(joint, params)
         session = lt.CurrentLoopSession(robot, joint, params=params, hold_rms=self._hold_one, sleep=self._sleep,
                                         clock=self._clock, watch=own,
                                         back_fn=(lambda: self._revert_locked(robot, joint)) if own else None)
@@ -928,7 +1113,7 @@ class TunerModel:
         params = self._read_locked(robot, joint)
         rms = self._hold_one(joint, lt.HOLD_CHECK_S)
         if (self.at_rest() and lt.hold_oscillates(rms, self.hold_ref_of(joint))
-                and self.differs(joint, params)):
+                and self.own_tune(joint, params)):
             self._revert_locked(robot, joint)
             self._sleep(0.3)
             self._read_locked(robot, joint)
@@ -1159,12 +1344,13 @@ class TunerModel:
             t = np.asarray(cap["time_s"], dtype=np.float64)
             ch = [np.asarray(c, dtype=np.float64) for c in cap["channels"]]
             err, iq, speed = ch[0] * dpt, ch[1], ch[2] * dpt
-            m = la.motion_metrics(t, err, speed, iq, resolution=dpt)
+            m = la.motion_metrics(t, err, speed, iq, resolution=dpt, mean_samples=lt.staircase_samples(divider))
             onset = m.get("onset_s", 0.0) if "error" not in m else 0.0
             label = label or (f"{facts['bandwidth_hz']:.0f} Hz, KPV {facts['kpv']:.4g}"
                               + (f", est. {facts['speed_pll_hz']:.0f} Hz" if facts.get("speed_pll_hz") else ""))
             row = {"label": label, "kp": facts["kpiq"], "ki": facts["kiiq"], "kpv": facts["kpv"],
                    "bandwidth_hz": facts["bandwidth_hz"], "speed_pll_hz": facts.get("speed_pll_hz"), "state": "done",
+                   "est_kind": facts.get("est_kind"), "kiv": facts.get("kiv"), "kpp": facts.get("kpp"),
                    "motion": m, "distance_deg": target[j - 1] - start[j - 1], "speed_pct": sp,
                    "lost": cap.get("lost", 0)}
             folder = lt.save_record(self.out_root, j, {**cap, "channels": [err, iq, speed], "signals": list(MOTION_SHOWN),
@@ -1337,6 +1523,13 @@ class TunerModel:
         data). `record` "ripple" (2026-12-02, T4): the drive records the speed, the torque current and the position
         error at ~1 kHz from the moment the jog reaches its cruise (lt.RIPPLE_SIGNALS) instead of the voltages — a run
         of kind "ripple" with lt.ripple_metrics."""
+        sp = self._speed_args(speed_pct, distance_deg, record)
+        with self._action("speed test") as robot:
+            return self._speed_locked(robot, sp, distance_deg, label, record)[0]
+
+    @staticmethod
+    def _speed_args(speed_pct, distance_deg, record) -> float:
+        """The speed test's arguments checked: -> the speed in %; Refused with what is wrong."""
         sp = float(speed_pct)
         if record not in SPEED_RECORDS:
             raise Refused(f"The speed test records {' or '.join(SPEED_RECORDS)}, not {record!r}.")
@@ -1344,127 +1537,284 @@ class TunerModel:
             raise Refused(f"The speed test's speed: 1 to {lt.SPEED_MAX_PCT:g} % of the joint's speed limit.")
         if distance_deg is not None and not 1.0 <= float(distance_deg) <= lt.SPEED_MAX_DEG:
             raise Refused(f"The speed test's distance: 1 to {lt.SPEED_MAX_DEG:g} degrees, or empty (automatic).")
-        with self._action("speed test") as robot:
-            j = self.joint
-            st = robot.get_status()
-            if st.get("state") != "ENABLED":
-                raise Refused("Enable the arm first: the joint moves.")
-            if st.get("homed") is not True:
-                raise Refused("Home the arm first.")
-            if st.get("mode") != "IDLE":
-                raise Refused(f"The robot is in {st.get('mode')}: the speed test runs from IDLE.")
-            plan = self.speed_preview(sp, distance_deg, record=record)
-            if "error" in plan:
-                raise Refused(f"J{j}: {plan['error']}.")
-            cfg = self.xml_cfg
-            try:
-                gear = float(cfg["gear_ratio"][j - 1])
-                bits = int(cfg.get("motor_encoder", [14] * self.joint_num)[j - 1])
-                sign = 1.0 - 2.0 * float(cfg.get("motor_dir", [0] * self.joint_num)[j - 1])
-                lo = math.degrees(float(cfg["software_joint_limit_negative"][j - 1]))
-                hi = math.degrees(float(cfg["software_joint_limit_positive"][j - 1]))
-            except (KeyError, IndexError, TypeError, ValueError) as e:
-                raise Refused(f"The robot's configuration lacks what the speed test needs ({e}).") from None
-            current = self._motor_current()
-            if current is None:
-                raise Refused(f"{NOT_WATCHED}: the speed test needs its guard — run the tuner on the robot.")
-            ext, ext_limit = self._contact_watch(j, "speed test")
-            start = [float(x) for x in robot.get_joints()]
-            direction, _clr, _link = self._speed_way(j, start, plan, lo, hi)
-            dpt = lt.joint_deg_per_tick(gear, bits)
-            if record == "ripple":
-                signals, divider, pre = lt.RIPPLE_SIGNALS, lt.RIPPLE_DIVIDER, lt.RIPPLE_PRETRIGGER
-                trig, level = lt.ripple_trigger(plan["v_dps"], dpt, direction * sign)
-            else:
-                signals, divider, pre, trig, level = lt.SPEED_SIGNALS, lt.speed_divider(plan["move_s"]), 0, "now", 0
-            facts = lt.joint_facts(lt.read_joint(robot, j))
-            read_deg, read_speed, read_cmd = self._joint_readers(robot, j)
-            cmd = self._commanded_speed()
-            guard = lt.MotionGuard(self.hold_ref_of(j), lambda: current[j - 1],
-                                   stop_fn=lambda: self._guard_client().jog_stop(),
-                                   disable_fn=lambda: self._guard_client().disable(wait=False),
-                                   sleep=self._sleep, clock=self._clock,
-                                   still_fn=(None if cmd is None else (lambda: abs(float(cmd[j - 1])) < 1e-6)),
-                                   ext_fn=lambda: ext[j - 1], ext_limit=ext_limit)
-            self._guard = guard
-            entered, cap = False, None
-            try:
-                robot.enter_jog_mode(wait=True)
-                entered = True
-                guard.baseline()                               # the external torque at rest, before the jog
-                if self._guard_threads:
-                    guard.start()
-                cap = lt.run_speed(robot, j, start[j - 1], direction, sp, plan["go_deg"], plan["ramp_deg"], divider,
-                                   read_deg, read_speed, sleep=self._sleep, clock=self._clock, read_cmd_deg=read_cmd,
-                                   signals=signals, trigger=trig, level=level, pretrigger=pre,
-                                   abort=lambda: guard.tripped is not None,
-                                   on_fail=lambda: (self._revert_locked(robot, j, read_speed)
-                                                    if guard.tripped is not None else None))
-            except Exception:
-                if guard.tripped is None:
-                    raise
-            finally:
-                guard.close()
-                self._guard = None
-                if entered:
-                    with contextlib.suppress(Exception):
-                        robot.enter_idle_mode(wait=True)
-                if cap is not None and guard.tripped is None:
-                    with contextlib.suppress(Exception):
-                        self._back_to_start(robot, j, start)
-                self._release(robot)
-            row0 = {"kp": facts["kpiq"], "ki": facts["kiiq"], "kpv": facts["kpv"], "bandwidth_hz": facts["bandwidth_hz"],
-                    "speed_pll_hz": facts.get("speed_pll_hz"), "speed_pct": sp, "asked_dps": plan["v_dps"],
-                    "distance_deg": direction * plan["total_deg"], "vlim_mv": facts["vlim_mv"],
-                    "jog_ramp_s": plan["jog_ramp_s"], "jog_jerk_factor": plan["jog_jerk_factor"],
-                    "jog_scurve": plan["jog_scurve"]}
-            if guard.tripped is not None:
+        return sp
+
+    def _speed_locked(self, robot, sp, distance_deg, label, record) -> tuple:
+        """speed_test's body (the caller holds the action): one jog out and back with its record. -> (the run or None,
+        what stopped it — "" or the guard's kind, "buzz" / "contact" —, the ripple run kept from a stopped test or
+        None). The edge test runs it once per step."""
+        j = self.joint
+        st = robot.get_status()
+        if st.get("state") != "ENABLED":
+            raise Refused("Enable the arm first: the joint moves.")
+        if st.get("homed") is not True:
+            raise Refused("Home the arm first.")
+        if st.get("mode") != "IDLE":
+            raise Refused(f"The robot is in {st.get('mode')}: the speed test runs from IDLE.")
+        plan = self.speed_preview(sp, distance_deg, record=record)
+        if "error" in plan:
+            raise Refused(f"J{j}: {plan['error']}.")
+        cfg = self.xml_cfg
+        try:
+            gear = float(cfg["gear_ratio"][j - 1])
+            bits = int(cfg.get("motor_encoder", [14] * self.joint_num)[j - 1])
+            sign = 1.0 - 2.0 * float(cfg.get("motor_dir", [0] * self.joint_num)[j - 1])
+            lo = math.degrees(float(cfg["software_joint_limit_negative"][j - 1]))
+            hi = math.degrees(float(cfg["software_joint_limit_positive"][j - 1]))
+        except (KeyError, IndexError, TypeError, ValueError) as e:
+            raise Refused(f"The robot's configuration lacks what the speed test needs ({e}).") from None
+        current = self._motor_current()
+        if current is None:
+            raise Refused(f"{NOT_WATCHED}: the speed test needs its guard — run the tuner on the robot.")
+        ext, ext_limit = self._contact_watch(j, "speed test")
+        start = [float(x) for x in robot.get_joints()]
+        direction, _clr, _link = self._speed_way(j, start, plan, lo, hi)
+        dpt = lt.joint_deg_per_tick(gear, bits)
+        if record == "ripple":
+            signals, divider, pre = lt.RIPPLE_SIGNALS, lt.RIPPLE_DIVIDER, lt.RIPPLE_PRETRIGGER
+            trig, level = lt.ripple_trigger(plan["v_dps"], dpt, direction * sign)
+        else:
+            signals, divider, pre, trig, level = lt.SPEED_SIGNALS, lt.speed_divider(plan["move_s"]), 0, "now", 0
+        facts = lt.joint_facts(lt.read_joint(robot, j))
+        read_deg, read_speed, read_cmd = self._joint_readers(robot, j)
+        cmd = self._commanded_speed()
+        guard = lt.MotionGuard(self.hold_ref_of(j), lambda: current[j - 1],
+                               stop_fn=lambda: self._guard_client().jog_stop(),
+                               disable_fn=lambda: self._guard_client().disable(wait=False),
+                               sleep=self._sleep, clock=self._clock,
+                               still_fn=(None if cmd is None else (lambda: abs(float(cmd[j - 1])) < 1e-6)),
+                               ext_fn=lambda: ext[j - 1], ext_limit=ext_limit)
+        self._guard = guard
+        entered, cap = False, None
+        try:
+            robot.enter_jog_mode(wait=True)
+            entered = True
+            guard.baseline()                               # the external torque at rest, before the jog
+            if self._guard_threads:
+                guard.start()
+            cap = lt.run_speed(robot, j, start[j - 1], direction, sp, plan["go_deg"], plan["ramp_deg"], divider,
+                               read_deg, read_speed, sleep=self._sleep, clock=self._clock, read_cmd_deg=read_cmd,
+                               signals=signals, trigger=trig, level=level, pretrigger=pre,
+                               abort=lambda: guard.tripped is not None,
+                               on_fail=lambda: (self._revert_locked(robot, j, read_speed)
+                                                if guard.tripped is not None else None))
+        except Exception:
+            if guard.tripped is None:
+                raise
+        finally:
+            guard.close()
+            self._guard = None
+            if entered:
                 with contextlib.suppress(Exception):
-                    self._read_locked(robot, j)
-                note = (f"STOPPED by the motion guard: {guard.what()} — the XML's gains are back"
-                        + (f"; the arm was DISABLED (the {guard.kind} went on)" if guard.disabled else ""))
-                kept = None
-                if record == "ripple":                         # the drive's record ended inside run_speed: keep it
-                    with contextlib.suppress(Exception):       # (2026-12-02: J4 tripped the guard at 75 %; what
-                        c2 = robot.get_drive_capture()         # tripped it is what the record shows)
-                        if c2.get("state") == "done":
-                            kept = self._ripple_run(j, c2, np.asarray(c2["time_s"], dtype=np.float64),
-                                                    [np.asarray(c, dtype=np.float64) for c in c2["channels"]], dpt,
-                                                    sign, gear, plan, {**row0, "state": "stopped",
-                                                                       "stopped_by": guard.kind}, label, sp, facts,
-                                                    note=note)
-                if kept is None:
-                    self._add_run("speed", j, label or "speed test", SPEED_SHOWN, SPEED_UNITS, None, None,
-                                  row={**row0, "state": "stopped", "stopped_by": guard.kind}, note=note)
-                self.say(f"J{j}: THE SPEED TEST WAS STOPPED — {guard.what()}. The XML's gains are back"
-                         + (f"; the arm was DISABLED because the {guard.kind} went on" if guard.disabled else "")
-                         + (". LOOK AT THE ARM: did it touch something?" if guard.kind == "contact" else "")
-                         + ". The joint is where the jog braked: move it back yourself."
-                         + (f" Its ripple record up to the stop is kept — {ripple_note(kept['row']['ripple'])}"
-                            if kept is not None else ""), "negative")
+                    robot.enter_idle_mode(wait=True)
+            if cap is not None and guard.tripped is None:
+                with contextlib.suppress(Exception):
+                    self._back_to_start(robot, j, start)
+            self._release(robot)
+        row0 = {"kp": facts["kpiq"], "ki": facts["kiiq"], "kpv": facts["kpv"], "bandwidth_hz": facts["bandwidth_hz"],
+                "speed_pll_hz": facts.get("speed_pll_hz"), "est_kind": facts.get("est_kind"),
+                "kiv": facts.get("kiv"), "kpp": facts.get("kpp"), "speed_pct": sp, "asked_dps": plan["v_dps"],
+                "distance_deg": direction * plan["total_deg"], "vlim_mv": facts["vlim_mv"],
+                "jog_ramp_s": plan["jog_ramp_s"], "jog_jerk_factor": plan["jog_jerk_factor"],
+                "jog_scurve": plan["jog_scurve"]}
+        if guard.tripped is not None:
+            with contextlib.suppress(Exception):
+                self._read_locked(robot, j)
+            note = (f"STOPPED by the motion guard: {guard.what()} — the XML's gains are back"
+                    + (f"; the arm was DISABLED (the {guard.kind} went on)" if guard.disabled else ""))
+            kept = None
+            if record == "ripple":                         # the drive's record ended inside run_speed: keep it
+                with contextlib.suppress(Exception):       # (2026-12-02: J4 tripped the guard at 75 %; what
+                    c2 = robot.get_drive_capture()         # tripped it is what the record shows)
+                    if c2.get("state") == "done":
+                        kept = self._ripple_run(j, c2, np.asarray(c2["time_s"], dtype=np.float64),
+                                                [np.asarray(c, dtype=np.float64) for c in c2["channels"]], dpt,
+                                                sign, gear, plan, {**row0, "state": "stopped",
+                                                                   "stopped_by": guard.kind}, label, sp, facts,
+                                                note=note)
+            if kept is None:
+                self._add_run("speed", j, label or "speed test", SPEED_SHOWN, SPEED_UNITS, None, None,
+                              row={**row0, "state": "stopped", "stopped_by": guard.kind}, note=note)
+            self.say(f"J{j}: THE SPEED TEST WAS STOPPED — {guard.what()}. The XML's gains are back"
+                     + (f"; the arm was DISABLED because the {guard.kind} went on" if guard.disabled else "")
+                     + (". LOOK AT THE ARM: did it touch something?" if guard.kind == "contact" else "")
+                     + ". The joint is where the jog braked: move it back yourself."
+                     + (f" Its ripple record up to the stop is kept — {ripple_note(kept['row']['ripple'])}"
+                        if kept is not None else ""), "negative")
+            return None, guard.kind, kept
+        if cap is None or cap.get("state") != "done":
+            self.say(f"J{j}: the speed test's recording ended as {(cap or {}).get('state')!r} — no data (the joint "
+                     "moved and is back)."
+                     + (f" The ripple record starts as the joint passes {100 * lt.RIPPLE_TRIGGER_SHARE:.0f} % of the "
+                        "speed asked: it never got there — its voltage limit caps it lower? Ask for less speed, or "
+                        "look at the voltage record." if record == "ripple" and (cap or {}).get("state") == "timeout"
+                        else ""), "warning")
+            return None, "", None
+        t = np.asarray(cap["time_s"], dtype=np.float64)
+        ch = [np.asarray(c, dtype=np.float64) for c in cap["channels"]]
+        if record == "ripple":
+            return self._ripple_run(j, cap, t, ch, dpt, sign, gear, plan, row0, label, sp, facts), "", None
+        speed, uq, ud = ch[0] * dpt * sign, ch[1], ch[2]
+        u = np.hypot(uq, ud)
+        m = lt.speed_metrics(t, speed, uq, ud, facts["vlim_mv"], plan["v_dps"])
+        label = label or f"{sp:g} %, {facts['vlim_mv'] / 1000.0:g} V"
+        row = {**row0, "label": label, "state": "done", "speed": m, "lost": cap.get("lost", 0)}
+        folder = lt.save_record(self.out_root, j, {**cap, "channels": [speed, u, uq], "signals": list(SPEED_SHOWN),
+                                                   "units": list(SPEED_UNITS)}, label, kind="speed",
+                                extra={"row": {k: v for k, v in row.items() if k != "speed"}, "resolution_deg": dpt})
+        run = self._add_run("speed", j, label, SPEED_SHOWN, SPEED_UNITS, t * 1e3, (speed, u, uq), row=row,
+                            note=(f"{cap['lost']} samples lost" if cap.get("lost") else ""), folder=folder)
+        capped = "error" not in m and m.get("at_limit_pct", 0.0) >= 5.0
+        self.say(f"J{j}: speed test {sp:g} % ({plan['v_dps']:.0f}°/s asked) — {speed_note(m)}"
+                 + (" — THE VOLTAGE LIMIT CAPS THE SPEED HERE." if capped else ""),
+                 "warning" if ("error" in m or capped) else "positive")
+        return run, "", None
+
+    # ---- the edge test (2026-12-02) ----------------------------------------------------------------------------------
+    def edge_preview(self, speed_pct=lt.EDGE_SPEED_PCT, max_factor=lt.EDGE_MAX_FACTOR, step=lt.EDGE_STEP) -> dict:
+        """The edge test's plan without moving anything: {"steps": the speed gains it would try from the one last read,
+        "plan": speed_preview at that speed with the ripple record}, or {"error": why}."""
+        try:
+            sp = float(speed_pct)
+            if not 1.0 <= sp <= lt.EDGE_MAX_SPEED_PCT:
+                return {"error": f"the edge test's speed: 1 to {lt.EDGE_MAX_SPEED_PCT:g} % of the joint's limit (slow: "
+                                 "it is about the loop, not the speed)"}
+            kpv = None if self.facts is None else self.facts.get("kpv")
+            if kpv is None:
+                return {"error": "read the drive first"}
+            steps = lt.edge_steps(kpv, step, max_factor)
+        except (TypeError, ValueError) as e:
+            return {"error": str(e)}
+        plan = self.speed_preview(sp, None, record="ripple")
+        if "error" in plan:
+            return {"error": plan["error"]}
+        return {"steps": steps, "plan": plan}
+
+    def edge_test(self, speed_pct=lt.EDGE_SPEED_PCT, max_factor=lt.EDGE_MAX_FACTOR, step=lt.EDGE_STEP,
+                  label="") -> dict | None:
+        """The selected joint's stability edge IN MOTION — the number its speed loop is designed from. A hold cannot
+        show it: at rest friction holds the motor still, and a tune that is quiet in the hold can buzz as soon as the
+        joint moves (J1, J4, J5 on the arm). So the joint jogs slowly out and back (speed_test's jog with the ripple
+        record: `speed_pct` % of its speed limit, the automatic distance; its table check, contact stop and motion
+        guard) once per step, and from step to step its speed gain KPV goes up by the factor `step`, from the one in
+        force to at most `max_factor` times it (utility/loop_tuning.edge_steps; KIV, KPP and everything else stay).
+        A step is the EDGE when its record's torque current between lt.BAND_HZ has grown (lt.ring_ma /
+        lt.edge_reached), when the hold oscillates right after the new gain, or when the motion guard stops the jog on
+        a buzz. The test ends there, or after the last step, at a contact stop, a step without numbers, or Stop
+        (`stop_requested`: after the step that is running).
+        AFTER: the KPV it started with is back — after a guard's stop the XML's gains are (the guard's own way back).
+        The arm ENABLED, homed, in IDLE. -> the run of kind "edge" (row: "steps" [{kpv, factor, ring_ma, band_ma,
+        band_hz, line_ma, state}], "edge_kpv" / "quiet_kpv" — the first step at the edge and the last one before it,
+        None when there is none —, "kpv_start", "result": one line), or None when not one step ran."""
+        sp = self._speed_args(speed_pct, None, "ripple")
+        if not sp <= lt.EDGE_MAX_SPEED_PCT:
+            raise Refused(f"The edge test's speed: 1 to {lt.EDGE_MAX_SPEED_PCT:g} % of the joint's speed limit (slow: it "
+                          "is about the loop, not the speed).")
+        try:
+            lt.edge_steps(1.0, step, max_factor)
+        except (TypeError, ValueError) as e:
+            raise Refused(f"{e}.".capitalize()) from None
+        with self._action("edge test") as robot:
+            j = self.joint
+            facts = lt.joint_facts(lt.read_joint(robot, j))
+            kpv0 = float(facts["kpv"])
+            try:
+                kpvs = lt.edge_steps(kpv0, step, max_factor)
+            except ValueError as e:
+                raise Refused(f"J{j}: {e}.") from None
+            self.say(f"J{j}: edge test at {sp:g} % — KPV {', '.join(f'{k:.4g}' for k in kpvs)} (a jog out and back for "
+                     "each) …")
+            rows: list = []
+            base, edge_kpv, ended, changed, guard_stop = None, None, "", False, ""
+            try:
+                for i, k in enumerate(kpvs):
+                    if self.stop_requested:
+                        ended = "stopped by you"
+                        break
+                    row = {"kpv": k, "factor": k / kpv0}
+                    if i:
+                        robot.set_pid_gains(j, KPV=k)
+                        changed = True
+                        self.tuned.add(j)                      # the watcher covers it from here
+                        self._sleep(lt.HOLD_GAIN_WAIT_S)
+                        rms = self._hold_one(j, lt.HOLD_CHECK_S)
+                        if self.at_rest() and not self.freedrive() and lt.hold_oscillates(rms, self.hold_ref_of(j)):
+                            robot.set_pid_gains(j, KPV=kpv0)
+                            changed = False
+                            rows.append({**row, "state": "the hold oscillates", "hold_rms_ma": rms})
+                            edge_kpv, ended = k, f"the HOLD oscillated at KPV {k:.4g} ({rms:.0f} mA rms)"
+                            break
+                    run, stopped, kept = self._speed_locked(robot, sp, None, f"{label or 'edge'} KPV {k:.4g}", "ripple")
+                    m = ((run or kept or {}).get("row") or {}).get("ripple") or {}
+                    if m and "error" not in m:
+                        ring = lt.ring_ma(m)
+                        row.update({"ring_ma": (ring if ring == ring else None), "band_ma": m["iq_band_ma"],
+                                    "band_hz": m["iq_band_hz"], "line_ma": m["iq_line_ma"]})
+                    if stopped:
+                        guard_stop, changed = stopped, False   # the guard put the XML's gains back
+                        rows.append({**row, "state": f"the guard: {stopped}"})
+                        if stopped == "buzz":
+                            edge_kpv, ended = k, f"the motion guard stopped the jog at KPV {k:.4g} (a buzz)"
+                        else:
+                            ended = f"a CONTACT stopped the jog at KPV {k:.4g}: no edge from this run"
+                        break
+                    if run is None or not m or "error" in m or row.get("ring_ma") is None:
+                        rows.append({**row, "state": "no numbers"})
+                        ended = (f"the step at KPV {k:.4g} gave no numbers"
+                                 + (f" ({m['error']})" if m.get("error") else ""))
+                        break
+                    base = row["ring_ma"] if base is None else base
+                    reached = lt.edge_reached(row["ring_ma"], base)
+                    rows.append({**row, "state": "rings" if reached else "quiet"})
+                    if reached:
+                        edge_kpv = k
+                        ended = (f"the torque current between {lt.BAND_HZ[0]:.0f} and {lt.BAND_HZ[1]:.0f} Hz grew to "
+                                 f"{row['ring_ma']:.0f} mA at KPV {k:.4g} (largest at {m['iq_band_hz']:.0f} Hz; "
+                                 f"{base:.0f} mA at the start)")
+                        break
+            finally:
+                try:
+                    if changed:
+                        robot.set_pid_gains(j, KPV=kpv0)
+                except Exception as e:                         # noqa: BLE001 — said loudly, then raised
+                    self.say(f"J{j}: THE EDGE TEST COULD NOT PUT KPV {kpv0:.4g} BACK ({type(e).__name__}: {e}) — press "
+                             "'Back to the XML's gains'.", "negative")
+                    raise
+                finally:
+                    self._sleep(0.3)
+                    with contextlib.suppress(Exception):
+                        self._read_locked(robot, j)
+                    self._release(robot)
+            if not rows:
+                self.say(f"J{j}: the edge test did not run a step ({ended or 'nothing to do'}).", "warning")
                 return None
-            if cap is None or cap.get("state") != "done":
-                self.say(f"J{j}: the speed test's recording ended as {(cap or {}).get('state')!r} — no data (the joint "
-                         "moved and is back).", "warning")
-                return None
-            t = np.asarray(cap["time_s"], dtype=np.float64)
-            ch = [np.asarray(c, dtype=np.float64) for c in cap["channels"]]
-            if record == "ripple":
-                return self._ripple_run(j, cap, t, ch, dpt, sign, gear, plan, row0, label, sp, facts)
-            speed, uq, ud = ch[0] * dpt * sign, ch[1], ch[2]
-            u = np.hypot(uq, ud)
-            m = lt.speed_metrics(t, speed, uq, ud, facts["vlim_mv"], plan["v_dps"])
-            label = label or f"{sp:g} %, {facts['vlim_mv'] / 1000.0:g} V"
-            row = {**row0, "label": label, "state": "done", "speed": m, "lost": cap.get("lost", 0)}
-            folder = lt.save_record(self.out_root, j, {**cap, "channels": [speed, u, uq], "signals": list(SPEED_SHOWN),
-                                                       "units": list(SPEED_UNITS)}, label, kind="speed",
-                                    extra={"row": {k: v for k, v in row.items() if k != "speed"}, "resolution_deg": dpt})
-            run = self._add_run("speed", j, label, SPEED_SHOWN, SPEED_UNITS, t * 1e3, (speed, u, uq), row=row,
-                                note=(f"{cap['lost']} samples lost" if cap.get("lost") else ""), folder=folder)
-            capped = "error" not in m and m.get("at_limit_pct", 0.0) >= 5.0
-            self.say(f"J{j}: speed test {sp:g} % ({plan['v_dps']:.0f}°/s asked) — {speed_note(m)}"
-                     + (" — THE VOLTAGE LIMIT CAPS THE SPEED HERE." if capped else ""),
-                     "warning" if ("error" in m or capped) else "positive")
+            quiet = [r["kpv"] for r in rows if r.get("state") == "quiet"]
+            quiet_kpv = quiet[-1] if quiet else None
+            if edge_kpv is not None:
+                lo, hi = (edge_kpv * x for x in lt.EDGE_DESIGN_SHARE)
+                result = (f"EDGE at KPV {edge_kpv:.4g} ({edge_kpv / kpv0:.2f} x the {kpv0:.4g} in force): {ended}"
+                          + (f"; the last quiet step: {quiet_kpv:.4g}" if quiet_kpv is not None else
+                             " — THE GAIN IN FORCE IS AT ITS EDGE") + f". A speed gain with a margin "
+                          f"({lt.EDGE_DESIGN_SHARE[0]:g}-{lt.EDGE_DESIGN_SHARE[1]:g} x the edge): {lo:.3g} to {hi:.3g}")
+            elif ended:
+                result = f"no edge found: {ended}"
+            else:
+                first, last = rows[0], rows[-1]
+                result = (f"no edge up to KPV {last['kpv']:.4g} ({last['factor']:.2f} x the {kpv0:.4g} in force): the "
+                          f"ring current went from {first['ring_ma']:.0f} to {last['ring_ma']:.0f} mA — ask for a "
+                          "higher factor to find it")
+            back = ("the XML's gains are back (the guard)" if guard_stop else f"KPV {kpv0:.4g} is back")
+            row = {"label": label or f"edge {sp:g} %", "state": "done", "kp": facts["kpiq"], "ki": facts["kiiq"],
+                   "kpv": kpv0, "kiv": facts.get("kiv"), "kpp": facts.get("kpp"), "bandwidth_hz": facts["bandwidth_hz"],
+                   "speed_pll_hz": facts.get("speed_pll_hz"), "est_kind": facts.get("est_kind"),
+                   "vlim_mv": facts["vlim_mv"], "speed_pct": sp, "kpv_start": kpv0, "steps": rows,
+                   "edge_kpv": edge_kpv, "quiet_kpv": quiet_kpv, "stopped_by": guard_stop, "result": result}
+            folder = lt.save_summary(self.out_root, j, "edge", row["label"], row)
+            run = self._add_run("edge", j, row["label"], EDGE_SIGNALS, EDGE_UNITS, None, None, row=row,
+                                note=back, folder=folder)
+            self.say(f"J{j}: edge test — {result}; {back}."
+                     + (" LOOK AT THE ARM: did it touch something?" if guard_stop == "contact" else ""),
+                     "warning" if (edge_kpv is not None or guard_stop) else "positive")
             return run
 
     def _ripple_run(self, j, cap, t, ch, dpt, sign, gear, plan, row0, label, sp, facts, note="") -> dict:
@@ -1492,7 +1842,7 @@ class TunerModel:
         """The saved runs' folder names, newest first."""
         try:
             names = [n for n in os.listdir(self.out_root)
-                     if n.endswith(("_current", "_record", "_motion", "_speed"))
+                     if n.endswith(("_current", "_record", "_motion", "_speed", "_ripple", "_edge"))
                      and os.path.isdir(os.path.join(self.out_root, n))]
         except OSError:
             return []
@@ -1510,7 +1860,8 @@ class TunerModel:
                 raise Refused(f"{os.path.basename(folder)} could not be read ({e}).") from None
             err, iq, speed = rec["channels"]
             res = (rec.get("extra") or {}).get("resolution_deg") or 0.0
-            m = la.motion_metrics(rec["t"], err, speed, iq, resolution=res)
+            m = la.motion_metrics(rec["t"], err, speed, iq, resolution=res,
+                                  mean_samples=lt.staircase_samples(rec.get("divider") or 0))
             onset = m.get("onset_s", 0.0) if "error" not in m else 0.0
             row = {**((rec.get("extra") or {}).get("row") or {}), "motion": m}
             self._add_run("motion", joint, rec.get("label") or short, MOTION_SHOWN, MOTION_UNITS,
@@ -1538,6 +1889,14 @@ class TunerModel:
             row["ripple"] = lt.ripple_metrics(rec["t"], speed, iq, perr, row.get("asked_dps", 0.0), row.get("gear", 1.0))
             self._add_run("ripple", joint, rec.get("label") or short, RIPPLE_SHOWN, RIPPLE_UNITS, rec["t"] * 1e3,
                           rec["channels"], row=row, note=f"loaded {short}", folder=folder)
+            return 1
+        if folder.endswith("_edge"):
+            try:
+                summary = lt.load_summary(folder)
+            except (OSError, KeyError, ValueError) as e:
+                raise Refused(f"{os.path.basename(folder)} could not be read ({e}).") from None
+            self._add_run("edge", joint, summary.get("label") or short, EDGE_SIGNALS, EDGE_UNITS, None, None,
+                          row=dict(summary["extra"]["row"]), note=f"loaded {short}", folder=folder)
             return 1
         if folder.endswith("_record"):
             try:
@@ -1662,6 +2021,18 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                          "goes in the same command, before the gains: a fast current loop is tuned WITH its estimate. "
                          "The hold is watched right after an Apply: oscillating = the values from before go back at "
                          "once.").classes("text-xs text-gray-500")
+                ui.separator()
+                kind_lbl = ui.label("").classes("text-xs font-mono text-gray-700")
+                with ui.row().classes("items-center gap-2"):
+                    kind_sel = ui.select({k: f"{k}: {t}" for k, t in EST_KINDS.items()},
+                                         label="Speed estimate's kind").props("dense outlined").classes("w-64")
+                    kind_btn = ui.button("Set kind + Hz", icon="tune").props("outline size=sm")
+                ui.label("The estimate's KIND is the drive's own value (parameter 50), not one RTI sends: it is set "
+                         "with the arm DISABLED, together with the Hz in the 'new' column above, and the hold is "
+                         "watched after (oscillating = both go back). It lasts until the drive loses power. The robot "
+                         "XML cannot hold it yet: gains tuned with another kind are not saved, and whatever puts the "
+                         "XML's gains back (the button, a guard that stops a test, an oscillating hold) also puts the "
+                         "direct PLL back — an enabled arm is DISABLED for that.").classes("text-xs text-gray-500")
 
             with ui.card().classes("w-full"):
                 card_title("The hold", "The joint's motor current, its rms over 0.3 s. A hold that oscillates shows "
@@ -1683,6 +2054,7 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                     t_rec = ui.tab("Record")
                     t_mot = ui.tab("Motion")
                     t_spd = ui.tab("Speed")
+                    t_edge = ui.tab("Edge")
                 with ui.tab_panels(test_tabs, value=t_step).classes("w-full"):
                     with ui.tab_panel(t_step).classes("p-1"):
                         ui.label("A step of field current (d axis): no torque, the joint does not move. Recorded "
@@ -1776,6 +2148,29 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                         with ui.row().classes("items-center gap-2"):
                             spd_label = ui.input("Label (optional)").props("dense outlined").classes("w-44")
                             spd_btn = ui.button("Run the speed test", icon="speed").props("color=primary size=sm")
+                    with ui.tab_panel(t_edge).classes("p-1"):
+                        ui.label("Where the speed loop starts to ring IN MOTION — the number its gain is chosen from. A "
+                                 "hold cannot show it: at rest friction holds the motor still. The joint jogs slowly "
+                                 "out and back, once per step, while its drive records at 1250 Hz, and its speed gain "
+                                 "(KPV) goes up from step to step until the torque current between "
+                                 f"{lt.BAND_HZ[0]:.0f} and {lt.BAND_HZ[1]:.0f} Hz has grown, the hold oscillates or the "
+                                 "guard stops the jog on a buzz. Afterwards the KPV it started with is back (after a "
+                                 "guard's stop: the XML's gains). Arm ENABLED, homed, in IDLE. Asks before it "
+                                 "moves.").classes("text-xs text-gray-500")
+                        with ui.row().classes("items-center gap-2"):
+                            edge_speed = ui.number("Speed, % of the joint's limit", value=lt.EDGE_SPEED_PCT, min=1,
+                                                   max=lt.EDGE_MAX_SPEED_PCT, step=1, format="%g").props(
+                                "dense outlined").classes("w-48")
+                            edge_factor = ui.number("Up to × the KPV in force", value=lt.EDGE_MAX_FACTOR, min=1.1,
+                                                    max=lt.EDGE_FACTOR_LIMIT, step=0.25, format="%g").props(
+                                "dense outlined").classes("w-44")
+                            edge_step = ui.number("More each step, %", value=round(100 * (lt.EDGE_STEP - 1)), min=2,
+                                                  max=50, step=5, format="%g").props("dense outlined").classes("w-36")
+                        edge_plan = ui.label("").classes("text-xs text-gray-700")
+                        with ui.row().classes("items-center gap-2"):
+                            edge_label = ui.input("Label (optional)").props("dense outlined").classes("w-44")
+                            edge_btn = ui.button("Run the edge test", icon="trending_up").props("color=primary size=sm")
+                            edge_stop = ui.button("Stop", icon="stop").props("color=negative outline size=sm")
             with ui.card().classes("w-full"):
                 card_title("Messages")
                 log = ui.log(max_lines=40).classes("w-full text-xs").style("height: 150px")
@@ -1842,6 +2237,13 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
             inputs[key].value = now.get(key)
         bw = model.bandwidth_of(now.get("KPIQ"))
         bw_in.value = None if bw is None else round(bw, 1)
+        kind_sel.value = model.kind_of() if model.kind_of() in EST_KINDS else None
+
+    async def on_kind():
+        if kind_sel.value is None:
+            ui.notify("Choose the estimate's kind first", type="warning")
+            return
+        await act(model.set_estimate, int(kind_sel.value), inputs["speed_est"].value)
 
     def on_fill_bw():
         if bw_in.value is None:
@@ -1882,6 +2284,41 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
     def on_stop():
         model.stop_requested = True
         ui.notify("The sweep stops after the step it is recording", type="info")
+
+    def on_edge_stop():
+        model.stop_requested = True
+        ui.notify("The edge test stops after the jog that is running; the speed gain it started with goes back",
+                  type="info")
+
+    def edge_args() -> tuple:
+        return (float(edge_speed.value or 0), float(edge_factor.value or 0), 1.0 + float(edge_step.value or 0) / 100.0)
+
+    def edge_text() -> str:
+        pv = model.edge_preview(*edge_args())
+        if "error" in pv:
+            return f"J{model.joint}: {pv['error']}."
+        ks, pl = pv["steps"], pv["plan"]
+        return (f"J{model.joint}: {len(ks)} jogs of {pl['total_deg']:.0f}° out and back at {pl['v_dps']:.0f}°/s — KPV "
+                + ", ".join(f"{k:.4g}" for k in ks) + f" (as last read: {ks[0]:.4g} in force; about "
+                f"{len(ks) * (2 * pl['move_s'] + 6.0):.0f} s in all)")
+
+    async def on_edge():
+        text = edge_text()
+        sp = edge_args()[0]
+        note = await run.io_bound(model.sweep_note, "speed", sp, None, "ripple")
+        with ui.dialog() as dlg, ui.card().classes("max-w-xl"):
+            ui.label(f"Run the edge test on J{model.joint}?").classes("text-lg font-bold")
+            ui.label(text + ". Up where there is room (the soft limits and the table), else down; every other joint "
+                     "holds; it ends where it began.").classes("text-sm")
+            ui.label("Its speed gain goes UP from jog to jog until the joint rings: expect a buzz at the last step — "
+                     "the guard stops the jog and puts the gains back.").classes("text-sm")
+            ui.label(note).classes("text-sm" + (" text-red-700 font-semibold" if note.startswith("REFUSED") else ""))
+            ui.label("Is the arm's path clear? Keep a hand near the E-stop.").classes("text-sm font-semibold")
+            with ui.row().classes("gap-2 justify-end w-full mt-2"):
+                ui.button("Cancel", on_click=lambda: dlg.submit(False)).props("outline")
+                ui.button("Move", on_click=lambda: dlg.submit(True)).props("color=warning")
+        if await dlg:
+            await act(model.edge_test, *edge_args(), str(edge_label.value or "").strip())
 
     async def on_record():
         await act(model.record, (rec_a.value, rec_b.value, rec_c.value), int(rec_div.value or 1), rec_trig.value,
@@ -1960,13 +2397,17 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
     rec_btn.on_click(on_record)
     mot_btn.on_click(on_motion)
     spd_btn.on_click(on_speed)
+    edge_btn.on_click(on_edge)
+    edge_stop.on_click(on_edge_stop)
+    kind_btn.on_click(on_kind)
     load_btn.on_click(on_load)
     clear_btn.on_click(model.clear_runs)
     ref_btn.on_click(on_ref)
     auto_sw.on_value_change(lambda e: setattr(model, "auto_revert", bool(e.value)))
     table.on_select(on_select)
 
-    buttons = (read_btn, back_btn, apply_btn, save_btn, step_btn, sweep_btn, rec_btn, mot_btn, spd_btn, load_btn)
+    buttons = (read_btn, back_btn, apply_btn, save_btn, step_btn, sweep_btn, rec_btn, mot_btn, spd_btn, load_btn,
+               edge_btn, kind_btn)
 
     def refresh():
         # messages first, whatever tab the page shows: "the XML's gains were put back" must reach a user who is jogging
@@ -1991,13 +2432,16 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
         for b in buttons:
             b.set_enabled(not busy)
         stop_btn.set_enabled(busy == "sweep")
+        edge_stop.set_enabled(busy == "edge test")
         disabled = state == "DISABLED"
         if not busy:
-            for b in (step_btn, sweep_btn):
+            for b in (step_btn, sweep_btn, kind_btn):
                 b.set_enabled(disabled)
             mot_btn.set_enabled(state == "ENABLED")
             spd_btn.set_enabled(state == "ENABLED")
+            edge_btn.set_enabled(state == "ENABLED")
         spd_plan.set_text(plan_text())
+        edge_plan.set_text(edge_text())
         # the joint, its gains
         if joint_sel.value != model.joint:
             seen["syncing"] = True
@@ -2019,6 +2463,16 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
                                f"{f['bandwidth_hz']:.0f} Hz · current limit {f['ilim_ma']:.0f} mA · Id setpoint "
                                f"{f['id_setpoint_ma']:.0f} mA")
             bw_lbl.set_text("" if f is None else f"now {f['bandwidth_hz']:.0f} Hz")
+            kind, filt = model.kind_of(), (None if f is None else f.get("input_filter_hz"))
+            kind_lbl.set_text("" if kind is None else
+                              f"J{model.joint}'s speed estimate now: {kind} = {EST_KINDS.get(kind, '?')}"
+                              + (f" at {f['speed_pll_hz']:.0f} Hz" if f is not None and f.get("speed_pll_hz") and kind
+                                 else "")
+                              + ("" if filt is None else
+                                 f" · setpoint filter (parameter 74): {'off' if filt == 0 else f'{filt:g} Hz'}"))
+            kind_lbl.classes(remove="text-amber-700 font-bold")
+            if model.kind_other():
+                kind_lbl.classes(add="text-amber-700 font-bold")
             if model.params or first:
                 fill_inputs()
         tuned = model.tuned_joints()
@@ -2027,8 +2481,12 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
             parts = []
             if model.joint in tuned:
                 names = model.differs()
-                parts.append(f"J{model.joint} runs gains that are not the XML's: "
-                             f"{gains_text({k: gains_of(model.params)[k] for k in names})}")
+                if names:
+                    parts.append(f"J{model.joint} runs gains that are not the XML's: "
+                                 f"{gains_text({k: gains_of(model.params)[k] for k in names})}")
+                if model.kind_other():
+                    parts.append(f"J{model.joint}'s speed estimate is the {EST_KINDS.get(model.kind_of(), '?')}, not "
+                                 f"the {EST_KINDS[EST_KIND_DEFAULT]} the XML's gains go with")
             others = [f"J{j}" for j in tuned if j != model.joint]
             if others:
                 parts.append(f"{', '.join(others)} also hold{'s' if len(others) == 1 else ''} gains of "
@@ -2089,6 +2547,8 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
             "buttons": {"read": read_btn, "back": back_btn, "apply": apply_btn, "reset": reset_btn, "save": save_btn,
                         "fill": bw_btn, "step": step_btn, "sweep": sweep_btn, "stop": stop_btn,
                         "record": rec_btn, "motion": mot_btn, "speed": spd_btn, "load": load_btn, "clear": clear_btn,
-                        "reference": ref_btn},
+                        "reference": ref_btn, "edge": edge_btn, "edge_stop": edge_stop, "estimate": kind_btn},
             "motion_distance": mot_dist, "motion_speed": mot_speed, "speed_speed": spd_speed,
-            "speed_distance": spd_dist, "speed_plan": spd_plan, "speed_record": spd_rec}
+            "speed_distance": spd_dist, "speed_plan": spd_plan, "speed_record": spd_rec,
+            "edge_speed": edge_speed, "edge_factor": edge_factor, "edge_step": edge_step, "edge_plan": edge_plan,
+            "estimate_kind": kind_sel, "estimate_now": kind_lbl}

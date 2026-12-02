@@ -186,7 +186,7 @@ def fit_rl(t, i_ma, u_mv, t_step: float = 0.0, window_s: float = 0.02, max_shift
 
 
 def motion_metrics(t, err, speed, iq, move_fraction=0.10, stop_window_s=0.3, resolution=0.0, smooth_s=0.02,
-                   gap_s=0.06, min_move_s=0.03, min_peak_fraction=0.3, start_fraction=0.01) -> dict:
+                   gap_s=0.06, min_move_s=0.03, min_peak_fraction=0.3, start_fraction=0.01, mean_samples=0) -> dict:
     """What a recorded move says about how a joint follows it (2026-12-01, the loop tuner's motion test).
 
     t: seconds; err: the position error (setpoint - measured), in any unit — the error numbers come out in it; speed:
@@ -199,6 +199,15 @@ def motion_metrics(t, err, speed, iq, move_fraction=0.10, stop_window_s=0.3, res
     J5's raw speed jitters — stick-slip, cogging — and a threshold on it split one move into 15-25 pieces.) The hold's
     noise is taken before the motion's real start: from the first move's 10 % point back while the averaged speed is
     above `start_fraction` of its peak (the 10 % point lies 60-120 ms into J5's moves).
+
+    `mean_samples` (2026-12-02): the robot sends a drive one position setpoint every 4 ms and the drive holds it, so
+    while the joint MOVES the drive's own position error is a sawtooth of speed x 4 ms peak to peak around the real
+    error (J4 at 110 deg/s: 0.44 deg) — 20-55 % of what "track" read on the arm, and nothing the gains can change.
+    Given the number of consecutive samples that hold each phase of the 4 ms period once (25 when the record's divider
+    is not a multiple of 5: utility/loop_tuning.staircase_samples), "track_peak" / "track_rms" are taken from the error
+    averaged over that many samples — exactly without the sawtooth — and the raw ones are kept as "track_peak_raw" /
+    "track_rms_raw"; "track_mean_ms" says how long that average is (the divider x 4 ms). 0: the raw error, as before.
+    The stop's numbers are always the raw error's: a joint at rest has no sawtooth.
 
     -> {"onset_s": the first move's start, "moves": how many moves, "peak_speed" (raw),
         "track_peak" / "track_rms": the error while moving (rms about 0: a steady lag counts),
@@ -246,6 +255,16 @@ def motion_metrics(t, err, speed, iq, move_fraction=0.10, stop_window_s=0.3, res
     rest_rms = float(np.std(err[rest])) if int(rest.sum()) >= 10 else float("nan")
     track_peak = float(np.max(np.abs(err[moving])))
     track_rms = float(np.sqrt(np.mean(err[moving] ** 2)))
+    extra = {}
+    km = int(mean_samples)
+    if km > 1 and n > 2 * km:
+        mean = np.convolve(err, np.ones(km) / km, mode="same")
+        inner = moving.copy()
+        inner[:km // 2] = inner[n - km // 2:] = False          # the average is not whole at the record's two ends
+        if inner.any():
+            extra = {"track_peak_raw": track_peak, "track_rms_raw": track_rms, "track_mean_ms": km * dt * 1e3,
+                     "track_peak": float(np.max(np.abs(mean[inner]))),
+                     "track_rms": float(np.sqrt(np.mean(mean[inner] ** 2)))}
     band = max(5.0 * rest_rms if rest_rms == rest_rms else 0.0, 0.1 * track_peak, 2.0 * float(resolution), 1e-12)
     stop_peak, stop_offset, settle_ms, settled = 0.0, 0.0, 0.0, True
     for k, (_a, b) in enumerate(runs):
@@ -271,4 +290,4 @@ def motion_metrics(t, err, speed, iq, move_fraction=0.10, stop_window_s=0.3, res
     return {"onset_s": t_on, "start_s": float(t[i_start]), "moves": len(runs), "peak_speed": float(np.max(np.abs(speed))), "track_peak": track_peak,
             "track_rms": track_rms, "stop_peak": stop_peak, "stop_offset": stop_offset, "settle_ms": settle_ms,
             "settled": settled, "band": band, "rest_rms": rest_rms, "iq_noise_rms": iq_noise,
-            "iq_peak": float(np.max(np.abs(iq)))}
+            "iq_peak": float(np.max(np.abs(iq))), **extra}

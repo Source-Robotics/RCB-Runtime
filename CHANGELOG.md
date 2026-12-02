@@ -60,6 +60,22 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - The loop tuner's motion guard counts a buzz in motion from 200 mA above the joint's quiet hold (was 100 mA): fast
   wrist moves stopped every test at 104-161 mA, while every real oscillation seen so far was 300 mA or more. At rest
   the limit is unchanged.
+- The loop tuner's **edge test** (its Edge tab): where a joint's speed loop starts to ring while the joint MOVES — a
+  quiet hold does not show it. The joint jogs slowly out and back once per step while its speed gain goes up, until
+  the torque current between 100 and 400 Hz has grown, the hold oscillates or the motion guard stops the jog; the
+  gain it started with is then put back. It reports the gain at the edge and a gain with a margin (0.6-0.7 of it).
+- The loop tuner's motion test reports its tracking error without the 4 ms setpoint staircase: a drive holds each
+  position setpoint for 4 ms, so its own position error saws by speed x 4 ms while the joint moves, whatever the
+  gains (up to half of what "track" read before). The numbers are now taken from the error averaged over one full
+  cycle of that pattern; the raw ones are shown next to them.
+- The loop tuner's ripple record samples every 5 control loops (1250 Hz, was 6: at 5 the setpoint pattern's harmonics
+  fold onto one line instead of into the spectrum), starts as the joint passes half the speed asked (was 85 %: a joint
+  its voltage limit caps below that gave no record) and marks such a joint as capped. It also reports the torque
+  current between 100 and 400 Hz without the 250 Hz setpoint line.
+- The loop tuner shows the kind of speed estimate a joint's drive uses and its setpoint filter, and can set the kind
+  together with the estimate's bandwidth (arm disabled; in the drive's memory until it loses power). Gains tuned with
+  another kind than the default are not saved to the robot's configuration, and putting the configuration's gains
+  back also puts the default kind back — an enabled arm is disabled for that, and the page says so.
 - The loop tuner's motion and speed tests check the table first: the arm's lowest point (every link and the gripper,
   from their collision shapes) must stay 20 mm above the plane the arm's base stands on over the test's whole
   sweep, or the test goes the other way, or is refused, before anything moves; the Move dialog shows the result. A
