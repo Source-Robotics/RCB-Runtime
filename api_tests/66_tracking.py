@@ -614,7 +614,7 @@ def run_session(args, cfg, gain_sets, set_order):
         time.sleep(0.5)
         if capture.last_tick() is None:
             print("No telemetry with the tracking fields is arriving on UDP 30003. "
-                  "On a PC, call robot.set_telemetry_destination(\"<this PC's address>\") first: as shipped the robot "
+                  "On a PC, call robot.subscribe_telemetry() first: as shipped the robot "
                   "sends its telemetry to itself. Nothing moved.")
             return 2, None
         for set_full, label in zip(set_order, names):

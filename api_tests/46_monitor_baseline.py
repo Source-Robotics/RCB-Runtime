@@ -418,7 +418,7 @@ def main():
         probe = to_arrays(capture.packets[-50:])
         if probe["tick"].size == 0:
             print("No telemetry with the monitor_baseline fields is arriving on UDP 30003. "
-                  "On a PC, call robot.set_telemetry_destination(\"<this PC's address>\") first: as shipped the robot "
+                  "On a PC, call robot.subscribe_telemetry() first: as shipped the robot "
                   "sends its telemetry to itself. Nothing moved.")
             return 2
         capture.packets.clear()
@@ -513,7 +513,7 @@ def listen_session(args):
         time.sleep(0.5)
         if to_arrays(capture.packets[-50:])["tick"].size == 0:
             print("No telemetry with the monitor_baseline fields is arriving on UDP 30003. "
-                  "On a PC, call robot.set_telemetry_destination(\"<this PC's address>\") first: as shipped the robot "
+                  "On a PC, call robot.subscribe_telemetry() first: as shipped the robot "
                   "sends its telemetry to itself. Nothing recorded.")
             return 2
         capture.packets.clear()

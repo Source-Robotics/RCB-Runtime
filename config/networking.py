@@ -46,7 +46,8 @@ SOURCE_PORT_BROADCAST = 30030  # Robot's fixed source port for telemetry sends
 # Where the UDP telemetry goes when nothing says otherwise: THE ROBOT ITSELF. It is the fallback of system.xml's
 # <telemetry destination> (config/xml_parser/system.py) and of broadcast_udp_telemetry(); the file ships the same value.
 #   "127.0.0.1"       — nothing goes onto the network. A program on the robot reads the packets on port 30003; a PC
-#       reads the recorder link (TCP 30004) or asks for the packets: robot.set_telemetry_destination("<its address>").
+#       reads the recorder link (TCP 30004) or asks for the packets: robot.subscribe_telemetry() — they then go to
+#       that PC while it is connected (command_executor, 2026-12-03) — or set_telemetry_destination("<address>").
 #   one PC's address  — unicast: that PC only. A switch and a Wi-Fi router pass it like any other traffic.
 #   "255.255.255.255" (TELEMETRY_BROADCAST, "broadcast") — every device on the network gets every packet. A Wi-Fi
 #       router has to repeat each one at its SLOWEST rate (as a rule 1 Mbit/s on 2.4 GHz): at that rate 250 packets a

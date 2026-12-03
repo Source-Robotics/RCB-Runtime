@@ -61,8 +61,11 @@ from utility.logger_setup import setup_logging
 from utility.process_utils import setup_process
 from utility.RTI_utils import generate_short_id
 from config.networking import (
+    TELEMETRY_PORT,
+    TELEMETRY_TCP_PORT,
     ZMQ_CMD_SOCKET,
     ZMQ_EXEC_STATUS_SOCKET,
+    parse_telemetry_destination,
 )
 import config.xml_parser as read_XML2
 from communication.protocol import (IMMEDIATE, POSE_COMMANDS, QUEUED, RENUMBERED_COMMANDS, kind_of, validate, is_owned,
@@ -805,6 +808,8 @@ RTI_ANSWER_CODES = {
     "set_recipe": ("RTI_REFUSED",),
     "set_telemetry_destination": ("RTI_REFUSED",),
     "set_telemetry_format": ("RTI_REFUSED",),
+    "subscribe_telemetry": ("RTI_REFUSED",),
+    "unsubscribe_telemetry": ("RTI_REFUSED",),
     "set_sound": ("RTI_REFUSED",),
     "stop": ("RTI_REFUSED",),
     "store_gripper_tool_id": ("RTI_REFUSED",),
@@ -2762,6 +2767,151 @@ def _arg_telemetry_destination(v):
     return dest
 
 
+# --- The UDP telemetry follows the reader that asked for it (2026-12-03, user: "build it") ---------------------------
+# subscribe_telemetry: the stream goes to the ASKING connection's own address — taken from the connection, never from
+# an argument, so it can only ever be one machine (no broadcast, no multicast: docs/udp_telemetry_format.md 1.1) — for
+# as long as that connection lives. When the reader unsubscribes, disconnects or dies (the keepalive above notices a
+# pulled cable in ~11 s), the stream goes back to system.xml's <telemetry destination>, the robot itself as shipped.
+# One reader at a time: RTI has one destination, so a second reader is REFUSED and told who has the stream (the
+# user's choice; a running recording is never cut by someone starting a plot). No control of the robot is needed —
+# monitoring is never exclusive (communication/protocol.py ALWAYS_OPEN). set_telemetry_destination (any address, the
+# control holder's command) overrides: accepted by RTI, it ends the subscription.
+_TELEMETRY_START = str(_sys["telemetry"]["destination"])    # what RTI starts with and what the stream goes back to
+_telemetry_by = None                    # the connection the UDP telemetry follows, or None
+_telemetry_to = None                    # its address: what RTI's destination must be while it is followed
+_telemetry_lock = threading.Lock()      # guards the two above; never held while asking RTI
+TELEMETRY_KEEP_S = 1.0                  # at most one re-send per this long when RTI's destination is not the reader's
+
+
+def _telemetry_reader():
+    """(connection, address) of the reader the UDP telemetry follows, or (None, None)."""
+    with _telemetry_lock:
+        return _telemetry_by, _telemetry_to
+
+
+def _handle_subscribe_telemetry(args, cid, conn):
+    """subscribe_telemetry() — the UDP telemetry to this connection's own address until it unsubscribes or leaves.
+    Refused (REJECTED, naming the reader) while ANOTHER live connection has the stream; asking again is fine. The
+    claim is made before RTI is asked, so two readers asking at once cannot both win; RTI refusing gives it back."""
+    global _telemetry_by, _telemetry_to
+    command = _fmt_command("subscribe_telemetry", args)
+    if args:
+        msg = f"subscribe_telemetry takes no argument, got {len(args)}: the address is this connection's own"
+        _log_exec_reject(cid, "BAD_ARGS", msg, command=command)
+        return reply(conn, {"id": cid, "status": "error", "code": "BAD_ARGS", "message": msg})
+    try:
+        dest = parse_telemetry_destination(conn.getpeername()[0])
+    except (OSError, ValueError) as e:
+        msg = f"subscribe_telemetry: this connection's address cannot be read ({e})"
+        _log_exec_reject(cid, "REJECTED", msg, command=command)
+        return reply(conn, {"id": cid, "status": "error", "code": "REJECTED", "message": msg})
+    with _telemetry_lock:
+        was = (_telemetry_by, _telemetry_to)
+        with _clients_lock:
+            held = was[0] is not None and was[0] is not conn and was[0] in active_clients
+        if not held:
+            _telemetry_by, _telemetry_to = conn, dest
+    if held:
+        msg = (f"subscribe_telemetry: the UDP telemetry already goes to {_client_origin(was[0])} — one reader at a "
+               f"time. The recorder link (TCP port {TELEMETRY_TCP_PORT}) is a second way to read every packet")
+        _log_exec_reject(cid, "REJECTED", msg, command=command)
+        return reply(conn, {"id": cid, "status": "error", "code": "REJECTED", "message": msg})
+    if _answered(conn, cid, command, f"set_telemetry_destination:{dest}",
+                 data={"destination": dest, "port": TELEMETRY_PORT}):
+        if was[0] is not conn:
+            log_tcp.info("the UDP telemetry follows %s: %s:%d until it leaves", _client_origin(conn), dest,
+                         TELEMETRY_PORT)
+        return
+    with _telemetry_lock:                       # RTI refused (not running, ...): nothing follows this connection
+        if _telemetry_by is conn:
+            _telemetry_by, _telemetry_to = (None, None) if was[0] is not conn else was
+
+
+def _handle_unsubscribe_telemetry(args, cid, conn):
+    """unsubscribe_telemetry() — the reader gives the stream back: system.xml's destination again. From a connection
+    the stream does not follow: ok, nothing changes (a reader's close() after someone else took the stream)."""
+    global _telemetry_by, _telemetry_to
+    command = _fmt_command("unsubscribe_telemetry", args)
+    if args:
+        msg = f"unsubscribe_telemetry takes no argument, got {len(args)}"
+        _log_exec_reject(cid, "BAD_ARGS", msg, command=command)
+        return reply(conn, {"id": cid, "status": "error", "code": "BAD_ARGS", "message": msg})
+    with _telemetry_lock:
+        mine = _telemetry_by is conn
+        was = (_telemetry_by, _telemetry_to)
+        if mine:
+            _telemetry_by, _telemetry_to = None, None
+    if not mine:
+        return _reply_answer(conn, cid, command, None)
+    if _answered(conn, cid, command, f"set_telemetry_destination:{_TELEMETRY_START}"):
+        log_tcp.info("the UDP telemetry goes back to %s: %s unsubscribed", _TELEMETRY_START, _client_origin(conn))
+        return
+    with _telemetry_lock:                       # RTI refused: the stream still follows this reader
+        if _telemetry_by is None:
+            _telemetry_by, _telemetry_to = was
+
+
+def _handle_set_telemetry_destination(args, cid, conn):
+    """set_telemetry_destination <address> — checked (_arg_telemetry_destination), passed to RTI, answered with RTI's
+    verdict, as before. It OVERRIDES a reader's subscription: accepted, the stream no longer follows that reader, and
+    its leaving changes nothing. The subscription is set aside BEFORE RTI is asked (the status watcher re-sends a
+    followed reader's address) and put back when RTI refuses."""
+    global _telemetry_by, _telemetry_to
+    if len(args) != 1:
+        msg = f"set_telemetry_destination needs 1 arg(s), got {len(args)}"
+        _log_exec_reject(cid, "BAD_ARGS", msg, command="set_telemetry_destination")
+        return reply(conn, {"id": cid, "status": "error", "code": "BAD_ARGS", "message": msg})
+    try:
+        dest = _arg_telemetry_destination(args[0])
+    except ValueError as e:
+        msg = f"set_telemetry_destination: {list(args)} — expected {e}"
+        _log_exec_reject(cid, "BAD_ARGS", msg, command="set_telemetry_destination")
+        return reply(conn, {"id": cid, "status": "error", "code": "BAD_ARGS", "message": msg})
+    with _telemetry_lock:
+        was = (_telemetry_by, _telemetry_to)
+        _telemetry_by, _telemetry_to = None, None
+    if _answered(conn, cid, _fmt_command("set_telemetry_destination", list(args)), f"set_telemetry_destination:{dest}"):
+        if was[0] is not None:
+            log_tcp.warning("the UDP telemetry no longer follows %s: set_telemetry_destination(%s) by %s",
+                            _client_origin(was[0]), dest, _client_origin(conn))
+        return
+    with _telemetry_lock:
+        if _telemetry_by is None:
+            _telemetry_by, _telemetry_to = was
+
+
+def _restore_telemetry(conn, why):
+    """The reader the UDP telemetry followed has gone: back to system.xml's destination (RTI logs the change). Safe
+    for any connection; -> True when it was the reader. The executor's own message: nobody waits for RTI's answer."""
+    global _telemetry_by, _telemetry_to
+    with _telemetry_lock:
+        if conn is None or _telemetry_by is not conn:
+            return False
+        _telemetry_by, _telemetry_to = None, None
+    send_to_rti(f"set_telemetry_destination:{_TELEMETRY_START}", None, "TCP")
+    log_tcp.info("the UDP telemetry goes back to %s: %s %s", _TELEMETRY_START, _client_origin(conn), why)
+    return True
+
+
+_telemetry_kept = [0.0]                  # time.monotonic() of the last re-send (the status watcher's thread only)
+
+
+def _keep_telemetry_subscription(now=None):
+    """Called by the status watcher: while a reader is followed and RTI runs, RTI's destination must be that reader's
+    address. An RTI that restarted starts with system.xml's again — the reader is still connected, so its address is
+    sent again (no answer wanted), at most once per TELEMETRY_KEEP_S. -> True when it re-sent."""
+    conn, dest = _telemetry_reader()
+    if conn is None or not _rti_alive():
+        return False
+    now = time.monotonic() if now is None else now
+    if _telemetry_status().get("destination") in (None, dest) or now - _telemetry_kept[0] < TELEMETRY_KEEP_S:
+        return False
+    _telemetry_kept[0] = now
+    send_to_rti(f"set_telemetry_destination:{dest}", None, "TCP")
+    log_tcp.info("the UDP telemetry follows %s again: %s (RTI had another destination)", _client_origin(conn), dest)
+    return True
+
+
 def _telemetry_status() -> dict:
     """RTI's packets as RTI last published them (shared_data.telemetry_status): {} before RTI has started."""
     try:
@@ -3490,8 +3640,11 @@ IMMEDIATE_HANDLERS = {
     "set_recipe":               _forward_fmt("set_recipe", "set_recipe", 1, (_arg_recipe,)),
     "set_telemetry_format":     _forward_fmt("set_telemetry_format", "set_telemetry_format", 1,
                                              (_arg_one_of("text", "binary"),)),
-    "set_telemetry_destination": _forward_fmt("set_telemetry_destination", "set_telemetry_destination", 1,
-                                              (_arg_telemetry_destination,)),
+    # Where the UDP telemetry goes: any address (the control holder), or the asking reader's own for as long as it
+    # is connected (anyone: a read) — one reader at a time (2026-12-03)
+    "set_telemetry_destination": _handle_set_telemetry_destination,
+    "subscribe_telemetry":       _handle_subscribe_telemetry,
+    "unsubscribe_telemetry":     _handle_unsubscribe_telemetry,
     "rti_set_start_pose_check": _forward_fmt("rti_set_start_pose_check",
                                              "rti_set_start_pose_check", 1, (_arg_switch,)),
     "rti_set_lowpass":  _forward_fmt("rti_set_lowpass", "rti_set_lowpass", 1, (_arg_nonneg,)),
@@ -3802,6 +3955,10 @@ def status_watcher():
         except Exception:                           # noqa: BLE001 — logged; the status stream must go on
             errors.note()
         try:
+            _keep_telemetry_subscription()          # a followed reader keeps its stream over an RTI restart
+        except Exception as e:                      # noqa: BLE001 — never the status stream
+            log_status.error(f"telemetry subscription check failed: {e}")
+        try:
             _check_jog_alive()                      # a held jog's dead-man (2026-11-18 review G3)
         except Exception as e:                      # noqa: BLE001 — never the status stream
             log_status.error(f"jog keep-alive check failed: {e}")
@@ -4068,6 +4225,7 @@ def handle_client(conn, addr):
         _stop_if_left_moving(conn, f"{ip}:{port}")
         # A dropped TCP connection must never hold the robot hostage.
         _release_control(conn, "disconnected")
+        _restore_telemetry(conn, "disconnected")   # the UDP telemetry does not outlive its reader (2026-12-03)
         global _jog_conn
         _forget_jog_alive(conn)                # (its jog is stopped just below)
         if _jog_conn is conn:                  # its jog must not outlive it (2026-10-24)

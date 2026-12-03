@@ -15,6 +15,17 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Added
 
+- **A program asks the robot for its UDP telemetry, and gets it for as long as it is connected.**
+  `robot.subscribe_telemetry()` sends the packets (port 30003) to the asking program's own computer;
+  `robot.unsubscribe_telemetry()`, a disconnect or a lost connection (noticed within about 11 s) sends them back to
+  system.xml's destination, the robot itself as shipped. A restart of the real-time process does not end it. The
+  address is the connection's own, never one the program names, so no other device gets a packet; no control of the
+  robot is needed. The robot has one UDP destination, so one reader at a time: a second one is refused (`REJECTED`)
+  and told who has the packets — it reads the recorder link instead (TCP port 30004).
+  `TelemetryClient(robot_ip, transport="udp")` and `tools/show_packets.py --udp` ask by themselves when they
+  connect and give the packets back when they close (`subscribe=False` only listens).
+  `set_telemetry_destination()` by the client in control still sends them to any address, and ends a reader's
+  subscription.
 - For simulators: `robots/PAR6_actuators.json` holds each joint's actuator values in joint units — torque and speed
   limits, the drive's gains, the rotor's inertia at the joint, friction — generated from the robot XML by
   `tools/make_actuator_file.py` (run it again after changing gains, limits or friction; `--check` compares).
@@ -101,9 +112,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
   packets stay on the robot (was: broadcast to `255.255.255.255`). Broadcast, one packet a tick (250 a second, 424
   bytes since the binary packets of 4.0.0, about 230 before), made a Wi-Fi router fill its 2.4 GHz channel: the
   devices on that network lost their connection for as long as the robot was plugged in. A program on a PC that reads
-  the UDP telemetry (`TelemetryClient(transport="udp")`, `tools/show_packets.py --udp`, an api_test run from a PC)
-  now calls `robot.set_telemetry_destination("<the PC's address>")` first, or system.xml names that PC. Programs on
-  the robot, the recorder link (TCP port 30004) and the packets of an RTI or SOFT_RTI stream are unchanged.
+  the UDP telemetry with a socket of its own (an api_test run from a PC) now calls `robot.subscribe_telemetry()`
+  first (see Added), or system.xml names that PC; `TelemetryClient(transport="udp")` and
+  `tools/show_packets.py --udp` ask by themselves. Programs on the robot, the recorder link (TCP port 30004) and
+  the packets of an RTI or SOFT_RTI stream are unchanged.
   `"broadcast"` stays a value you can choose, for a wired network with no Wi-Fi on it; the robot's log then warns
   (RTI.log at the start, high_level.log at `set_telemetry_destination`), as it does for a subnet's own broadcast
   address and for a multicast group.

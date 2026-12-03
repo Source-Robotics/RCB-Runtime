@@ -2734,9 +2734,11 @@ class RobotClient:
         recipe, `set_recipe()`, in the format of `set_telemetry_format()`) over UDP
         to port 30003 of this destination. As shipped that is the robot itself:
         nothing goes onto the network, and a program on the robot reads the
-        packets there. Give your PC's address to receive them on that PC. The
-        packets to a PC paired in RTI or SOFT_RTI mode and to a program on TCP
-        port 30004 do not depend on it.
+        packets there. Give your PC's address to receive them on that PC, until
+        the robot's real-time process restarts; `subscribe_telemetry()` does it
+        without an address and without control, for as long as the program is
+        connected. The packets to a PC paired in RTI or SOFT_RTI mode and to a
+        program on TCP port 30004 do not depend on it.
 
         Args:
             address: One PC's IPv4 address, such as `"192.168.1.20"`,
@@ -2772,13 +2774,103 @@ class RobotClient:
             the robot dropped because the program stopped reading.
 
         See also:
-            `set_telemetry_format()`, `set_recipe()`
+            `subscribe_telemetry()`, `set_telemetry_format()`, `set_recipe()`
 
         Examples:
             >>> robot.set_telemetry_destination("192.168.1.20")
             >>> robot.set_telemetry_destination("127.0.0.1")
         """
         self._immediate("set_telemetry_destination", [str(address).strip()])
+
+    def subscribe_telemetry(self) -> str:
+        """Send the robot's UDP telemetry to this computer while connected.
+
+        Every control tick the robot sends its telemetry packet (the active
+        recipe, `set_recipe()`, in the format of `set_telemetry_format()`) over
+        UDP to port 30003 of one destination: as shipped the robot itself. After
+        this call the destination is this computer, at the address the robot
+        sees this connection come from, and a program here reads the packets on
+        its UDP port 30003. The packets follow this connection. When it calls
+        `unsubscribe_telemetry()`, disconnects or is lost (the robot notices
+        within about 11 s), they go back to the destination the robot started
+        with. A restart of the robot's real-time process does not end it. No
+        control of the robot is needed, and no other device gets a packet.
+
+        The robot has one destination, so one reader at a time: while another
+        connected client has the packets, this call is refused and the message
+        names that client. A second program reads every packet on the recorder
+        link instead (TCP port 30004, `robotclient.TelemetryClient`).
+        `robotclient.TelemetryClient(robot_ip, transport="udp")` makes this call
+        itself, over a connection of its own.
+
+        Returns:
+            The address the robot now sends the packets to, such as
+            `"192.168.1.20"`. Behind a network address translation it is not
+            this computer's own address (`local_ip()`), and the packets do not
+            arrive.
+
+        Raises:
+            CommandRejected: Another connected client has the packets. Or RTI
+                refused it or did not answer within 1 s (`Errors:`).
+            RobotTimeout: The robot did not answer within 5 s.
+            RobotConnectionError: The client is not connected.
+
+        Errors:
+            REJECTED: Another connected client has the packets. The message
+                names it.
+            BAD_ARGS: The message carried an argument. The command takes none:
+                the address is the connection's own.
+            RTI_REFUSED: RTI could not use the address. The message says why.
+            RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
+                responding. The command may still have taken effect.
+
+        Note:
+            `set_telemetry_destination()` by the client in control overrides
+            it: the packets go where that call says and no longer follow this
+            connection. A robot whose software does not have this command
+            answers `UNKNOWN_CMD`; there, call
+            `set_telemetry_destination(robot.local_ip())`.
+
+        See also:
+            `unsubscribe_telemetry()`, `set_telemetry_destination()`,
+            `set_recipe()`, `set_telemetry_format()`
+
+        Examples:
+            >>> robot.subscribe_telemetry()
+            '192.168.1.20'
+        """
+        return str((self._immediate("subscribe_telemetry", []) or {}).get("destination", ""))
+
+    def unsubscribe_telemetry(self) -> None:
+        """Stop the robot's UDP telemetry to this computer.
+
+        After `subscribe_telemetry()` on this connection, the packets go back to
+        the destination the robot started with: system.xml's
+        `<telemetry destination=...>`, the robot itself as shipped. On a
+        connection the packets do not follow, nothing changes and the robot
+        answers ok. Disconnecting does the same without this call.
+
+        Raises:
+            CommandRejected: RTI refused it or did not answer within 1 s
+                (`Errors:`).
+            RobotTimeout: The robot did not answer within 5 s.
+            RobotConnectionError: The client is not connected.
+
+        Errors:
+            BAD_ARGS: The message carried an argument. The command takes none.
+            RTI_REFUSED: RTI could not use the address. The message says why.
+            RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
+                responding. The command may still have taken effect.
+
+        See also:
+            `subscribe_telemetry()`, `set_telemetry_destination()`
+
+        Examples:
+            >>> robot.subscribe_telemetry()
+            '192.168.1.20'
+            >>> robot.unsubscribe_telemetry()
+        """
+        self._immediate("unsubscribe_telemetry", [])
 
     def stop(self, wait: bool | None = None) -> None:
         """Stop the robot's motion and cancel every queued move.

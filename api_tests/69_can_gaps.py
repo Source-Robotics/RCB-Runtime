@@ -1004,7 +1004,7 @@ def run_session(args, cfg, order, out_dir):
         time.sleep(0.5)
         if newest_tick(capture) is None:
             print(f"No telemetry of the {RECIPE} recipe is arriving on UDP 30003. "
-                  "On a PC, call robot.set_telemetry_destination(\"<this PC's address>\") first: as shipped the robot "
+                  "On a PC, call robot.subscribe_telemetry() first: as shipped the robot "
                   "sends its telemetry to itself. Nothing moved.")
             return 2, None
         run["threads"] = thread_snapshot()

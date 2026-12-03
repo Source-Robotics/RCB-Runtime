@@ -69,6 +69,10 @@ ALWAYS_OPEN = frozenset({
     # capture into a file on the robot.
     "get_health", "set_log_level", "capture_telemetry", "stop_capture",
     "get_joint_walls",
+    # A reader asks for the UDP telemetry at ITS OWN address, for as long as it is connected (2026-12-03): a read. The
+    # address is the connection's, never an argument, so it cannot name every device on the network, and a second
+    # reader is refused instead of cutting the first. set_telemetry_destination (ANY address) stays OWNED.
+    "subscribe_telemetry", "unsubscribe_telemetry",
     # The first-run check's data (2026-10-18): what the drives, the CAN bus and the box's inputs report.
     "get_hardware",
     # Every part's version (2026-10-21): the runtime, the OS, the description package, the box, each drive.
@@ -354,6 +358,9 @@ COMMAND_RULES = {
     # RTI's packets (2026-11-26, TODO/p4_recording_plan.md 2B): text / binary, and where the UDP telemetry goes
     "set_telemetry_format":     (IMMEDIATE, None, None, False),
     "set_telemetry_destination": (IMMEDIATE, None, None, False),
+    # ...and to the reader that asks, while it is connected (2026-12-03; open to every client: ALWAYS_OPEN)
+    "subscribe_telemetry":      (IMMEDIATE, None, None, False),
+    "unsubscribe_telemetry":    (IMMEDIATE, None, None, False),
     "rti_set_start_pose_check": (IMMEDIATE, None, None, False),
     "rti_set_lowpass":          (IMMEDIATE, None, None, False),
     # Gripper immediate controls (distinct from the queued open_gripper / close_gripper / move_gripper

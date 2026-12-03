@@ -495,8 +495,9 @@ Consequences worth stating plainly:
   which stops accidents and stops nothing else. An attacker on the same L2 segment can
   inject motion commands.
 - **Telemetry stays on the robot as shipped** (`<telemetry destination="127.0.0.1"/>` in
-  `config/system.xml`). Sent to a PC (`robot.set_telemetry_destination("<its address>")`,
-  or that address in `system.xml`) it travels in the clear. `destination="broadcast"`
+  `config/system.xml`). Sent to a PC (a program there asks with `robot.subscribe_telemetry()`
+  and gets it while connected; or `robot.set_telemetry_destination("<its address>")`, or that
+  address in `system.xml`) it travels in the clear. `destination="broadcast"`
   gives the full robot state to every device on the network, 250 packets a second: a
   Wi-Fi router repeats each one at its slowest rate, which can take a 2.4 GHz network
   down completely. Use it only on a wired network with no Wi-Fi on it.
