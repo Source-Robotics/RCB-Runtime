@@ -385,7 +385,7 @@
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.183</kt>
             <Ilim>2100</Ilim> 
-            <voltage_limit>6000</voltage_limit>  <!-- 2026-12-02: kept. Not capped by the voltage at speed; its speed loop is tuned first --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <voltage_limit>20000</voltage_limit>  <!-- 2026-12-03: 6000 -> 20000 with the gains below: J5's position-mode jog at 60 / 75 / 90 % of its speed limit clean at 20 V (TODO/loop_tuning_reevaluation_2026-12-02.md) --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
             <Velocity_limit>80000</Velocity_limit>
             <joint_velocity_limit>7.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
             <joint_acceleration_limit>51.3</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 15.4. See joint 0. Shared with EXEC and JOG. -->
@@ -407,12 +407,13 @@
             </rti_limits>
             <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
             <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 5, KPV 0.015, KIV 0.0005, KIIQ 1, KPIQ 7 -->
-            <KPP>94</KPP>
-            <KPV>0.04</KPV>
-            <KIV>0.0005</KIV>
+            <KPP>59</KPP> <!-- 2026-12-03: was 94. With the slower speed loop (KPV 0.028) 94 overshoots ~18 % on 0.5 deg steps; 59: 10 % (47: 6 %; tools/loop_steps.py position sweep). 59 for the settle at rest: an up move ends ~0.03 deg short (the gravity-model error + friction, left to the slow speed integral) and is within 2 ticks in 0.37-0.52 s (47: 0.67 s; the old 94 / 0.04 / 0.0005: at once) -->
+            <KPV>0.028</KPV> <!-- 2026-12-03: was 0.04. At 75 % (331 deg/s) J5 buzzed at ~300 Hz (its rotor mode, ~272 Hz) and the motion guard stopped it: the edge in motion ~0.035-0.04 there, 0.046 at slow speed with the 150 Hz current loop below. 0.028 = 0.61 x the slow-speed edge, ~0.7-0.8 x the one at 75 % -->
+            <KIV>0.000105</KIV> <!-- 2026-12-03: was 0.0005 (integral corner 12 Hz): the speed loop's damping fell at speed, as on J4. 0.000105 keeps the corner at 3.7 Hz with KPV 0.028 -->
             <!-- 2026-12-01: TRIED the current loop at 500 Hz (KIIQ 0.55292, KPIQ 8.44772, from Grey Carbon's stored R and L) with a 40 Hz speed estimate: 12-21 % better tracking in short moves, but in the speed tests (jogs at 110-154 deg/s) the speed OSCILLATED ~5 Hz and the guard stopped J4 from 132 deg/s and J5 at 110 deg/s; this tune wobbles less (TODO/gains_tuning_plan.md T3). Back to it (the user) until the speed loops are tuned across the whole speed range (T4); then the faster current loop again. 500 Hz with a 60 Hz estimate OSCILLATES at rest. -->
-            <KIIQ>0.1</KIIQ>
-            <KPIQ>1.2</KPIQ>
+            <!-- 2026-12-03: the current loop at 150 Hz (from J5's R 1.1 ohm / L 2.6 mH; was KPIQ 1.2 / KIIQ 0.1 = 71 Hz). Against 71 Hz with the same speed gains: the 300 Hz bump where a 75 % jog starts braking is gone and the position steps overshoot 2-3 % less; the 250 Hz setpoint line in the current 2 x at slow speed (11 vs 5 mA), 1.7 x at 75 %. It lowers the slow-speed edge (KPV 0.070 -> 0.046). 250 Hz: worse (the guard stopped a 75 % jog) -->
+            <KIIQ>0.16588</KIIQ>
+            <KPIQ>2.5343</KPIQ>
             <speed_estimate_hz>60</speed_estimate_hz> <!-- the drive's default; 40 went with the 500 Hz loop (above) -->
             <KP>0.12</KP>
             <KD>0.002</KD>

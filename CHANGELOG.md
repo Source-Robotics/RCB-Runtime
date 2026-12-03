@@ -146,7 +146,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
   limit. The tracking in short moves and the hold at rest are unchanged.
 - PAR6's J4: voltage limit 20 V (was 6 V) and speed-loop integral gain KIV 0.00015 (was 0.0005). With the old gain the
   joint's speed loop lost most of its damping at speed and J4 oscillated at about 20 Hz at 75 % of its speed limit;
-  now it runs at 75 % and 97 % of its speed limit without oscillating. J5 is unchanged so far.
+  now it runs at 75 % and 97 % of its speed limit without oscillating.
+- PAR6's J5: voltage limit 20 V (was 6 V), current loop about 150 Hz (KPIQ 2.5343, KIIQ 0.16588; was 1.2 / 0.1, about
+  71 Hz), speed loop KPV 0.028 / KIV 0.000105 (was 0.04 / 0.0005) and position gain KPP 59 (was 94). With the old gains
+  J5 buzzed at about 300 Hz at 75 % of its speed limit and the motion guard stopped it; now it runs at 60 %, 75 % and
+  90 % without buzzing, also while braking. The lower position gain keeps small steps to about 10 % overshoot with the
+  slower speed loop; in normal motion the drive gets the speed feedforward, so the gain only corrects what is left.
 - PAR6: every joint states the drive's own 60 Hz speed estimate; the gains are unchanged. (A 500 Hz current loop on
   J4 / J5 with a 40 Hz estimate tracked short moves 12-21 % better but let the speed oscillate in fast jogs; it waits
   for the speed loops to be tuned across the whole speed range.)
