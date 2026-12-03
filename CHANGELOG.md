@@ -96,6 +96,17 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Changed
 
+- **The robot's UDP telemetry no longer goes to every device on the network.** As shipped (`config/system.xml`
+  `<telemetry destination="127.0.0.1"/>`), and for a system.xml that names no destination or an unreadable one, the
+  packets stay on the robot (was: broadcast to `255.255.255.255`). Broadcast, one packet a tick (250 a second, 424
+  bytes since the binary packets of 4.0.0, about 230 before), made a Wi-Fi router fill its 2.4 GHz channel: the
+  devices on that network lost their connection for as long as the robot was plugged in. A program on a PC that reads
+  the UDP telemetry (`TelemetryClient(transport="udp")`, `tools/show_packets.py --udp`, an api_test run from a PC)
+  now calls `robot.set_telemetry_destination("<the PC's address>")` first, or system.xml names that PC. Programs on
+  the robot, the recorder link (TCP port 30004) and the packets of an RTI or SOFT_RTI stream are unchanged.
+  `"broadcast"` stays a value you can choose, for a wired network with no Wi-Fi on it; the robot's log then warns
+  (RTI.log at the start, high_level.log at `set_telemetry_destination`), as it does for a subnet's own broadcast
+  address and for a multicast group.
 - PAR6's homing ends at the standby pose [0, −105, 165, 0, −40, 180]° (was [90, −126.05, 140.6, 0, −28.6, 180]°). J1
   turns about 168° from its homing endstop at the end, over 3 s, so homing takes about 1 s longer.
 - PAR6's park pose is [0, −134, 116, 0, −30, 180]° (was [0, −90, 180, 0, 0, 180]°, now `dh_reference`): folded just

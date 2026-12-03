@@ -485,7 +485,7 @@ environment, which carries different versions and is **not** what runs the robot
 | command hub (TCP, JSON) | 29000 | `0.0.0.0` | source IP must be in `ALLOWED_IPS` |
 | RTI command stream (UDP) | 30001 | `0.0.0.0` | source IP must match the paired PC |
 | RTI state stream (UDP) | → 30002 | — | unicast to the paired PC |
-| telemetry broadcast (UDP) | → 30003 | — | **the entire subnet**, unauthenticated |
+| telemetry (UDP) | → 30003 | — | the robot itself as shipped; one PC, or **the entire subnet**, if you set it so — unauthenticated |
 | operator dashboard (HTTP) | 8081 | `0.0.0.0` | **anyone who can reach it** — no login, no allowlist |
 | motor tuner / firmware flasher (HTTP, tools) | 8082 / 8083 | `0.0.0.0` | anyone, while the tool runs |
 
@@ -494,10 +494,12 @@ Consequences worth stating plainly:
 - **UDP source addresses are trivially spoofed.** The RTI filter checks the sender's IP,
   which stops accidents and stops nothing else. An attacker on the same L2 segment can
   inject motion commands.
-- **Telemetry is broadcast in the clear** to `255.255.255.255` by default — full robot
-  state to every device on the network. Set `TELEMETRY_DESTINATION` in
-  `config/networking.py` to your dashboard's IP to make it unicast (this also fixes the
-  WiFi degradation documented there).
+- **Telemetry stays on the robot as shipped** (`<telemetry destination="127.0.0.1"/>` in
+  `config/system.xml`). Sent to a PC (`robot.set_telemetry_destination("<its address>")`,
+  or that address in `system.xml`) it travels in the clear. `destination="broadcast"`
+  gives the full robot state to every device on the network, 250 packets a second: a
+  Wi-Fi router repeats each one at its slowest rate, which can take a 2.4 GHz network
+  down completely. Use it only on a wired network with no Wi-Fi on it.
 - **`ALLOWED_IPS` gates the TCP hub only.** The RTI UDP return path follows whatever
   address the PC's TCP socket reports, so it needs no entry.
 - **The dashboard has no login.** Anyone who can open `http://<robot>:8081` can enable the

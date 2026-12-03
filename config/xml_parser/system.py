@@ -130,10 +130,12 @@ def load_system_config(system_xml_path: str | Path, robots_dir: str | Path) -> d
         can_read_first = 1
     # <telemetry format="text|binary" destination="..."/> (2026-11-26, TODO/p4_recording_plan.md 2B): RTI's state and
     # telemetry packets at every RTI start. format: text ("tag:v,v,...", TELEMETRY_FORMAT 1) or binary (2: a map and
-    # exact float64 values, robotclient/telemetry.py). destination: where the UDP telemetry goes — "broadcast" /
-    # 255.255.255.255 (every device on the network) or one PC's IPv4 address. Missing -> binary, broadcast (binary the
-    # default since 2026-11-26, the user); a bad value -> that default with a warning. set_telemetry_format /
-    # set_telemetry_destination change them while RTI runs.
+    # exact float64 values, robotclient/telemetry.py). destination: where the UDP telemetry goes — 127.0.0.1 (the robot
+    # itself), one PC's IPv4 address, or "broadcast" / 255.255.255.255 (every device on the network). Missing -> binary
+    # (the default since 2026-11-26, the user), to the robot itself (config.networking.TELEMETRY_DESTINATION; it was
+    # broadcast until 2026-12-03, when the stream took a 2.4 GHz Wi-Fi network down — the user: "this should never
+    # happen again"); a bad value -> that default with a warning. NEVER make broadcast a default again
+    # (test_telemetry_binary I). set_telemetry_format / set_telemetry_destination change them while RTI runs.
     telemetry = _parse_telemetry(root.find("telemetry"))
     # <drive_watchdog_ms>: every drive's CAN watchdog in ms (2026-10-13, user: "normal times" — it was 5000 per drive in
     # the robot / gripper XMLs, a bring-up value, no longer read). One value for every drive: it is about RTI's link,
@@ -408,9 +410,10 @@ def _parse_sound(elem: ET.Element | None) -> dict:
 
 def _parse_telemetry(elem: ET.Element | None) -> dict:
     """<telemetry format=... destination=...> in system.xml -> {"format": "binary" | "text", "destination": an IPv4
-    address}. Missing -> binary, broadcast; a bad value -> that default with a warning."""
-    from config.networking import TELEMETRY_FORMATS, parse_telemetry_destination
-    out = {"format": "binary", "destination": "255.255.255.255"}
+    address}. Missing -> binary, to the robot itself (TELEMETRY_DESTINATION, never broadcast); a bad value -> that
+    default with a warning."""
+    from config.networking import TELEMETRY_DESTINATION, TELEMETRY_FORMATS, parse_telemetry_destination
+    out = {"format": "binary", "destination": TELEMETRY_DESTINATION}
     if elem is None:
         return out
     fmt = (elem.get("format") or "binary").strip().lower()
@@ -423,7 +426,8 @@ def _parse_telemetry(elem: ET.Element | None) -> dict:
         try:
             out["destination"] = parse_telemetry_destination(dest)
         except ValueError as e:
-            logger.warning("system.xml <telemetry destination=%r>: %s — broadcast", dest, e)
+            logger.warning("system.xml <telemetry destination=%r>: %s — %s (the robot itself)", dest, e,
+                           TELEMETRY_DESTINATION)
     return out
 
 

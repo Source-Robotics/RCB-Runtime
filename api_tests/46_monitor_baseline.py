@@ -62,7 +62,7 @@ GLITCH_DEG = 3.0                # an arm cannot move this far in one 4 ms tick (
 
 # ----------------------------------------------------------------------------- telemetry capture
 class Capture:
-    """Receives the robot's per-tick telemetry broadcast on this machine."""
+    """Receives the robot's per-tick UDP telemetry on this machine (the robot sends it to itself as shipped)."""
     def __init__(self, port=TELEMETRY_PORT):
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -417,8 +417,9 @@ def main():
         time.sleep(0.5)
         probe = to_arrays(capture.packets[-50:])
         if probe["tick"].size == 0:
-            print("No telemetry with the monitor_baseline fields is arriving on UDP 30003 — is RTI's "
-                  "telemetry going somewhere else (config/networking.py TELEMETRY_DESTINATION)? Nothing moved.")
+            print("No telemetry with the monitor_baseline fields is arriving on UDP 30003. "
+                  "On a PC, call robot.set_telemetry_destination(\"<this PC's address>\") first: as shipped the robot "
+                  "sends its telemetry to itself. Nothing moved.")
             return 2
         capture.packets.clear()
         time.sleep(2.0)                                   # 2 s of quiet standstill first
@@ -511,7 +512,9 @@ def listen_session(args):
         robot.release_control()
         time.sleep(0.5)
         if to_arrays(capture.packets[-50:])["tick"].size == 0:
-            print("No telemetry with the monitor_baseline fields is arriving on UDP 30003. Nothing recorded.")
+            print("No telemetry with the monitor_baseline fields is arriving on UDP 30003. "
+                  "On a PC, call robot.set_telemetry_destination(\"<this PC's address>\") first: as shipped the robot "
+                  "sends its telemetry to itself. Nothing recorded.")
             return 2
         capture.packets.clear()
         print(f"Recording for {args.listen:.0f} s. Control is FREE — run your normal programs now "

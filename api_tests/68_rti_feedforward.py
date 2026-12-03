@@ -502,7 +502,9 @@ def run_session(args, cfg, senders, set_order):
         robot.set_recipe(RECIPE)
         time.sleep(0.5)
         if capture.last_tick() is None:
-            print("No telemetry with the tracking fields is arriving on UDP 30003. Nothing moved.")
+            print("No telemetry with the tracking fields is arriving on UDP 30003. "
+                  "On a PC, call robot.set_telemetry_destination(\"<this PC's address>\") first: as shipped the robot "
+                  "sends its telemetry to itself. Nothing moved.")
             return 2, None
         robot.set_inertia_comp(True)
         robot.set_coriolis_comp(True)

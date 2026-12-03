@@ -38,24 +38,25 @@ logger = logging.getLogger("rti.net")  # docs/logging.md "Logger names"
 
 GUI_PORT             = 8081   # NiceGUI web dashboard (local)
 
-# --- Telemetry broadcast (robot → local network, always running) ---
-TELEMETRY_PORT        = 30003  # Destination port for UDP broadcast telemetry
+# --- UDP telemetry (one packet a tick, always running) ---
+TELEMETRY_PORT        = 30003  # Destination port of the UDP telemetry
 TELEMETRY_TCP_PORT    = 30004  # RTI listens: a recorder connects and gets every tick's packet (2026-11-26, P4)
 SOURCE_PORT_BROADCAST = 30030  # Robot's fixed source port for telemetry sends
 
-# Destination address for telemetry packets.
-#   "255.255.255.255" — limited broadcast: every device on the subnet receives
-#       every packet. Simple, zero config.  Bad on WiFi: AP sends every packet
-#       at the base rate (1–6 Mbps), wakes all sleeping clients 333×/s, starves
-#       unicast traffic → WiFi clients lose connectivity at high rates.
-#   Specific IP      — unicast: only the dashboard PC receives the packets.
-#       Switch handles it as a normal unicast frame; no airtime penalty; WiFi
-#       clients are not disturbed.  Change this to your dashboard PC's IP to
-#       fix WiFi degradation.  You can still run multiple dashboards by setting
-#       this to the subnet's directed broadcast (e.g. "192.168.0.255"), which
-#       does NOT hit the WiFi base-rate penalty on most managed APs (unlike
-#       255.255.255.255 which is delivered at the mandatory lowest rate).
-TELEMETRY_DESTINATION = "255.255.255.255"   # ← change to dashboard PC IP to fix WiFi
+# Where the UDP telemetry goes when nothing says otherwise: THE ROBOT ITSELF. It is the fallback of system.xml's
+# <telemetry destination> (config/xml_parser/system.py) and of broadcast_udp_telemetry(); the file ships the same value.
+#   "127.0.0.1"       — nothing goes onto the network. A program on the robot reads the packets on port 30003; a PC
+#       reads the recorder link (TCP 30004) or asks for the packets: robot.set_telemetry_destination("<its address>").
+#   one PC's address  — unicast: that PC only. A switch and a Wi-Fi router pass it like any other traffic.
+#   "255.255.255.255" (TELEMETRY_BROADCAST, "broadcast") — every device on the network gets every packet. A Wi-Fi
+#       router has to repeat each one at its SLOWEST rate (as a rule 1 Mbit/s on 2.4 GHz): at that rate 250 packets a
+#       second of 424 bytes need more airtime than there is, and nothing else gets through. A subnet's own broadcast
+#       address (192.168.0.255) and a multicast group are sent the same way — they are no lighter.
+# NEVER make broadcast the default again. It was until 2026-12-03: with the binary packets of 2026-11-26 (424 bytes,
+# the text ones were ~230) the stream took a 2.4 GHz network down whenever the robot was plugged in (the user: "this
+# should never happen again"). test_telemetry_binary I holds the defaults; RTI.log warns when someone chooses it.
+TELEMETRY_DESTINATION = "127.0.0.1"
+TELEMETRY_BROADCAST   = "255.255.255.255"   # what "broadcast" means; a choice, never a default
 
 # --- RTI mode UDP (robot ↔ external PC, only active in RTI mode) ---
 RTI_RECV_BUF         = 2048   # >> the 101-byte command packet; see drain_rti_udp
@@ -381,9 +382,9 @@ def udp_socket_send_setup():
     # RTI_socket_sender.bind((sender_ip, source_port))  # Bind to the fixed (LOCAL) send port and IP, otherwise it uses ephemeral port (ie it is autoassigned)
 
 
-    # --- Telemetry socket (for broadcasting robot data) ---
+    # --- Telemetry socket (the UDP telemetry) ---
     telemetry_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    # SO_BROADCAST is required when TELEMETRY_DESTINATION is 255.255.255.255.
+    # SO_BROADCAST is required when the destination is 255.255.255.255 (someone's own choice, never the default).
     # It is harmless when sending unicast — the socket still works normally.
     telemetry_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     telemetry_socket.bind(('0.0.0.0', SOURCE_PORT_BROADCAST))
@@ -475,13 +476,14 @@ TELEMETRY_FORMATS = ("text", "binary")   # RTI's packet formats (TELEMETRY_FORMA
 
 
 def parse_telemetry_destination(text) -> str:
-    """Where the UDP telemetry goes, from system.xml or set_telemetry_destination (2026-11-26): an IPv4 address, or
-    "broadcast" for 255.255.255.255 (every device on the network, as before). Raises ValueError for anything else
-    (a host name, 0.0.0.0, IPv6) — RTI sends with a plain sendto and never resolves names inside its tick."""
+    """Where the UDP telemetry goes, from system.xml or set_telemetry_destination (2026-11-26): an IPv4 address
+    (127.0.0.1 = the robot itself, the default), or "broadcast" for 255.255.255.255 (every device on the network: see
+    telemetry_reaches_every_device). Raises ValueError for anything else (a host name, 0.0.0.0, IPv6) — RTI sends with
+    a plain sendto and never resolves names inside its tick."""
     import ipaddress
     text = str(text).strip()
     if text.lower() == "broadcast":
-        return "255.255.255.255"
+        return TELEMETRY_BROADCAST
     try:
         addr = ipaddress.IPv4Address(text)
     except ValueError:
@@ -491,6 +493,38 @@ def parse_telemetry_destination(text) -> str:
     return str(addr)
 
 
+def telemetry_reaches_every_device(dest: str) -> bool:
+    """True when the network delivers a packet for `dest` (an address parse_telemetry_destination returned) to EVERY
+    device on it: 255.255.255.255, a multicast group, or a subnet's own broadcast address (192.168.0.255 on a /24).
+
+    Why it matters (2026-12-03): a Wi-Fi router repeats such packets at its slowest rate, and RTI's one packet a tick
+    filled a 2.4 GHz channel completely. RTI warns in its log for a destination this says True for (at its start and at
+    set_telemetry_destination) — a cold path: this opens a socket, never call it every tick.
+
+    A subnet's broadcast address depends on this machine's interfaces, so the kernel is asked: connecting a UDP socket
+    that may not broadcast to one is refused (EACCES). connect() on UDP sends nothing."""
+    import ipaddress
+    if dest == TELEMETRY_BROADCAST or ipaddress.IPv4Address(dest).is_multicast:
+        return True
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect((dest, TELEMETRY_PORT))
+        return False
+    except PermissionError:
+        return True
+    except OSError:              # no route to it: nothing would be sent at all
+        return False
+    finally:
+        probe.close()
+
+
+# What RTI (at its start) and command_executor (at set_telemetry_destination) log for such a destination; %s = it.
+TELEMETRY_REACH_WARNING = ("telemetry destination %s reaches EVERY device on the network, one packet a tick: a Wi-Fi "
+                           "router repeats each one at its slowest rate, which can take a 2.4 GHz network down. Send "
+                           "it to one PC's address instead (robot.set_telemetry_destination, system.xml <telemetry "
+                           "destination>)")
+
+
 def broadcast_udp_telemetry(sock, data, dest=None):
     """
     Sends telemetry data to `dest` ((host, port)), by default TELEMETRY_DESTINATION:TELEMETRY_PORT.
@@ -498,8 +532,8 @@ def broadcast_udp_telemetry(sock, data, dest=None):
     'data' can be bytes (RTI's packet, text or binary: sent as it is), a string, number, or dictionary.
 
     RTI passes the destination of system.xml's <telemetry destination=...>, which set_telemetry_destination changes
-    while it runs (2026-11-26): broadcast (255.255.255.255) or one PC's address. Unicast eliminates WiFi degradation
-    caused by high-rate broadcast traffic.
+    while it runs (2026-11-26): the robot itself (the default), one PC's address, or broadcast (255.255.255.255 — it
+    can take a Wi-Fi network down, see TELEMETRY_DESTINATION above).
     """
     try:
         if isinstance(data, (bytes, bytearray, memoryview)):

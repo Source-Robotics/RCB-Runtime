@@ -78,7 +78,8 @@ from utility.trace_ring import TraceWriter, mark_clean_stop, mode_names
 from data.trace_channels import trace_sources
 from utility.binary_packet import BinaryPacker
 from communication.telemetry_link import TelemetryLink
-from config.networking import TELEMETRY_PORT, parse_telemetry_destination
+from config.networking import (TELEMETRY_PORT, TELEMETRY_REACH_WARNING, parse_telemetry_destination,
+                               telemetry_reaches_every_device)
 from robotics.hall_check import HallCheck, hall_joint_index
 from robotics.free_joint import FreeJoint
 from utility.joint_wall_suspend import TIMEOUT_S as WALL_SUSPEND_S, WallSuspend, walls_in_force
@@ -801,6 +802,12 @@ def main():
     log_recipe.info("telemetry: %s packets to %s:%d over UDP; a recorder can connect over TCP %d",
                     "binary" if st.telemetry_binary else "text", st.telemetry_dest[0], st.telemetry_dest[1],
                     telemetry_link.port)
+    # A destination every device on the network receives (broadcast, a subnet's broadcast address, multicast) is
+    # someone's own choice — the default is the robot itself — and gets a WARNING: on 2026-12-03 the broadcast took a
+    # 2.4 GHz Wi-Fi network down. Here, before the loop (the check opens a socket); a destination set while RTI runs is
+    # checked by command_executor (_arg_telemetry_destination), never in the tick.
+    if telemetry_reaches_every_device(st.telemetry_dest[0]):
+        log_recipe.warning(TELEMETRY_REACH_WARNING, st.telemetry_dest[0])
 
     def _state_payload(recipe):
         """This tick's packet, built ONCE for every receiver (2026-11-26; in RTI mode the text was built twice). Binary:

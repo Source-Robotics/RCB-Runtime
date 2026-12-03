@@ -3,8 +3,8 @@
 
 The robot sends one packet a tick, text or binary (`set_telemetry_format`); a binary packet cannot be read by eye. This
 prints any of them as "tag: values" lines, from the robot's recorder link (TCP port 30004, every tick) or its UDP
-telemetry (port 30003 on this PC: the robot's telemetry destination must be this PC or broadcast). Runs on the robot
-or on a PC with the robotclient package.
+telemetry (port 30003 on this machine: on the robot it arrives as shipped; on a PC only after
+robot.set_telemetry_destination("<this PC's address>")). Runs on the robot or on a PC with the robotclient package.
 
     tools/show_packets.py 192.168.1.50                 # one packet a second, every tag
     tools/show_packets.py 192.168.1.50 --tags j_p,g_p,tick --every 0.1

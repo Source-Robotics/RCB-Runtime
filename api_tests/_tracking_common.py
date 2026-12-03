@@ -15,7 +15,7 @@ DELAY_MAX_S, DELAY_STEP_S, DELAY_COARSE_S = 0.020, 0.00025, 0.001   # the time s
 
 
 class Capture:
-    """Receives the robot's per-tick telemetry broadcast on this machine."""
+    """Receives the robot's per-tick UDP telemetry on this machine (the robot sends it to itself as shipped)."""
     def __init__(self, port=TELEMETRY_PORT):
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

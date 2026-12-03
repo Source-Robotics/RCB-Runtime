@@ -50,9 +50,14 @@
          (port 30004). format: binary = a map of the tags, then every value exact (the default since 2026-11-26: measured
          on the arm, the text of the record recipe cost RTI ~0.48 ms more a tick); text = "tag:v,v,..." (each value
          rounded to the recipe's decimals; for a program that reads the text itself). robotclient reads both.
-         destination: broadcast (255.255.255.255: every device on the network) or one PC's IPv4 address (kinder to
-         Wi-Fi). robot.set_telemetry_format() and robot.set_telemetry_destination() change them while RTI runs. -->
-    <telemetry format="binary" destination="broadcast"/>
+         destination: where the UDP copy goes (port 30003). 127.0.0.1 = the robot itself (the default since 2026-12-03:
+         nothing goes onto the network; a program on the robot reads it there, a PC reads the recorder link or asks for
+         the packets with robot.set_telemetry_destination()). One PC's IPv4 address = that PC only. broadcast
+         (255.255.255.255) = every device on the network, one packet a tick (250 a second): a Wi-Fi router repeats each
+         one at its slowest rate, which took a 2.4 GHz network down (2026-12-03) — only for a wired network with no
+         Wi-Fi on it; RTI.log warns. Missing or unreadable -> 127.0.0.1. robot.set_telemetry_format() and
+         robot.set_telemetry_destination() change them while RTI runs. -->
+    <telemetry format="binary" destination="127.0.0.1"/>
 
     <!-- Every drive's CAN watchdog, in ms (2026-10-13; was 5000 per drive in the robot / gripper XMLs, a bring-up value
          that is no longer read). A drive that gets no command or poll from RTI for this long goes idle (the joints

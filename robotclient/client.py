@@ -2732,19 +2732,25 @@ class RobotClient:
 
         Every control tick the robot sends its telemetry packet (the active
         recipe, `set_recipe()`, in the format of `set_telemetry_format()`) over UDP
-        to port 30003 of this destination. Broadcast reaches every device on the
-        network; one PC's address reaches only that PC, which spares a Wi-Fi
-        network the robot's traffic. The packets to a PC paired in RTI or SOFT_RTI
-        mode and to a program on TCP port 30004 do not depend on it.
+        to port 30003 of this destination. As shipped that is the robot itself:
+        nothing goes onto the network, and a program on the robot reads the
+        packets there. Give your PC's address to receive them on that PC. The
+        packets to a PC paired in RTI or SOFT_RTI mode and to a program on TCP
+        port 30004 do not depend on it.
 
         Args:
-            address: One PC's IPv4 address, such as `"192.168.1.20"`, or
-                `"broadcast"` (the same as `"255.255.255.255"`). A host name,
+            address: One PC's IPv4 address, such as `"192.168.1.20"`,
+                `"127.0.0.1"` for the robot itself, or `"broadcast"` (the same
+                as `"255.255.255.255"`). Broadcast gives every device on the
+                network every packet, 250 a second: a Wi-Fi router repeats each
+                one at its slowest rate, which can stop a 2.4 GHz network
+                completely. Use it only on a wired network with no Wi-Fi on it;
+                the robot's log warns when it is chosen. A host name,
                 `"0.0.0.0"` or an IPv6 address is refused.
 
         Defaults:
-            system.xml's `<telemetry destination=...>` (`"broadcast"` as shipped),
-            set each time the robot software starts.
+            system.xml's `<telemetry destination=...>` (`"127.0.0.1"`, the robot
+            itself, as shipped), set each time the robot software starts.
 
         Raises:
             CommandRejected: The robot refused it: `address` is not an IPv4
@@ -2770,7 +2776,7 @@ class RobotClient:
 
         Examples:
             >>> robot.set_telemetry_destination("192.168.1.20")
-            >>> robot.set_telemetry_destination("broadcast")
+            >>> robot.set_telemetry_destination("127.0.0.1")
         """
         self._immediate("set_telemetry_destination", [str(address).strip()])
 

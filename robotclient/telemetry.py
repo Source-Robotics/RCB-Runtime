@@ -25,7 +25,7 @@ decimals, a binary packet's are exact; a value the robot does not have is NaN.
 
 `TelemetryClient` receives the packets: over TCP from the robot's port 30004 (every tick while connected, none lost:
 what a recorder uses) or over UDP on this PC's port 30003 (what the robot sends to its telemetry destination, which can
-lose a packet).
+lose a packet; the destination is the robot itself until `RobotClient.set_telemetry_destination()` names this PC).
 """
 from __future__ import annotations
 
@@ -140,8 +140,9 @@ class TelemetryClient:
 
     `transport="tcp"` connects to the robot's TCP port 30004 and gets every tick's packet, none lost while connected;
     the robot serves one such connection at a time and drops it when this program stops reading for several seconds.
-    `transport="udp"` listens on this PC's UDP port 30003 for the packets the robot sends to its telemetry destination
-    (`RobotClient.set_telemetry_destination()`), keeping the robot's own; UDP can lose a packet.
+    `transport="udp"` listens on this PC's UDP port 30003 for the packets the robot sends to its telemetry destination,
+    keeping the robot's own; UDP can lose a packet. As shipped the robot sends them to itself, so on a PC nothing
+    arrives until a program has called `RobotClient.set_telemetry_destination()` with this PC's address.
 
     Args:
         robot_ip: The robot's address.

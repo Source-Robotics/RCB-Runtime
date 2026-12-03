@@ -2750,9 +2750,16 @@ def _arg_one_of(*allowed):
 
 
 def _arg_telemetry_destination(v):
-    """set_telemetry_destination's address: an IPv4 address or "broadcast" (config/networking, 2026-11-26)."""
-    from config.networking import parse_telemetry_destination
-    return parse_telemetry_destination(v)
+    """set_telemetry_destination's address: an IPv4 address or "broadcast" (config/networking, 2026-11-26). One that
+    every device on the network receives (broadcast, a subnet's broadcast address, a multicast group) is accepted with
+    a WARNING in this log (2026-12-03: the broadcast took a 2.4 GHz Wi-Fi network down) — checked here because the
+    check opens a socket, which RTI never does in its tick."""
+    from config.networking import (TELEMETRY_REACH_WARNING, parse_telemetry_destination,
+                                   telemetry_reaches_every_device)
+    dest = parse_telemetry_destination(v)
+    if telemetry_reaches_every_device(dest):
+        logger.warning(TELEMETRY_REACH_WARNING, dest)
+    return dest
 
 
 def _telemetry_status() -> dict:
