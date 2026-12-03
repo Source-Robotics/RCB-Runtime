@@ -334,8 +334,9 @@
             <KPV>0.04</KPV>
             <KIV>0.00015</KIV> <!-- 2026-12-02: was 0.0005 (integral corner 12 Hz, close to the ~20 Hz speed loop): the speed loop's damping fell to 0.2-0.3 at 221 deg/s and the 75 % jog oscillated at ~20 Hz. 0.00015 (3.7 Hz) restores ~0.55-0.6 at speed (speed steps in raw speed mode, tools/loop_steps.py) -->
             <!-- 2026-12-01: TRIED the current loop at 500 Hz (KIIQ 0.55292, KPIQ 8.44772, from Grey Carbon's stored R and L) with a 40 Hz speed estimate: 12-21 % better tracking in short moves, but in the speed tests (jogs at 110-154 deg/s) the speed OSCILLATED ~5 Hz and the guard stopped J4 from 132 deg/s and J5 at 110 deg/s; this tune wobbles less (TODO/gains_tuning_plan.md T3). Back to it (the user) until the speed loops are tuned across the whole speed range (T4); then the faster current loop again. 500 Hz with a 60 Hz estimate OSCILLATES at rest. -->
-            <KIIQ>0.1</KIIQ>
-            <KPIQ>1.2</KPIQ>
+            <!-- 2026-12-03: the current loop at 150 Hz (from J4's R 1.1 ohm / L 2.6 mH, as J5's; was KPIQ 1.2 / KIIQ 0.1 = 71 Hz). Against 71 Hz with the same speed gains: the speed steps overshoot less (5 % speed 2 vs 11 %, 25 % 7 vs 17 %), position steps and the settle at rest the same; the slow-speed edge KPV 0.122 -> 0.080 (KPV 0.04 = 0.5 x), the 250-300 Hz current at 75 % ~3 x (up to 67 mA, steady, no growth with KPV x 1.15) -->
+            <KIIQ>0.16588</KIIQ>
+            <KPIQ>2.5343</KPIQ>
             <speed_estimate_hz>60</speed_estimate_hz> <!-- the drive's default; 40 went with the 500 Hz loop (above) -->
             <KP>0.12</KP>
             <KD>0.002</KD>
