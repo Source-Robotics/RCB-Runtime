@@ -83,10 +83,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
   fold onto one line instead of into the spectrum), starts as the joint passes half the speed asked (was 85 %: a joint
   its voltage limit caps below that gave no record) and marks such a joint as capped. It also reports the torque
   current between 100 and 400 Hz without the 250 Hz setpoint line.
-- The loop tuner shows the kind of speed estimate a joint's drive uses and its setpoint filter, and can set the kind
-  together with the estimate's bandwidth (arm disabled; in the drive's memory until it loses power). Gains tuned with
-  another kind than the default are not saved to the robot's configuration, and putting the configuration's gains
-  back also puts the default kind back — an enabled arm is disabled for that, and the page says so.
+- The loop tuner shows the kind of speed estimate a joint's drive uses and its setpoint filter. The kind is a row of
+  the gains: Apply, Back to the XML's gains and Save treat it with them, in any state (the arm enabled too).
 - The loop tuner's **step tests** (`tools/loop_steps.py`): one control loop at a time. The speed test commands speeds
   only (no position loop) and records the joint's response to a small speed step at a chosen base speed; the position
   test commands a small position step with no speed feedforward. Either can sweep one gain over a list of values and
@@ -139,6 +137,14 @@ What changed in each version of the RCB runtime. The newest version is at the to
   gains to both current loops then too. `set_pid_gains()` takes it as `speed_est`, sent with the gains in the same
   command; `save_drive_parameter_to_xml()` saves it (parameter 51); `write_drive_parameter()` no longer writes a
   joint's (the gripper's still). The start-up drive check reports a joint that does not hold it and sends it again.
+- The KIND of speed estimate is part of a joint's tune too: a new `<speed_estimate_kind>` per joint in the robot XML
+  (0 an average of the last 20 control cycles, 1 a smooth tracking loop that lags a little, 2 the tracking loop
+  without lag, what every drive starts with; without the tag the drive keeps its own). It is sent with
+  `<speed_estimate_hz>`, wherever that goes, in an order that never makes the estimate lag more in between.
+  `set_pid_gains()` takes it as `speed_est_kind`, also with the arm enabled (the drive switches without a jump);
+  `save_drive_parameter_to_xml()` saves it (parameter 50); `write_drive_parameter()` no longer writes a joint's. The
+  simulator's drive model runs each joint on its own kind; the actuator file (`robots/<robot>_actuators.json`) has a
+  new, optional `speed_estimate_kind` (a file without it reads as before).
 - PAR6's voltage limits (the most voltage a joint's drive applies to its motor): J1 20 V, J2 and J3 22 V, J6 18 V
   (was 6 V on every joint); J4 and J5 stay at 6 V. Measured on the arm without a payload: at 6 V J1 reached only about
   55 % of its speed limit, and J2 and J3 sat at the limit lifting at half of theirs. Now J1, J3 and J6 run their whole
@@ -149,15 +155,16 @@ What changed in each version of the RCB runtime. The newest version is at the to
   now it runs at 75 % and 97 % of its speed limit without oscillating. Its current loop is now about 150 Hz
   (KPIQ 2.5343, KIIQ 0.16588; was 1.2 / 0.1, about 71 Hz), like J5's: a better damped speed loop.
 - PAR6's J5: voltage limit 20 V (was 6 V), current loop about 150 Hz (KPIQ 2.5343, KIIQ 0.16588; was 1.2 / 0.1, about
-  71 Hz), speed loop KPV 0.028 / KIV 0.000105 (was 0.04 / 0.0005) and position gain KPP 59 (was 94). With the old gains
-  J5 buzzed at about 300 Hz at 75 % of its speed limit and the motion guard stopped it; now it runs at 60 %, 75 % and
-  90 % without buzzing, also while braking. The lower position gain keeps small steps to about 10 % overshoot with the
-  slower speed loop; in normal motion the drive gets the speed feedforward, so the gain only corrects what is left.
+  71 Hz), speed-loop integral gain KIV 0.00015 (was 0.0005), position gain KPP 59 (was 94) and the smooth speed
+  estimate at 100 Hz (`<speed_estimate_kind>` 1; was the drive's own, without lag, at 60 Hz); KPV stays 0.04. With the
+  old settings J5 buzzed at about 300 Hz at 75 % of its speed limit and the motion guard stopped it; the smooth
+  estimate keeps the speed loop off that frequency. Now it runs at 75 % and 90 % without buzzing, small position steps
+  overshoot about 2 % and settle at once.
 - PAR6: every joint states the drive's own 60 Hz speed estimate; the gains are unchanged. (A 500 Hz current loop on
   J4 / J5 with a 40 Hz estimate tracked short moves 12-21 % better but let the speed oscillate in fast jogs; it waits
   for the speed loops to be tuned across the whole speed range.)
-- The loop tuner: the speed estimate is a row of the gains (Apply, Back to the XML's gains and Save treat it with them,
-  in any state); its separate "Write to the drive" button is gone.
+- The loop tuner: the speed estimate and its kind are rows of the gains (Apply, Back to the XML's gains and Save treat
+  them with the others, in any state); the separate "Write to the drive" and "Set kind + Hz" buttons are gone.
 - `OVERSPEED` now **stops** the robot where it drives the arm (moves, jogs, streams) and stays a warning in freedrive
   and after an error (`config/system.xml`: `<overspeed>stop</overspeed>` and the new
   `<overspeed_freedrive>warn</overspeed_freedrive>`). Before, it only warned in every mode. Almost every

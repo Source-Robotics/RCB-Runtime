@@ -130,12 +130,14 @@ def handle_motor_reconnect(
     gripper_KPP=None,
     limits_in_force=None,
     motor_speed_estimate_hz=None,
+    motor_speed_estimate_kind=None,
 ):
     """Reload motor/gripper config when a CAN node recovers after being stale.
 
     motor_speed_estimate_hz (2026-12-01, TODO/gains_tuning_plan.md T8): the speed estimate in force per joint (Hz, NaN
-    = not sent). A rebooted drive is back at its own estimate: it is sent BEFORE the gains, and the current gains go to
-    both current loops after them (_reload_motor).
+    = not sent); motor_speed_estimate_kind (2026-12-03): its kind (parameter 50, NaN = not sent). A rebooted drive is
+    back at its own estimate: both are sent BEFORE the gains, and the current gains go to both current loops after
+    them (_reload_motor).
 
     limits_in_force (2026-11-18, TODO/review_2026-11-18.md B2): {node: (velocity limit, current limit)} — the last
     limits RTI SENT that node (RTI.py records every Send_Limits). The reload re-sends those, not the robot XML's: a
@@ -183,7 +185,7 @@ def handle_motor_reconnect(
                     vel[i], cur[i] = sent
                 _reload_motor(i, shared_data, Motor, joint_num, motor_watchdog_rate, vel,
                               cur, motor_KPP, motor_KP, motor_KD, motor_KPIQ, motor_KIIQ, motor_KPV,
-                              motor_KIV, motor_voltage_limit, motor_speed_estimate_hz)
+                              motor_KIV, motor_voltage_limit, motor_speed_estimate_hz, motor_speed_estimate_kind)
             else:
                 g_vel, g_cur = gripper_velocity_limit, gripper_Ilim
                 sent = (limits_in_force or {}).get(i)
@@ -219,23 +221,52 @@ BRAKE_SENDS = 3
 # holds the d current at 0 against the motor's own coupling at speed, otherwise runs on whatever the drive saved
 # (it cannot be read back).
 PARAM_SPEED_ESTIMATE = 51
+# Parameter 50 = the speed estimate's KIND (2026-12-03, TODO/loop_tuning_reevaluation_2026-12-02.md 2.1; the drive's
+# RAM, 2 = the direct PLL at power-up): which speed the loops use (utility/drive_params.SPEED_EST_KINDS).
+PARAM_SPEED_ESTIMATE_KIND = 50
+SPEED_ESTIMATE_KIND_DIRECT = 2
 PARAM_CURRENT_KP, PARAM_CURRENT_KI = 11, 12
 
 
-def send_speed_estimates(Motor, nodes, speed_estimate_hz):
-    """The speed estimate (parameter 51) to each joint in `nodes` that has one (`speed_estimate_hz[i]`; NaN / None = not
-    sent, the drive keeps its own). Sent BEFORE the joint's gains wherever both go — start, reconnect, set_pid_gains:
-    a fast current loop on the drive's default estimate oscillates (J5 on the arm, 2026-11-30). One frame each, no
-    answer: the start-up drive check reads it back. -> how many were sent."""
+def _given(values, i):
+    """values[i] as a float, or None when there is none (no list, None, NaN)."""
+    if values is None:
+        return None
+    v = values[i]
+    if v is None or not math.isfinite(float(v)):
+        return None
+    return float(v)
+
+
+def speed_estimate_frames(hz, kind):
+    """The frames that set one joint's speed estimate: [(parameter, int value), ...] — its kind (50) and Hz (51),
+    either None = not sent. In the order that never makes the estimate lag MORE in between (the tuner's rule,
+    2026-12-02): to the direct PLL the kind first (then the Hz), to another kind the Hz first (then the kind) — a
+    direct PLL at the old Hz lags less than a plain one at it. The firmware switches kinds bumplessly (the new PLL
+    starts from the moving average)."""
+    frames = []
+    if hz is not None:
+        frames.append((PARAM_SPEED_ESTIMATE, int(hz)))
+    if kind is not None:
+        if int(kind) == SPEED_ESTIMATE_KIND_DIRECT:
+            frames.insert(0, (PARAM_SPEED_ESTIMATE_KIND, int(kind)))
+        else:
+            frames.append((PARAM_SPEED_ESTIMATE_KIND, int(kind)))
+    return frames
+
+
+def send_speed_estimates(Motor, nodes, speed_estimate_hz, speed_estimate_kind=None):
+    """The speed estimate to each joint in `nodes` that has one: its Hz (parameter 51, `speed_estimate_hz[i]`) and its
+    kind (parameter 50, `speed_estimate_kind[i]`, 2026-12-03), in speed_estimate_frames' order; NaN / None = not sent,
+    the drive keeps its own. Sent BEFORE the joint's gains wherever they go — start, reconnect, set_pid_gains: a speed
+    loop is tuned with its estimate (a fast current loop on the drive's default estimate oscillates — J5, 2026-11-30;
+    J5's speed gain 0.04 buzzes on the direct PLL, 2026-12-03). One frame each, no answer: the start-up drive check
+    reads them back. -> how many frames were sent."""
     sent = 0
-    if speed_estimate_hz is None:
-        return sent
     for i in nodes:
-        v = speed_estimate_hz[i]
-        if v is None or not math.isfinite(float(v)):
-            continue
-        Motor[i].Send_Parameter(PARAM_SPEED_ESTIMATE, int(v))
-        sent += 1
+        for number, value in speed_estimate_frames(_given(speed_estimate_hz, i), _given(speed_estimate_kind, i)):
+            Motor[i].Send_Parameter(number, value)
+            sent += 1
     return sent
 
 
@@ -355,11 +386,11 @@ def _read_param_for_node(motors, communication, node_id, number, timeout_s, retr
 
 def _reload_motor(i, shared_data, Motor, joint_num, motor_watchdog_rate, motor_velocity_limit, motor_Ilim,
                   motor_KPP, motor_KP, motor_KD, motor_KPIQ, motor_KIIQ, motor_KPV, motor_KIV, motor_voltage_limit,
-                  motor_speed_estimate_hz=None):
+                  motor_speed_estimate_hz=None, motor_speed_estimate_kind=None):
     """Re-send one joint's config after it recovered (handle_motor_reconnect's storm guard decides when): its speed
-    estimate FIRST (T8: a rebooted drive is back at its own, and the gains may be a fast current loop's), the config,
-    then the current gains to both current loops."""
-    send_speed_estimates(Motor, (i,), motor_speed_estimate_hz)
+    estimate FIRST — Hz and kind (T8; the kind 2026-12-03: a rebooted drive is back at its own, the direct PLL at 60
+    Hz, and the gains may be tuned for another) —, the config, then the current gains to both current loops."""
+    send_speed_estimates(Motor, (i,), motor_speed_estimate_hz, motor_speed_estimate_kind)
     load_motor_configs(Motor,
                        joint_num=joint_num,
                        watchdog_rate=motor_watchdog_rate,

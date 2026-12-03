@@ -51,13 +51,20 @@ LOOP_HZ = 6250.0                 # the joint drive's control loop
 ESTIMATOR_DIRECT = "direct"      # speed = the loop's integrator + 2 w x error (the drive's default: almost no lag)
 ESTIMATOR_PLAIN = "plain"        # speed = the integrator alone (a smooth second-order low-pass, about 2 / w late)
 ESTIMATOR_NONE = "none"          # no estimate: the caller gives the true speed each step (the reduced model)
-ESTIMATORS = (ESTIMATOR_DIRECT, ESTIMATOR_PLAIN, ESTIMATOR_NONE)
+ESTIMATOR_TABLE = "table"        # each joint's own kind, the table's speed_estimate_kind (2026-12-03; the default)
+ESTIMATORS = (ESTIMATOR_TABLE, ESTIMATOR_DIRECT, ESTIMATOR_PLAIN, ESTIMATOR_NONE)
 MAX_ESTIMATOR_STEP = 0.5         # w x dt above which the speed estimate is refused (it is unstable from 0.83)
+# The drive's parameter 50 (the robot XML's <speed_estimate_kind>) -> the estimator modelled here. 0, the average of 20
+# loops, is not modelled. A joint whose XML sets no kind runs the drive's power-up kind, 2.
+KIND_ESTIMATORS = {1: ESTIMATOR_PLAIN, 2: ESTIMATOR_DIRECT}
+KIND_DEFAULT = 2
 
 PER_JOINT = ("ticks_per_rad", "nm_per_ma", "torque_limit_nm", "speed_limit_rad_s", "armature_kgm2",
              "friction_coulomb_nm", "friction_viscous_nm_s", "friction_load_per_nm",
              "position_gain_per_s", "speed_gain_nm_s_per_rad", "speed_integral_nm_per_rad",
              "pd_stiffness_nm_per_rad", "pd_damping_nm_s_per_rad", "speed_estimate_hz")
+# Per joint too, but OPTIONAL (2026-12-03): a table written before it is read as every joint on KIND_DEFAULT.
+OPTIONAL_PER_JOINT = ("speed_estimate_kind",)
 
 
 def _positive(cfg: dict, key: str, n: int) -> np.ndarray:
@@ -78,6 +85,17 @@ def _nonnegative(cfg: dict, key: str, n: int) -> np.ndarray:
         a[j] = v if np.isfinite(v) else 0.0
     if np.any(a < 0.0):
         raise ValueError(f"actuator table: '{key}' has a value below zero: {a.tolist()}")
+    return a
+
+
+def _kinds(cfg: dict, n: int) -> np.ndarray:
+    """The speed estimate's kind per joint (motor_speed_estimate_kind): a missing or non-finite one is KIND_DEFAULT,
+    what the drive runs when RTI sends it no kind."""
+    a = np.full(n, float(KIND_DEFAULT))
+    raw = cfg.get("motor_speed_estimate_kind")
+    for j, v in enumerate([] if raw is None else list(raw)[:n]):
+        if v is not None and np.isfinite(float(v)):
+            a[j] = float(v)
     return a
 
 
@@ -109,9 +127,10 @@ def build_table(cfg: dict, rotor_inertia: Sequence[float], loop_hz: float = LOOP
         "pd_stiffness_nm_per_rad": _nonnegative(cfg, "motor_KP", n) * both,
         "pd_damping_nm_s_per_rad": _nonnegative(cfg, "motor_KD", n) * both,
         "speed_estimate_hz": _positive(cfg, "motor_speed_estimate_hz", n),
+        "speed_estimate_kind": _kinds(cfg, n),
     }
     return {"format": FORMAT, "robot": str(cfg.get("robot_name", "")), "joint_count": n, "loop_hz": float(loop_hz),
-            "joints": {k: [float(v) for v in joints[k]] for k in PER_JOINT}}
+            "joints": {k: [float(v) for v in joints[k]] for k in PER_JOINT + OPTIONAL_PER_JOINT}}
 
 
 def check_table(table: dict) -> dict:
@@ -125,14 +144,37 @@ def check_table(table: dict) -> dict:
         values = table["joints"].get(key)
         if not isinstance(values, list) or len(values) != n or not all(math.isfinite(float(v)) for v in values):
             raise ValueError(f"actuator table: '{key}' is not {n} finite numbers")
+    kinds = table["joints"].get("speed_estimate_kind")
+    if kinds is not None and (not isinstance(kinds, list) or len(kinds) != n
+                              or not all(float(v) in (0.0, 1.0, 2.0) for v in kinds)):
+        raise ValueError(f"actuator table: 'speed_estimate_kind' is not {n} values of 0, 1 or 2")
     return table
+
+
+def _present(table: dict) -> tuple:
+    """The per-joint keys this table holds: PER_JOINT and those of OPTIONAL_PER_JOINT it has."""
+    return PER_JOINT + tuple(k for k in OPTIONAL_PER_JOINT if k in table["joints"])
+
+
+def estimators_of(table: dict) -> list:
+    """Each joint's estimator from the table's speed_estimate_kind (KIND_DEFAULT where the table has none); a ValueError
+    for a kind this module does not model (0, the average)."""
+    n = int(table["joint_count"])
+    kinds = table["joints"].get("speed_estimate_kind", [float(KIND_DEFAULT)] * n)
+    out = []
+    for j, k in enumerate(kinds):
+        if int(k) not in KIND_ESTIMATORS:
+            raise ValueError(f"actuator table: joint {j + 1}'s speed estimate is kind {int(k)} (the average of 20 "
+                             "loops), which is not modelled — pass estimator=ESTIMATOR_DIRECT or ESTIMATOR_PLAIN")
+        out.append(KIND_ESTIMATORS[int(k)])
+    return out
 
 
 def save_table(table: dict, path: str | Path) -> None:
     """Write the table as JSON (sorted keys, 12 significant digits: the same XML always gives the same bytes)."""
     check_table(table)
     out = dict(table)
-    out["joints"] = {k: [float(f"{float(v):.12g}") for v in table["joints"][k]] for k in PER_JOINT}
+    out["joints"] = {k: [float(f"{float(v):.12g}") for v in table["joints"][k]] for k in _present(table)}
     Path(path).write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
@@ -146,7 +188,9 @@ def same_table(a: dict, b: dict, rel: float = 1e-9) -> bool:
     if (a.get("format"), a.get("robot"), a.get("joint_count"), a.get("loop_hz"), a.get("model_joint_names")) != \
             (b.get("format"), b.get("robot"), b.get("joint_count"), b.get("loop_hz"), b.get("model_joint_names")):
         return False
-    return all(np.allclose(a["joints"][k], b["joints"][k], rtol=rel, atol=0.0) for k in PER_JOINT)
+    if _present(a) != _present(b):
+        return False
+    return all(np.allclose(a["joints"][k], b["joints"][k], rtol=rel, atol=0.0) for k in _present(a))
 
 
 def mujoco_values(table: dict) -> dict:
@@ -179,21 +223,25 @@ class DriveLoops:
     position() / velocity() / pd() / torque() is ONE loop of the drive: call exactly one of them per physics step, in
     time order, with dt = the step (the drive's own is 1 / loop_hz).
 
-    estimator         ESTIMATOR_DIRECT (the drive's default) or ESTIMATOR_PLAIN: the drive's own speed estimate from
-                      the position; ESTIMATOR_NONE: no estimate — every call is given the true speed (speed=...), and
-                      any step length is taken (the reduced model; use it with encoder_steps off)
+    estimator         ESTIMATOR_TABLE (the default, 2026-12-03): each joint's own kind, as the robot XML sets it for
+                      the drive (the table's speed_estimate_kind; the direct PLL where it has none); ESTIMATOR_DIRECT
+                      or ESTIMATOR_PLAIN: that one for every joint — the drive's own speed estimate from the position;
+                      ESTIMATOR_NONE: no estimate — every call is given the true speed (speed=...), and any step length
+                      is taken (the reduced model; use it with encoder_steps off)
     current_loop_hz   None = the torque is the command at once; a value (or one per joint) = a first-order lag at
                       that bandwidth, the current loop's
     encoder_steps     True = the drive sees the position in whole encoder ticks, as on the arm
     """
 
-    def __init__(self, table: dict, estimator: str = ESTIMATOR_DIRECT, current_loop_hz=None,
+    def __init__(self, table: dict, estimator: str = ESTIMATOR_TABLE, current_loop_hz=None,
                  encoder_steps: bool = True):
         if estimator not in ESTIMATORS:
             raise ValueError(f"DriveLoops: estimator {estimator!r} is not one of {ESTIMATORS}")
         j = check_table(table)["joints"]
         self.n = int(table["joint_count"])
         self.estimator = estimator
+        per_joint = estimators_of(table) if estimator == ESTIMATOR_TABLE else [estimator] * self.n
+        self.direct = np.array([e == ESTIMATOR_DIRECT for e in per_joint])   # per joint: the direct PLL, else plain
         self.encoder_steps = bool(encoder_steps)
         self.ticks_per_rad = np.asarray(j["ticks_per_rad"], dtype=np.float64)
         self.torque_limit = np.asarray(j["torque_limit_nm"], dtype=np.float64)
@@ -255,14 +303,13 @@ class DriveLoops:
         delta = self._pll_err + (seen - self._q_seen) - self.speed * dt
         self._q_seen[:] = seen
         self._pll_int += self.estimate_w * self.estimate_w * dt * delta
-        if self.estimator == ESTIMATOR_DIRECT:
-            self._pll_err[:] = delta
-            self.speed[:] = self._pll_int + 2.0 * self.estimate_w * delta
-        else:
-            self._pll_err[:] = delta * (1.0 - 2.0 * self.estimate_w * dt)
-            snap = 0.5 * self.estimate_w * self.estimate_w * dt / self.ticks_per_rad
-            self._pll_int[np.abs(self._pll_int) < snap] = 0.0   # the drive's snap to zero at standstill
-            self.speed[:] = self._pll_int
+        d = self.direct
+        # the direct PLL: speed = integrator + 2 w x error; the plain one: the integrator alone, the error carried
+        # less the part the proportional path would have taken, and the drive's snap to zero at standstill
+        self._pll_err[:] = np.where(d, delta, delta * (1.0 - 2.0 * self.estimate_w * dt))
+        snap = 0.5 * self.estimate_w * self.estimate_w * dt / self.ticks_per_rad
+        self._pll_int[~d & (np.abs(self._pll_int) < snap)] = 0.0
+        self.speed[:] = np.where(d, self._pll_int + 2.0 * self.estimate_w * delta, self._pll_int)
         return seen
 
     def _deliver(self, command, dt: float) -> np.ndarray:

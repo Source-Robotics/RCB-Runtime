@@ -21,6 +21,7 @@ A full read of 7 drives is 644 requests, one every other tick: ~5 s. The request
 """
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 
@@ -50,9 +51,10 @@ def float_parameters() -> frozenset:
 
 # The robot XML key (without its motor_ / gripper_ prefix) of each value RTI sends every drive (load_motor_configs):
 # the dashboard shows the XML's value next to the drive's. 51, the speed estimate (2026-12-01, TODO/gains_tuning_plan.md
-# T8): the joints only — RTI sends it from the robot XML's <speed_estimate_hz> before their gains (JOINTS_ONLY).
+# T8): the joints only — RTI sends it from the robot XML's <speed_estimate_hz> before their gains (JOINTS_ONLY). 50, the
+# speed estimate's KIND (2026-12-03, TODO/loop_tuning_reevaluation_2026-12-02.md 2.1): sent with it, joints only.
 XML_KEYS = {8: "KPP", 9: "KPV", 10: "KIV", 11: "KPIQ", 12: "KIIQ", 13: "KP", 14: "KD", 15: "velocity_limit",
-            16: "Ilim", 17: "voltage_limit", 51: "speed_estimate_hz"}
+            16: "Ilim", 17: "voltage_limit", 50: "speed_estimate_kind", 51: "speed_estimate_hz"}
 
 # Writing (2026-11-16, the user's decisions): the values RTI sends are applied live (set_pid_gains, its key names) and
 # saved to the robot / gripper XML (its tag names) — never written to the drive alone, RTI would overwrite them at the
@@ -61,14 +63,35 @@ XML_KEYS = {8: "KPP", 9: "KPV", 10: "KIV", 11: "KPIQ", 12: "KIIQ", 13: "KP", 14:
 # and build, pole pairs, Kt, the measured current-sense zeros and trims, calibration runs, the scope, status bits, the
 # gripper's mode / stroke, brake on idle: RTI asserts brake at every start).
 PID_KEYS = {8: "KPP", 9: "KPV", 10: "KIV", 11: "KPIQ", 12: "KIIQ", 13: "KP", 14: "KD", 15: "vel_lim", 16: "Ilim",
-            17: "vlim", 51: "speed_est"}
+            17: "vlim", 50: "speed_est_kind", 51: "speed_est"}
 XML_TAGS = {8: "KPP", 9: "KPV", 10: "KIV", 11: "KPIQ", 12: "KIIQ", 13: "KP", 14: "KD", 15: "Velocity_limit",
-            16: "Ilim", 17: "voltage_limit", 51: "speed_estimate_hz"}
-INT_XML = frozenset({15, 16, 17, 51})          # written as whole numbers (ticks/s, mA, mV, Hz)
+            16: "Ilim", 17: "voltage_limit", 50: "speed_estimate_kind", 51: "speed_estimate_hz"}
+INT_XML = frozenset({15, 16, 17, 50, 51})      # written as whole numbers (ticks/s, mA, mV, the kind, Hz)
 # RTI sends these to the JOINTS only (not in the gripper XML): on the gripper's drive they stay drive-only values.
-JOINTS_ONLY = frozenset({51})
+JOINTS_ONLY = frozenset({50, 51})
 # The speed estimate's range (parameter 51, Hz): the firmware's.
 SPEED_EST_MIN_HZ, SPEED_EST_MAX_HZ = 10, 312
+# The speed estimate's KIND (parameter 50, firmware 110; 2026-12-03): the speed the drive's loops use. 0 the moving
+# average of 20 loops; 1 the PLL whose speed is its integrator (a smooth second-order low-pass, ~2 / w late; on PAR6
+# J5 it keeps the speed loop off the rotor's ~270 Hz mode); 2 the direct PLL, integrator + kp x error (no lag, more of
+# the encoder's noise) — the firmware's choice at every power-up, which is why RTI sends the XML's.
+SPEED_EST_KINDS = {0: "average of 20 loops", 1: "PLL (smooth, lags)", 2: "direct PLL (no lag, more noise)"}
+SPEED_EST_KIND_DIRECT = 2
+
+
+def joints_only_problem(number: int, value: float) -> str | None:
+    """Why `value` is not a joint's parameter `number` of the JOINTS_ONLY ones (50 the speed estimate's kind, 51 its Hz),
+    or None — the robot XML's rule, for the executor's set / save and the tuner."""
+    v = float(value)
+    whole = math.isfinite(v) and v == int(v)
+    if number == 50 and not (whole and int(v) in SPEED_EST_KINDS):
+        return ("the speed estimate's kind is one of " + ", ".join(f"{k} ({t})" for k, t in SPEED_EST_KINDS.items())
+                + f", not {value!r}")
+    if number == 51 and not (whole and SPEED_EST_MIN_HZ <= v <= SPEED_EST_MAX_HZ):
+        return f"the speed estimate is a whole number of Hz, {SPEED_EST_MIN_HZ} to {SPEED_EST_MAX_HZ}, not {value!r}"
+    return None
+
+
 DRIVE_EDITABLE = (76, 77, 49, 50, 51, 64, 74, 75, 58, 90, 91, 2, 3, 4, 5, 19, 81, 37, 38, 53, 46)
 
 

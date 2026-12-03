@@ -4106,23 +4106,31 @@ class RobotClient:
                 `KPIQ` and `KIIQ` (the current loop's), `KP` and `KD` (the
                 stiffness and damping of the drive's impedance controller), `Ilim`
                 (the current limit, in milliamperes), `vel_lim` (the motor's
-                velocity limit, in encoder ticks per second) and `vlim` (the voltage
+                velocity limit, in encoder ticks per second), `vlim` (the voltage
                 limit, in millivolts: 0 uses the supply voltage, and any other value
-                below 6000 mV is raised to 6000 mV), and `speed_est` (the bandwidth
+                below 6000 mV is raised to 6000 mV), `speed_est` (the bandwidth
                 of the drive's speed estimate, a whole number of hertz from 10 to
                 312: lower smooths the speed the velocity loop works on and lets
-                it take a faster current loop, and adds lag). The current loop's
-                gains go to both of its axes (torque and field current). A fast
-                current loop is tuned together with a speed estimate: give the two
-                in one call, so they reach the drive together.
+                it take a faster current loop, and adds lag) and `speed_est_kind`
+                (how the drive estimates its speed: 0 the average speed over its
+                last 20 control cycles, 1 a tracking loop whose smooth speed lags
+                by about 1 / (pi x `speed_est`) seconds, 2 the same loop with no
+                lag and more noise; the drive switches without a jump, also while
+                the arm is enabled). The current loop's gains go to both of its
+                axes (torque and field current). A fast current loop is tuned
+                together with a speed estimate: give the two in one call, so they
+                reach the drive together; give `speed_est` and `speed_est_kind`
+                together too.
 
         Defaults:
             From the robot's configuration file (`robots/<robot>.xml`), read each
             time the robot software starts. PAR6's J1, for example: KPP 88, KPV
             0.078, KIV 0.00012, KPIQ
             1.5, KIIQ 0.1, KP 0.12, KD 0.002, Ilim 2400 mA, vel_lim 88000 ticks/s,
-            vlim 6000 mV, speed_est 60 Hz. A joint whose configuration sets no
-            speed estimate keeps the drive's own until `speed_est` is given.
+            vlim 6000 mV, speed_est 60 Hz, speed_est_kind 2. A joint whose
+            configuration sets no speed estimate (or no kind) keeps the drive's
+            own until `speed_est` (or `speed_est_kind`) is given; a drive starts
+            with kind 2 at 60 Hz.
 
         Returns:
             `None`: the robot sends no data back.
@@ -4142,7 +4150,7 @@ class RobotClient:
                 not a finite number, a gain is negative, `Ilim` or `vel_lim` is
                 not above 0 or is above that joint's limit in the robot's
                 configuration, `speed_est` is not a whole number from 10 to 312,
-                or no gain is given.
+                `speed_est_kind` is not 0, 1 or 2, or no gain is given.
             REJECTED: The robot is homing, or the Hall sensor check, a freed joint
                 or a joint test runs: each relies on the joint's current limit,
                 which this command sets.
@@ -4161,6 +4169,7 @@ class RobotClient:
 
         Examples:
             >>> robot.set_pid_gains(1, KPP=88, KPV=0.078)
+            >>> robot.set_pid_gains(5, speed_est_kind=1, speed_est=100)
         """
         payload = {"joint": _whole(joint, "joint")}
         payload.update({k: float(v) for k, v in gains.items()})
@@ -6822,16 +6831,16 @@ class RobotClient:
 
         For the settings only the drive holds, which the robot never sends it:
         its motor model (R, L), its control loops' bandwidths, the gripper
-        drive's speed estimate (a joint's is sent by the robot), the commutation
-        delay, the position input filter, the integral deadband,
+        drive's speed estimate and its kind (a joint's are sent by the robot),
+        the commutation delay, the position input filter, the integral deadband,
         the Id setpoint, Rstint, the thermistor, the watchdog fallback, the
         heartbeat, the sound limit, and the anti-cogging, encoder-table and
         switching-zero switches (`get_drive_parameters()` lists their numbers).
         The value goes into the drive's working memory and is read back at once;
         it is lost at the drive's next power-off unless `save_drive_config()`
         stores it. Only with the arm disabled. The gains, limits and joints'
-        speed estimates the robot sends are set with `set_pid_gains()` and
-        `save_drive_parameter_to_xml()` instead.
+        speed estimates (and their kinds) the robot sends are set with
+        `set_pid_gains()` and `save_drive_parameter_to_xml()` instead.
 
         Args:
             drive: 1 to the number of joints for a joint, one more for a CAN
@@ -6915,9 +6924,10 @@ class RobotClient:
 
         For the values the robot sends every drive from its configuration at
         start: the gains (8 to 14), the velocity, current and voltage limits
-        (15 to 17), and a joint's speed estimate (51, in hertz; the gripper's
-        file has none). The value is written into that joint's entry in the robot's
-        XML file, or the gripper's file, changing only that number: every
+        (15 to 17), and a joint's speed estimate (51, in hertz) and its kind
+        (50: 0, 1 or 2, as `set_pid_gains()`'s `speed_est_kind`); the gripper's
+        file has neither. The value is written into that joint's entry in the
+        robot's XML file, or the gripper's file, changing only that number: every
         comment stays. A copy of the file is kept in `temp_data/xml_backups/`
         first, and the file is read again to check that only that value
         changed. The robot uses it from its next start; `set_pid_gains()`
@@ -6926,9 +6936,10 @@ class RobotClient:
         Args:
             drive: 1 to the number of joints for a joint, one more for a CAN
                 gripper.
-            number: The parameter's number, 8 to 17 or 51.
+            number: The parameter's number, 8 to 17, 50 or 51.
             value: Its new value, in the drive's own units as in the file. The
-                limits and the speed estimate are written as whole numbers.
+                limits, the speed estimate and its kind are written as whole
+                numbers.
 
         Returns:
             A dict: `file` (the file's name), `key` (the configuration key, for
@@ -6939,14 +6950,14 @@ class RobotClient:
             CommandRejected: The robot refused it: another client holds control,
                 no such drive, a parameter it does not send, a value below 0 (or
                 0 for the velocity and current limits; a speed estimate not a whole
-                number from 10 to 312), or the file could not be changed
-                (`Errors:`).
+                number from 10 to 312; a kind not 0, 1 or 2), or the file could
+                not be changed (`Errors:`).
             RobotTimeout: The robot did not answer within 5 s.
             RobotConnectionError: The client is not connected.
 
         Errors:
-            BAD_ARGS: No such drive, a parameter not sent from the file (51 for
-                the gripper), or a value out of range.
+            BAD_ARGS: No such drive, a parameter not sent from the file (50 and
+                51 for the gripper), or a value out of range.
             INTERNAL: The file could not be written, or reading it again found
                 another change; the file is then put back as it was.
 

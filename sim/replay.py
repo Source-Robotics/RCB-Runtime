@@ -139,7 +139,7 @@ class IndependentJoints:
 
 
 def replay_segment(seg: dict, table: dict, plant, feedforward: str = "model", delay_s: float = 0.0,
-                   estimator: str = am.ESTIMATOR_DIRECT, current_loop_hz=None) -> dict:
+                   estimator: str = am.ESTIMATOR_TABLE, current_loop_hz=None) -> dict:
     """Play one segment's commands into the plant (the module docstring). Returns per tick, at the START of the
     tick: q, v (the plant's), torque (the drives' last torque, from the loops of the tick before) and torque_ff (the
     feedforward commanded FOR this tick) — [ticks, joints]. torque - torque_ff is then what a recording's measured -
@@ -147,7 +147,8 @@ def replay_segment(seg: dict, table: dict, plant, feedforward: str = "model", de
     if feedforward not in ("model", "recorded"):
         raise ValueError(f"replay: feedforward {feedforward!r} is not 'model' or 'recorded'")
     if estimator == am.ESTIMATOR_NONE:
-        raise ValueError("replay: the drives estimate their own speed here (ESTIMATOR_DIRECT or ESTIMATOR_PLAIN)")
+        raise ValueError("replay: the drives estimate their own speed here (ESTIMATOR_TABLE, ESTIMATOR_DIRECT or "
+                         "ESTIMATOR_PLAIN)")
     if delay_s < 0.0:
         raise ValueError("replay: delay_s cannot be below zero")
     ticks, n = seg["j_pc"].shape

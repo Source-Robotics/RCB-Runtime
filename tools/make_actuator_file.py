@@ -59,7 +59,7 @@ def describe(table: dict) -> str:
     n = table["joint_count"]
     lines = [f"{table['robot']}: {n} joints, drive loop {table['loop_hz']:.0f} Hz",
              f"{'':28s}" + "".join(f"{'J' + str(i + 1):>12s}" for i in range(n))]
-    for key in am.PER_JOINT:
+    for key in am.PER_JOINT + tuple(k for k in am.OPTIONAL_PER_JOINT if k in table["joints"]):
         lines.append(f"{key:28s}" + "".join(f"{v:12.5g}" for v in table["joints"][key]))
     lines.append("as plain MuJoCo values (the reduced law):")
     for key, values in am.mujoco_values(table).items():

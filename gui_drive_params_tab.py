@@ -87,7 +87,8 @@ def ages(times, cols, now=None) -> str:
 def editor_actions(number: int, node: int, joint_num: int, enabled: bool) -> dict:
     """Which of the editor's buttons a parameter / drive gets, and why some are off: {"live", "xml", "write", "save",
     "hint"}. RTI-sent: live (joints only: set_pid_gains has no gripper) + xml; drive-only: write (arm disabled);
-    save (arm disabled) for every drive. The JOINTS_ONLY values (the speed estimate) are drive-only on the gripper."""
+    save (arm disabled) for every drive. The JOINTS_ONLY values (the speed estimate and its kind) are drive-only on the
+    gripper."""
     k = kind(number, gripper=node >= joint_num)
     out = {"live": k == "rti" and node < joint_num, "xml": k == "rti", "write": k == "drive" and not enabled,
            "save": not enabled, "hint": ""}

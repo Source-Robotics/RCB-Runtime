@@ -99,6 +99,7 @@
             <KIIQ>0.1</KIIQ> <!-- Ki value for Current loop of cascade PID controller -->
             <KPIQ>1.5</KPIQ> <!-- Kp value for Current loop of cascade PID controller -->
             <speed_estimate_hz>60</speed_estimate_hz> <!-- 2026-12-01 (TODO/gains_tuning_plan.md T8): the bandwidth of the drive's speed estimate, Hz (its parameter 51, 10-312; the firmware's default is 60). RTI sends it BEFORE the gains at every start and reconnect; missing = not sent (the drive keeps its own). A fast current loop is tuned WITH it (J4 / J5); set_pid_gains' speed_est changes it until RTI restarts. -->
+            <speed_estimate_kind>2</speed_estimate_kind> <!-- 2026-12-03 (TODO/loop_tuning_reevaluation_2026-12-02.md stage 2.1): the speed estimate's KIND (the drive's parameter 50): 0 the average of 20 loops, 1 the PLL (its integrator: smooth, about 1 / (pi x Hz) late, snaps to zero at standstill), 2 the direct PLL (integrator + kp x error: no lag, more of the encoder's noise; what every drive starts with). RTI sends it with the Hz BEFORE the gains at every start and reconnect (to the direct PLL the kind first, else the Hz first); missing = not sent (the drive keeps its own). set_pid_gains' speed_est_kind changes it until RTI restarts, the arm enabled too (the drive switches without a jump). -->
             <KP>0.12</KP> <!-- KP (Stiffness) value of joint space impedance PD controller -->
             <KD>0.002</KD> <!-- KD (Damping) value of joint space impedance PD controller -->
             <!-- Joint limits, rad (2026-11-29, the user's decisions; one set for every PAR6). HARD (joint_limit_*) = the
@@ -181,6 +182,7 @@
             <KIIQ>0.12</KIIQ>
             <KPIQ>1.45</KPIQ>
             <speed_estimate_hz>60</speed_estimate_hz> <!-- the drive's default, sent explicitly (T8) -->
+            <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly -->
             <KP>0.12</KP> 
             <KD>0.002</KD> 
             <!-- Limits: see J1 (2026-11-29). Black Carbon's J2 range is 2.6 deg shorter than the others' at BOTH ends
@@ -258,6 +260,7 @@
             <KIIQ>0.12</KIIQ>
             <KPIQ>1.45</KPIQ>
             <speed_estimate_hz>60</speed_estimate_hz> <!-- the drive's default, sent explicitly (T8) -->
+            <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly -->
             <KP>0.12</KP>
             <KD>0.002</KD>
             <!-- Limits: see J1 (2026-11-29). J3's hand readings stop 1.2-2.2 deg short of where its homing stops it
@@ -338,6 +341,7 @@
             <KIIQ>0.16588</KIIQ>
             <KPIQ>2.5343</KPIQ>
             <speed_estimate_hz>60</speed_estimate_hz> <!-- the drive's default; 40 went with the 500 Hz loop (above) -->
+            <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly -->
             <KP>0.12</KP>
             <KD>0.002</KD>
             <!-- Limits: see J1 (2026-11-29). Before: hard -154.81 / 151.38, soft -149.81 / 146.38 deg. -->
@@ -408,14 +412,15 @@
             </rti_limits>
             <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
             <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 5, KPV 0.015, KIV 0.0005, KIIQ 1, KPIQ 7 -->
-            <KPP>59</KPP> <!-- 2026-12-03: was 94. With the slower speed loop (KPV 0.028) 94 overshoots ~18 % on 0.5 deg steps; 59: 10 % (47: 6 %; tools/loop_steps.py position sweep). 59 for the settle at rest: an up move ends ~0.03 deg short (the gravity-model error + friction, left to the slow speed integral) and is within 2 ticks in 0.37-0.52 s (47: 0.67 s; the old 94 / 0.04 / 0.0005: at once) -->
-            <KPV>0.028</KPV> <!-- 2026-12-03: was 0.04. At 75 % (331 deg/s) J5 buzzed at ~300 Hz (its rotor mode, ~272 Hz) and the motion guard stopped it: the edge in motion ~0.035-0.04 there, 0.046 at slow speed with the 150 Hz current loop below. 0.028 = 0.61 x the slow-speed edge, ~0.7-0.8 x the one at 75 % -->
-            <KIV>0.000105</KIV> <!-- 2026-12-03: was 0.0005 (integral corner 12 Hz): the speed loop's damping fell at speed, as on J4. 0.000105 keeps the corner at 3.7 Hz with KPV 0.028 -->
+            <KPP>59</KPP> <!-- 2026-12-03: was 94. With the slower speed loop (KPV 0.028) 94 overshoots ~18 % on 0.5 deg steps; 59: 10 % (47: 6 %; tools/loop_steps.py position sweep). 59 for the settle at rest: an up move ends ~0.03 deg short (the gravity-model error + friction, left to the slow speed integral) and is within 2 ticks in 0.37-0.52 s (47: 0.67 s; the old 94 / 0.04 / 0.0005: at once). Kept with the plain PLL + KPV 0.04 (2026-12-03, 2nd): 2 % on 0.5 deg steps (47: 1 %, 73: 3 %), settled at once -->
+            <KPV>0.04</KPV> <!-- 2026-12-03 (2nd): 0.04 again, WITH the plain PLL at 100 Hz (below). The first 2026-12-03 tune was 0.028 on the direct PLL: at 0.04 a 75 % jog (331 deg/s) buzzed at ~300 Hz (the rotor mode, ~272 Hz) and the motion guard stopped it (edge in motion ~0.035-0.04, 0.046 at slow speed with the 150 Hz current loop below). The plain PLL keeps the speed loop off that mode: no edge up to 0.0745 at slow speed -->
+            <KIV>0.00015</KIV> <!-- 2026-12-03: was 0.0005 (integral corner 12 Hz): the speed loop's damping fell at speed, as on J4. 0.00015 keeps the corner at 3.7 Hz with KPV 0.04 (0.000105 with the first tune's 0.028) -->
             <!-- 2026-12-01: TRIED the current loop at 500 Hz (KIIQ 0.55292, KPIQ 8.44772, from Grey Carbon's stored R and L) with a 40 Hz speed estimate: 12-21 % better tracking in short moves, but in the speed tests (jogs at 110-154 deg/s) the speed OSCILLATED ~5 Hz and the guard stopped J4 from 132 deg/s and J5 at 110 deg/s; this tune wobbles less (TODO/gains_tuning_plan.md T3). Back to it (the user) until the speed loops are tuned across the whole speed range (T4); then the faster current loop again. 500 Hz with a 60 Hz estimate OSCILLATES at rest. -->
             <!-- 2026-12-03: the current loop at 150 Hz (from J5's R 1.1 ohm / L 2.6 mH; was KPIQ 1.2 / KIIQ 0.1 = 71 Hz). Against 71 Hz with the same speed gains: the 300 Hz bump where a 75 % jog starts braking is gone and the position steps overshoot 2-3 % less; the 250 Hz setpoint line in the current 2 x at slow speed (11 vs 5 mA), 1.7 x at 75 %. It lowers the slow-speed edge (KPV 0.070 -> 0.046). 250 Hz: worse (the guard stopped a 75 % jog) -->
             <KIIQ>0.16588</KIIQ>
             <KPIQ>2.5343</KPIQ>
-            <speed_estimate_hz>60</speed_estimate_hz> <!-- the drive's default; 40 went with the 500 Hz loop (above) -->
+            <speed_estimate_hz>100</speed_estimate_hz> <!-- 2026-12-03: was 60 (the drive's default; 40 went with the 500 Hz loop above). 100 with the plain PLL (below): 60 on it lags more than the speed loop takes, 150 is no better and noisier -->
+            <speed_estimate_kind>1</speed_estimate_kind> <!-- 2026-12-03: the PLL (its integrator), was the direct PLL. At J5's rotor mode (~272 Hz) it passes 0.11 of the speed where the direct PLL at 60 Hz passes 0.41: the speed loop no longer buzzes there, so KPV goes back to 0.04 (above); the cost is ~3.2 ms of lag at 100 Hz. Against the direct PLL (60 / 40 Hz) at KPV 0.04: no edge up to KPV 0.0745 at slow speed (direct 60: 0.046, buzzing), a clean 75 % jog even at KPV 0.046 (83 mA; direct 40: 158 mA) and a clean 90 %, speed steps 16 % (5 %) / 3 % (25 %) at ~20 Hz, position steps 1 / 2 / 3 % at KPP 47 / 59 / 73, settled at once (J4 keeps the direct PLL: there the plain one cost damping at slow speed and gained nothing) -->
             <KP>0.12</KP>
             <KD>0.002</KD>
             <!-- Limits: see J1 (2026-11-29). SOFT = the room for EVERY tool (the user): -96 keeps the MSG (150 mm rail,
@@ -496,6 +501,7 @@
             <KIIQ>0.3</KIIQ>
             <KPIQ>2.2</KPIQ>
             <speed_estimate_hz>60</speed_estimate_hz> <!-- the drive's default, sent explicitly (T8) -->
+            <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly -->
             <KP>0.012</KP> 
             <KD>0.002</KD> 
             <!-- J6 has NO mechanical endstop (it is homed on a Hall sensor), so its "hard" limit is not
