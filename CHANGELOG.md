@@ -169,6 +169,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
   speed estimate at 40 Hz (was 60 Hz); its speed and position gains are unchanged. Its speed loop responds faster,
   and at speed the motor current is about 10 % quieter and the speed ripple about 25 % smaller than with the 60 Hz
   estimate. Tracking and settling are unchanged.
+- PAR6's J1: the drive's own speed estimate at 30 Hz (was 60 Hz), speed-loop gains KPV 0.135 / KIV 0.000208 (was
+  0.078 / 0.00012) and position gain KPP 116.4 (was 88); its current loop stays at about 76 Hz. The 30 Hz estimate
+  keeps the motor's ringing against its belt out of the speed loop, so the speed gain could rise by about 70 % with
+  the same margin. J1 follows short moves about 40 % more closely, and with the arm stretched out it settles at once
+  after a move (it took 0.4-0.7 s). At 75-90 % of its speed limit the motor current at the robot's 250 Hz setpoint
+  rate is about 3-4 times higher (about 100-125 mA).
 - PAR6: every joint states the drive's own 60 Hz speed estimate; the gains are unchanged. (A 500 Hz current loop on
   J4 / J5 with a 40 Hz estimate tracked short moves 12-21 % better but let the speed oscillate in fast jogs; it waits
   for the speed loops to be tuned across the whole speed range.)
