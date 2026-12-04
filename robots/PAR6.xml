@@ -254,12 +254,13 @@
             </rti_limits>
             <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
             <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 5, KPV 0.015, KIV 0.0015, KIIQ 0.9, KPIQ 7 -->
-            <KPP>113</KPP>
-            <KPV>0.025</KPV>
-            <KIV>0.00044</KIV>
-            <KIIQ>0.12</KIIQ>
-            <KPIQ>1.45</KPIQ>
-            <speed_estimate_hz>60</speed_estimate_hz> <!-- the drive's default, sent explicitly (T8) -->
+            <KPP>113</KPP> <!-- 2026-12-04: kept. Position steps stay within 10 % overshoot up to KPP 200, but 150 / 200 add current noise in motion and 200 doubled the peak error of a 50 % move (TODO/loop_tuning_reevaluation_2026-12-02.md) -->
+            <KPV>0.025</KPV> <!-- 2026-12-04: kept. With the 150 Hz current loop and the 40 Hz estimate below, J3's edge in motion is at 0.050 (0.5 x); 0.028-0.030 tracked no better and overshot more in slow speed steps -->
+            <KIV>0.00044</KIV> <!-- 2026-12-04: kept (0.00022 / 0.00066 were no better in the speed steps; J3 carries gravity) -->
+            <!-- 2026-12-04: the current loop at 150 Hz (was KPIQ 1.45 / KIIQ 0.12 = 74 Hz; the user's choice). A faster current loop lowers J3's edge in motion (on the 60 Hz estimate: 74 Hz 2.31 x, 100 Hz 2.01 x, 150 Hz 1.75 x KPV 0.025); 200 Hz ran as well as 150 for ~20 % more current noise, 250 Hz was worse in motion -->
+            <KIIQ>0.24127</KIIQ>
+            <KPIQ>2.94979</KPIQ>
+            <speed_estimate_hz>40</speed_estimate_hz> <!-- 2026-12-04: was 60. With the 150 Hz current loop: the edge 1.75 x -> 2.01 x, ~10 % less 250 Hz current and ~25 % less speed ripple at speed, calmer slow speed steps, the same tracking. 30: slow speed steps worse; the plain PLL at 100 Hz: the motion guard stopped a 75 % jog (a buzz while braking) -->
             <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly -->
             <KP>0.12</KP>
             <KD>0.002</KD>
