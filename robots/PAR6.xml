@@ -369,8 +369,8 @@
             <homing_two_pass>1</homing_two_pass> <!-- NOT USED for an arm joint: two-pass homing is always on (a Hall-sensor joint skips it); only the gripper XML's is read (review K6, 2026-11-20) -->
             <homing_two_pass_max_diff>1500</homing_two_pass_max_diff>   <!-- Max allowed difference in encoder ticks between pass 1 and pass 2. Exceeding this fails homing. -->
             <has_hall_sensor>0</has_hall_sensor>   <!-- 1 if this joint uses Hall sensor for homing, 0 for endstop/stall -->
-            <homing_release_current_ma>0</homing_release_current_ma>
-            <homing_release_duration_s>NaN</homing_release_duration_s>   <!-- NaN = skip release phase -->
+            <homing_release_current_ma>1200</homing_release_current_ma>   <!-- 2026-12-04 (the user, "option A"): was 0 with no release. Since J4's KIV 0.0005 -> 0.00015 (2026-12-03) its speed loop builds current 3x slower, so the slow second pass stopped at ~1075 mA instead of the 1200 mA homing current and the reference landed 22-32 ticks (0.12-0.18 deg) short on 5 of 7 homings (RTI.log 12-03 / 12-04). Now J4 presses into its stop at the homing current (the drive's current limit during homing; + = its homing direction) and the reference is read during that push, as J5's: a fixed force, whatever the speed gains. Expected back at ~40100 ticks, where J4 was mastered (2026-11-28). -->
+            <homing_release_duration_s>1.0</homing_release_duration_s>   <!-- 2026-12-04: was NaN (no release); 1.0 s as J5's, the latch at 80 % (0.8 s). Homing about 1 s longer. NaN = skip release phase -->
             <homing_release_sample_pct>0.8</homing_release_sample_pct>
             <gear_ratio>4</gear_ratio>
             <gear_efficiency>0.98</gear_efficiency>
