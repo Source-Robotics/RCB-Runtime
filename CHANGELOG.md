@@ -160,6 +160,11 @@ What changed in each version of the RCB runtime. The newest version is at the to
   old settings J5 buzzed at about 300 Hz at 75 % of its speed limit and the motion guard stopped it; the smooth
   estimate keeps the speed loop off that frequency. Now it runs at 75 % and 90 % without buzzing, small position steps
   overshoot about 2 % and settle at once.
+- PAR6's J6: current loop about 100 Hz (KPIQ 3.01749, KIIQ 0.37196; was 2.2 / 0.3, about 73 Hz), speed-loop gains
+  KPV 0.024 / KIV 0.00045 (was 0.016 / 0.0003), position gain KPP 100 (was 75) and the drive's own speed estimate at
+  40 Hz (was 60 Hz). It follows short moves 2-3 times more closely and stops a move better; with these gains the 40 Hz
+  estimate makes the motor current 15-35 % quieter than 60 Hz. Faster current loops (150, 250, 500 Hz) made J6 ring
+  near the robot's 250 Hz setpoint rate.
 - PAR6: every joint states the drive's own 60 Hz speed estimate; the gains are unchanged. (A 500 Hz current loop on
   J4 / J5 with a 40 Hz estimate tracked short moves 12-21 % better but let the speed oscillate in fast jogs; it waits
   for the speed loops to be tuned across the whole speed range.)

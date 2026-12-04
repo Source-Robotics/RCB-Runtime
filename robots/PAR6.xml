@@ -495,13 +495,14 @@
             </rti_limits>
             <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
             <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 3, KPV 0.009, KIV 0.0006, KIIQ 0.5, KPIQ 2 -->
-            <KPP>75</KPP>
-            <KPV>0.016</KPV>
-            <KIV>0.0003</KIV>
-            <KIIQ>0.3</KIIQ>
-            <KPIQ>2.2</KPIQ>
-            <speed_estimate_hz>60</speed_estimate_hz> <!-- the drive's default, sent explicitly (T8) -->
-            <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly -->
+            <KPP>100</KPP> <!-- 2026-12-03: was 75. With the speed loop below, the position sweep (tools/loop_steps.py) overshoots 0-4 % all the way to 199.5; in the motion test (10 deg at 30 %, 20 deg at 50 %) 100 stops the move better for about no extra noise, 150 and 200 add noise at speed (TODO/loop_tuning_reevaluation_2026-12-02.md) -->
+            <KPV>0.024</KPV> <!-- 2026-12-03: was 0.016. With the 100 Hz current loop below the edge (the speed loop rings) is at 0.037; 0.024 = 0.65 x that. Tracks 2-3 x better in the motion test (0.005-0.009 deg peak, the 4 ms setpoint staircase left out); the margin at speed checked at 0.0276 -->
+            <KIV>0.00045</KIV> <!-- 2026-12-03: was 0.0003, scaled with KPV (the integral corner kept) -->
+            <!-- 2026-12-03: the current loop at 100 Hz (was KPIQ 2.2 / KIIQ 0.3 = 73 Hz). J6's ring frequency rises with the current loop (227 Hz at 73, ~263 at 150, 266-287 at 250, 312 at 500), and RTI's 4 ms setpoints put a 250 Hz line in the current: 150 Hz was the worst (its peak on that line: 3 x the hum at rest, 2 x the line at speed), 250 Hz lowers the edge to KPV 0.024 with 3-4 x the line at speed, 500 Hz to 0.021 with up to 15 x the line (1.67 A swings, contact / collision warnings). 100 Hz: edge 0.037 (73 Hz: 0.032), tracking a little better, ~1.3 x the line at speed. A faster loop needs the setpoint staircase filtered first (stage 3 of the plan) -->
+            <KIIQ>0.37196</KIIQ>
+            <KPIQ>3.01749</KPIQ>
+            <speed_estimate_hz>40</speed_estimate_hz> <!-- 2026-12-03: was 60 (the drive's default, sent explicitly since T8). On the tune above 40 tracks as 60 does and is 15-35 % quieter (the hum at slow speed 4.5 vs 7.2 mA, at 90 % 55-89 vs 66-103 mA); no edge up to KPV 0.0365. 80: the motion guard stopped it -->
+            <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly. Kept 2026-12-03: the plain PLL at 100 Hz (J5's) was noisier on J6 -->
             <KP>0.012</KP> 
             <KD>0.002</KD> 
             <!-- J6 has NO mechanical endstop (it is homed on a Hall sensor), so its "hard" limit is not
