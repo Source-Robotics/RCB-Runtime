@@ -177,12 +177,13 @@
             </rti_limits>
             <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
             <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 3, KPV 0.01, KIV 0.001, KIIQ 0.5, KPIQ 2 -->
-            <KPP>100</KPP>
-            <KPV>0.025</KPV>
-            <KIV>0.00044</KIV>
-            <KIIQ>0.12</KIIQ>
-            <KPIQ>1.45</KPIQ>
-            <speed_estimate_hz>60</speed_estimate_hz> <!-- the drive's default, sent explicitly (T8) -->
+            <KPP>100</KPP> <!-- 2026-12-05: kept. Position steps stay within 4 % overshoot up to KPP 200, but 130 / 150 / 200 add current noise in motion (+25 / 40 / 90 % at 50 %) and track no better (TODO/loop_tuning_reevaluation_2026-12-02.md) -->
+            <KPV>0.025</KPV> <!-- 2026-12-05: kept. With the 150 Hz current loop and the 40 Hz estimate below, J2's edge in motion is at 0.050 at standby (0.5 x) and 0.058 at other poses; 0.030 / 0.035 tracked no better and added current noise -->
+            <KIV>0.00066</KIV> <!-- 2026-12-05: was 0.00044. A stronger integral DAMPS J2's speed steps: raw overshoot 7-12 % median, 13-16 % max at 5 % / 25 % of its speed (0.00044: 10-19 / 22-29 %; 0.00022: 28-31 / 39-65 %; 0.00088 / 0.0011: the up steps overshoot again); it stops moves closer and runs 75 / 90 % of its speed limit as 0.00044 -->
+            <!-- 2026-12-05: the current loop at 150 Hz (was KPIQ 1.45 / KIIQ 0.12 = 74 Hz; the user's choice; J3's motor and gains). Against 74 Hz: the speed loop rises 3-5 x faster (1-5 ms at 25 %); the same tracking; ~1.5 x the current noise in moves and ~1.7 x the 250 Hz current at speed; the edge on the 60 Hz estimate 3.06 x -> 2.31 x KPV 0.025 (100 Hz 2.66 x, 200 Hz 2.01 x) -->
+            <KIIQ>0.24127</KIIQ>
+            <KPIQ>2.94979</KPIQ>
+            <speed_estimate_hz>40</speed_estimate_hz> <!-- 2026-12-05: was 60. With the 150 Hz current loop: the guard's buzz at KPV 0.058 becomes a soft ring, ~20 % less current noise in moves and ~10 % less 250 Hz current at speed; the same tracking. 30: one more step of margin but less damped speed steps -->
             <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly -->
             <KP>0.12</KP> 
             <KD>0.002</KD> 

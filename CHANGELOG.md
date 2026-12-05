@@ -175,6 +175,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
   the same margin. J1 follows short moves about 40 % more closely, and with the arm stretched out it settles at once
   after a move (it took 0.4-0.7 s). At 75-90 % of its speed limit the motor current at the robot's 250 Hz setpoint
   rate is about 3-4 times higher (about 100-125 mA).
+- PAR6's J2: current loop about 150 Hz (KPIQ 2.94979, KIIQ 0.24127; was 1.45 / 0.12, about 74 Hz), the drive's own
+  speed estimate at 40 Hz (was 60 Hz) and speed-loop integral gain KIV 0.00066 (was 0.00044); KPV 0.025 and KPP 100
+  are unchanged. These are J3's motor and current loop. Its speed loop responds 2-5 times faster and overshoots less
+  in small speed steps (at most about 13-16 % instead of 22-29 %), and it stops moves a little closer. Tracking and
+  settling are unchanged. At 75-90 % of its speed limit the motor current at the robot's 250 Hz setpoint rate is
+  about 1.5 times higher (about 60-70 mA).
 - PAR6: every joint states the drive's own 60 Hz speed estimate; the gains are unchanged. (A 500 Hz current loop on
   J4 / J5 with a 40 Hz estimate tracked short moves 12-21 % better but let the speed oscillate in fast jogs; it waits
   for the speed loops to be tuned across the whole speed range.)
