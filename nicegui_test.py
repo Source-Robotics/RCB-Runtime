@@ -1790,51 +1790,110 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             ("KIIQ",   "KIIQ (Cur I)",    "cfg_KIIQ",            0.0,    500.0, 0.000001, "%.6f"),
             ("KP",     "KP (Imp P)",      "cfg_KP",              0.0,    500.0,  0.001,   "%.4f"),
             ("KD",     "KD (Imp D)",      "cfg_KD",              0.0,     10.0, 0.0001,   "%.6f"),
+            # The three limits' max is the selected joint's robot XML value (_set_limit_bounds, 2026-12-05): the XML
+            # is the ceiling nobody exceeds (CLAUDE.md "Limits live in the robot XML"). The fixed 2800 / 12000 here
+            # were older than the 18-22 V tunes: a field clamps on blur, so touching J2's 22000 mV made it 12000.
             ("Ilim",   "Ilim (mA)",       "cfg_Ilim",            0.0,   2800.0,  100.0,   "%.0f"),
             ("vel_lim","Vel Lim (t/s)",   "cfg_velocity_limit",  0.0, 120000.0, 1000.0,   "%.0f"),
             # 0 = use VBUS (a mode, not a limit) — min must be 0 so a VBUS-configured joint
             # displays honestly. Anything between 0 and 6000 is floored to 6000 on apply.
-            ("vlim",   "V Lim (mV, 0=VBUS)", "cfg_voltage_limit", 0.0, 12000.0,  100.0,   "%.0f"),
+            ("vlim",   "V Lim (mV, 0=VBUS)", "cfg_voltage_limit", 0.0, 24000.0,  100.0,   "%.0f"),
         ]
+        _LIMIT_XML = {"Ilim": "Ilim", "vel_lim": "velocity_limit", "vlim": "voltage_limit"}
 
         _pts = _types.SimpleNamespace(**{k: 0.0 for k, *_ in _GAIN_DEFS})
+        # The drive's speed estimate (parameters 50 / 51, joints only; 2026-12-05): sent by set_pid_gains only when
+        # changed from what was loaded — the drive's value comes from RTI's parameter read, which can be older than the
+        # gains' (what RTI last sent), so an untouched estimate is never re-sent.
+        _pts.speed_est_kind = 2
+        _pts.speed_est = 60.0
 
         with ui.card().classes("w-full mt-3"):
             ui.label("Tune Joint").classes("text-sm font-semibold mb-1 text-gray-600 uppercase tracking-wide")
             ui.label("Changes are sent live to the motor driver over CAN.").classes("text-xs text-gray-400 mb-3")
 
+            # The arm's joints only (2026-12-05): set_pid_gains refuses the gripper's drive (the executor's check since
+            # 2026-10-24), so a "Gripper" choice here always failed. The gripper's gains: the Drive parameters tab
+            # (saved to its gripper XML).
             _pid_joint_options = {i: f"J{i+1}" for i in range(JOINTS)}
-            _pid_joint_options[JOINTS] = "Gripper"
             _pid_joint_sel = ui.select(
                 options=_pid_joint_options,
                 value=0,
                 label="Joint",
             ).classes("w-40 mb-3")
 
+            _pid_fields = {}
             with ui.grid(columns=4).classes("gap-x-6 gap-y-4 w-full"):
                 for _key, _lbl, _shm, _min, _max, _step, _fmt in _GAIN_DEFS:
                     with ui.column().classes("gap-1"):
                         ui.label(_lbl).classes("text-xs text-gray-500 font-mono")
-                        ui.number(
+                        _num = ui.number(
                             min=_min, max=_max, step=_step, format=_fmt,
                         ).classes("w-full font-mono text-sm").bind_value(_pts, _key)
-                        ui.slider(
+                        _sld = ui.slider(
                             min=_min, max=_max, step=_step,
                         ).classes("w-full").bind_value(_pts, _key)
+                        _pid_fields[_key] = (_num, _sld)
+                with ui.column().classes("gap-1"):
+                    ui.label("Speed est. kind").classes("text-xs text-gray-500 font-mono")
+                    from utility.drive_params import SPEED_EST_KINDS, SPEED_EST_MAX_HZ, SPEED_EST_MIN_HZ
+                    _est_kind_sel = ui.select({k: f"{k} {v}" for k, v in SPEED_EST_KINDS.items()}) \
+                        .classes("w-full font-mono text-sm").bind_value(_pts, "speed_est_kind")
+                with ui.column().classes("gap-1"):
+                    ui.label("Speed est. Hz").classes("text-xs text-gray-500 font-mono")
+                    _est_hz_num = ui.number(min=SPEED_EST_MIN_HZ, max=SPEED_EST_MAX_HZ, step=1, format="%.0f") \
+                        .classes("w-full font-mono text-sm").bind_value(_pts, "speed_est")
 
             # 2026-11-18 (TODO/review_2026-11-18.md G1, SAFETY): the fields are loaded FOR a joint; Apply sends them only
             # to that joint. They were loaded once, for J1, and a change of the selector did not reload them: Apply sent
             # J1's gains and current limit to whichever joint was selected.
-            _pid_loaded = {"joint": None}
+            _pid_loaded = {"joint": None, "est": None}
+
+            def _set_limit_bounds(ji):
+                """Each limit field's max = the selected joint's robot XML value (2026-12-05)."""
+                for _key, _xml_key in _LIMIT_XML.items():
+                    try:
+                        _v = float(_xml_cfg[f"motor_{_xml_key}"][ji])
+                    except (KeyError, TypeError, ValueError, IndexError):
+                        continue
+                    if not math.isfinite(_v) or _v <= 0:
+                        continue
+                    _num, _sld = _pid_fields[_key]
+                    _num.max = _v
+                    _sld._props["max"] = _v
+                    _sld.update()
+
+            def _xml_estimate(ji):
+                """(kind, Hz) of the joint's robot XML (None where it sets none)."""
+                out = []
+                for _k in ("speed_estimate_kind", "speed_estimate_hz"):
+                    try:
+                        _v = float(_xml_cfg[f"motor_{_k}"][ji])
+                        out.append(None if math.isnan(_v) else _v)
+                    except (KeyError, TypeError, ValueError, IndexError):
+                        out.append(None)
+                return tuple(out)
+
+            def _load_estimate(ji, from_drive):
+                """The speed estimate fields: the drive's (RTI's last parameter read) or the robot XML's."""
+                kind, hz = _xml_estimate(ji)
+                if from_drive:
+                    from utility.drive_params import READ as _READ
+                    _vals, _sts = shared_data.rti["drive_params"], shared_data.rti["drive_params_state"]
+                    if int(_sts[ji * 256 + 50]) == _READ:
+                        kind = float(_vals[ji * 256 + 50])
+                    if int(_sts[ji * 256 + 51]) == _READ:
+                        hz = float(_vals[ji * 256 + 51])
+                _pts.speed_est_kind = int(kind) if kind is not None else 2
+                _pts.speed_est = float(hz) if hz is not None else 60.0
+                _pid_loaded["est"] = (_pts.speed_est_kind, _pts.speed_est)
 
             def _load_pid_from_robot():
                 ji = _pid_joint_sel.value
+                _set_limit_bounds(ji)
                 for _key, _lbl, _shm, *_ in _GAIN_DEFS:
-                    if ji == JOINTS:  # gripper
-                        shm_key = _shm.replace("cfg_", "cfg_gripper_", 1)
-                        setattr(_pts, _key, float(shared_data.motor_config[shm_key][0]))
-                    else:
-                        setattr(_pts, _key, float(shared_data.motor_config[_shm][ji]))
+                    setattr(_pts, _key, float(shared_data.motor_config[_shm][ji]))
+                _load_estimate(ji, from_drive=True)
                 _pid_loaded["joint"] = ji
 
             ui.timer(0, _load_pid_from_robot, once=True)
@@ -1842,18 +1901,24 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
 
             def _load_default_pid():
                 ji = _pid_joint_sel.value
+                _set_limit_bounds(ji)
                 for _key, _lbl, _shm, *_ in _GAIN_DEFS:
-                    if ji == JOINTS:  # gripper
-                        xml_key = _shm.replace('cfg_', 'gripper_', 1)
-                        setattr(_pts, _key, float(_xml_cfg[xml_key]))
-                    else:
-                        xml_key = _shm.replace('cfg_', 'motor_', 1)
-                        setattr(_pts, _key, float(_xml_cfg[xml_key][ji]))
+                    xml_key = _shm.replace('cfg_', 'motor_', 1)
+                    setattr(_pts, _key, float(_xml_cfg[xml_key][ji]))
+                # The estimate: the XML's, and remembered as "loaded" from the DRIVE — so Apply sends the XML's when the
+                # drive holds another.
+                _load_estimate(ji, from_drive=True)
+                _drive_est = _pid_loaded["est"]
+                _load_estimate(ji, from_drive=False)
+                _pid_loaded["est"] = _drive_est
                 _pid_loaded["joint"] = ji
 
             def _apply_pid_to_joint():
                 ji = _pid_joint_sel.value
                 gains = {_key: getattr(_pts, _key) for _key, *_ in _GAIN_DEFS}
+                _est_now = (int(_pts.speed_est_kind), float(_pts.speed_est))
+                if _pid_loaded["est"] is not None and _est_now != _pid_loaded["est"]:
+                    gains["speed_est_kind"], gains["speed_est"] = _est_now     # the two together (set_pid_gains)
                 if _pid_loaded["joint"] != ji:
                     _load_pid_from_robot()
                     ui.notify("The fields were not this joint's: they are loaded from it now — check them, then Apply "
@@ -1864,11 +1929,27 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                               "page loaded?) — press Load from Robot.", type="negative", timeout=10000)
                     return
                 _exec(lambda r: r.set_pid_gains(ji + _JOINT_BASE, **gains), "set_pid_gains")
+                if "speed_est" in gains:
+                    # read the drive back, so the card below shows what it holds now
+                    _pid_loaded["est"] = _est_now
+                    ui.timer(0.5, lambda: _page_sender().submit(
+                        lambda r: r.read_drive_parameters(ji + _JOINT_BASE), label="read_drive_parameters"), once=True)
 
             with ui.row().classes("gap-3 mt-4"):
                 ui.button("Load from Robot", icon="download", on_click=_load_pid_from_robot).props("color=primary outline size=sm")
                 ui.button("Load Default", icon="settings_backup_restore", on_click=_load_default_pid).props("color=secondary outline size=sm")
                 ui.button("Apply to Joint", icon="send", on_click=_apply_pid_to_joint).props("color=positive size=sm")
+
+        # ─── What else shapes the selected joint's loops (gui_loop_overview.py, 2026-12-05; read-only) ───
+        try:
+            from gui_loop_overview import add_loop_overview_card
+            add_loop_overview_card(shared_data, JOINTS, _xml_cfg,
+                                   poll_fn=lambda fn, label: _page_sender().submit(fn, label=label),
+                                   is_visible=lambda: _active_tab_name(tabs.value) == 'PID Config',
+                                   selected_joint=lambda: _pid_joint_sel.value)
+        except Exception:
+            logger.exception("PID Config: the loop overview card is unavailable")
+            ui.label("The loop overview is unavailable — see logs/gui.log").classes("text-negative")
 
     # ─── Tune Filters ─────────────────────────────────────────
     with ui.tab_panel(tab_filters):

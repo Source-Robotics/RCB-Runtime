@@ -4107,8 +4107,10 @@ class RobotClient:
                 stiffness and damping of the drive's impedance controller), `Ilim`
                 (the current limit, in milliamperes), `vel_lim` (the motor's
                 velocity limit, in encoder ticks per second), `vlim` (the voltage
-                limit, in millivolts: 0 uses the supply voltage, and any other value
-                below 6000 mV is raised to 6000 mV), `speed_est` (the bandwidth
+                limit, in millivolts, at most that joint's limit in the robot's
+                configuration: 0 uses the supply voltage and is allowed only where
+                that limit is 0 too; any other value below 6000 mV is raised to
+                6000 mV), `speed_est` (the bandwidth
                 of the drive's speed estimate, a whole number of hertz from 10 to
                 312: lower smooths the speed the velocity loop works on and lets
                 it take a faster current loop, and adds lag) and `speed_est_kind`
@@ -4124,10 +4126,10 @@ class RobotClient:
 
         Defaults:
             From the robot's configuration file (`robots/<robot>.xml`), read each
-            time the robot software starts. PAR6's J1, for example: KPP 88, KPV
-            0.078, KIV 0.00012, KPIQ
-            1.5, KIIQ 0.1, KP 0.12, KD 0.002, Ilim 2400 mA, vel_lim 88000 ticks/s,
-            vlim 6000 mV, speed_est 60 Hz, speed_est_kind 2. A joint whose
+            time the robot software starts. PAR6's J1, for example: KPP 116.4, KPV
+            0.135, KIV 0.000208, KPIQ 1.5, KIIQ 0.1, KP 0.12, KD 0.002, Ilim
+            2400 mA, vel_lim 88000 ticks/s, vlim 20000 mV, speed_est 30 Hz,
+            speed_est_kind 2. A joint whose
             configuration sets no speed estimate (or no kind) keeps the drive's
             own until `speed_est` (or `speed_est_kind`) is given; a drive starts
             with kind 2 at 60 Hz.
@@ -4149,7 +4151,9 @@ class RobotClient:
             BAD_ARGS: `joint` is out of range, a gain's name is unknown, a value is
                 not a finite number, a gain is negative, `Ilim` or `vel_lim` is
                 not above 0 or is above that joint's limit in the robot's
-                configuration, `speed_est` is not a whole number from 10 to 312,
+                configuration, `vlim` is above that joint's voltage limit in the
+                robot's configuration (or 0 where that limit is not 0),
+                `speed_est` is not a whole number from 10 to 312,
                 `speed_est_kind` is not 0, 1 or 2, or no gain is given.
             REJECTED: The robot is homing, or the Hall sensor check, a freed joint
                 or a joint test runs: each relies on the joint's current limit,

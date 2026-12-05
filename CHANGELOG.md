@@ -85,6 +85,13 @@ What changed in each version of the RCB runtime. The newest version is at the to
   current between 100 and 400 Hz without the 250 Hz setpoint line.
 - The loop tuner shows the kind of speed estimate a joint's drive uses and its setpoint filter. The kind is a row of
   the gains: Apply, Back to the XML's gains and Save treat it with them, in any state (the arm enabled too).
+- Dashboard, PID Config tab: under Tune Joint, **What else shapes Jn's loops** shows, for the selected joint,
+  everything besides the gains that shapes its drive's loops: the speed estimate's kind and Hz (with the delay it
+  adds), the setpoint filter, the integral deadband and reset, the current loop's bandwidth, the commutation delay,
+  the d-axis current, anti-cogging and the encoder table, Kt, the control interrupt's time, what the drive reports in
+  force, and RTI's feedforward switches. Each value shows what the drive holds, what it should hold and what it does,
+  with a red note when they disagree. It is read-only; "Read this drive" reads the drive again. Tune Joint can now
+  set the speed estimate's kind and Hz too; they are sent only when changed.
 - The loop tuner's **step tests** (`tools/loop_steps.py`): one control loop at a time. The speed test commands speeds
   only (no position loop) and records the joint's response to a small speed step at a chosen base speed; the position
   test commands a small position step with no speed feedforward. Either can sweep one gain over a list of values and
@@ -195,6 +202,14 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- Dashboard, PID Config tab, Tune Joint: the voltage limit field's maximum was a fixed 12000 mV, so touching a joint
+  tuned at 18-22 V cut its limit to 12000 on Apply. The three limit fields' maximum is now the selected joint's robot
+  XML value. The joint list no longer offers the gripper: the robot refuses the gripper's drive for this command, so
+  Apply always failed there (the gripper's gains are set in the Drive parameters tab).
+- `set_pid_gains()` now refuses (`BAD_ARGS`) a `vlim` above the joint's voltage limit in the robot's configuration,
+  and 0 (the supply voltage) where that limit is not 0. Only the current and speed limits were checked before, so a
+  program could set any voltage. A joint whose configuration says 0 takes any value, as before.
+- `set_pid_gains()`'s reference showed PAR6's J1 values from before its re-tune; it shows today's.
 - PAR6's J4 homing: J4 now presses into its endstop at its homing current for 1 s and reads its home position during
   that push, as J5 does. With J4's new speed-loop gains its slow second approach could stop before the full homing
   current, and its home position then landed up to 0.18 deg short, a little differently each homing. Homing takes

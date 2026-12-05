@@ -1,0 +1,258 @@
+"""Everything besides the gains that shapes a joint's control loops, one row per value (2026-12-05, the user: "to see
+all those other values that affect our PID loops, so like Speed PLL, those filters that are on or off and all other
+stuff"). Pure: the drive's parameter values (as RTI's parameter read left them in shared memory, utility/drive_params.py)
+and the robot XML in, rows out; the dashboard's PID Config tab shows them (gui_loop_overview.py). Changing a value is
+NOT done here (the user's choice): the speed estimate is edited with the gains in that tab's Tune Joint card, the
+drive-only values in the Drive parameters tab (the arm disabled).
+
+A row: {"group", "name", "drive", "reference", "what", "flag"} — the drive's value as text (or why there is none), the
+value it should hold (the robot XML's for what RTI sends; the expected one for a drive-only value; "" when there is
+none), one line on what it does, and why it is flagged ("" when it is not).
+
+What is shown, per joint (firmware 110, parameter numbers of the joint firmware's constants.h):
+  the speed the loops use      50 the estimate's kind, 51 its Hz — RTI sends both from the robot XML; flagged when
+                               the drive holds another; with the delay the estimate adds at 10 Hz of motion
+  setpoint and integral        74 the position input filter (Hz), 75 the speed integral's deadband (ticks), 90 the
+                               integrators zeroed at every packet (0 / 1) — drive-only, saved in the drive's flash;
+                               the user's decision (2026-12-04): 0 on every drive, flagged otherwise
+  current loop                 its bandwidth (Hz) from KPIQ (11) and the motor's R (76) and L (77), as the firmware
+                               computes it; 64 the commutation delay compensation (us, the firmware's default 166,
+                               flagged otherwise); 58 the d-axis current (mA, 0: it makes heat, no torque)
+  anti-cogging and encoder     37 the anti-cogging mode (0 off, 1 harmonics, 2 table; velocity and position modes
+                               only in firmware 110), 38 its scale (%), 45 the identified cogging current; 53 the
+                               encoder table in use, 54 its error peak to peak; plus what 79 says is in RAM / saved
+  motor and timing             20 Kt (Nm/A), 78 pole pairs; the control interrupt's time (66-70, us) of the 160 us
+                               loop; 79 decoded
+and the host's own switches that add to the drive's loops (RTI's feedforwards, shared memory rti[]): gravity, inertia,
+Coriolis, friction feedforward, friction compensation in freedrive.
+"""
+from __future__ import annotations
+
+import cmath
+import math
+
+from utility.drive_params import ASKED, NO_ANSWER, NOT_READ, READ, SPEED_EST_KINDS, UNKNOWN, fmt
+from utility.loop_analysis import LOOP_S, current_bandwidth
+
+# The drive-only values the user decided (2026-12-04, TODO/loop_tuning_reevaluation_2026-12-02.md): 0 on every drive.
+# 58, the d-axis current: 0 in normal running (a d current makes heat, no torque).
+EXPECTED = {74: 0.0, 75: 0.0, 90: 0.0, 58: 0.0}
+COMM_DELAY_DEFAULT_US = 166.0       # the joint firmware's COMM_DELAY_DEFAULT_US (constants.h, bench 2026-11-08)
+AVERAGE_LOOPS = 20                  # the speed estimate kind 0: the moving average of 20 control loops
+DELAY_AT_HZ = 10.0                  # the motion frequency the estimate's delay is quoted at
+COGGING_MODES = {0: "off", 1: "harmonics", 2: "table"}
+
+# Parameter 79's bits (the joint firmware's FEAT_*), the ones that say what shapes the loops.
+FEATURE_BITS = (
+    (0, "calibrated"),
+    (1, "encoder table measured"),
+    (2, "encoder table in use"),
+    (3, "anti-cogging set in RAM"),
+    (4, "anti-cogging on"),
+    (5, "anti-cogging as the table"),
+    (6, "anti-cogging set saved"),
+    (7, "current-sense zero trim"),
+    (8, "current-sense zero measured switching"),
+    (9, "commutation delay compensation"),
+    (10, "speed estimate is a PLL"),
+    (14, "input filter on"),
+    (15, "integral deadband on"),
+    (20, "a calibration is running"),
+    (21, "the encoder table is being measured"),
+    (22, "the anti-cogging is being identified"),
+)
+
+# The host's switches (rti[] keys) that add to what the drives' loops do, with what each adds.
+HOST_SWITCHES = (
+    ("gravity_comp_enabled", "gravity feedforward",
+     "the gravity model's torque at the measured pose, as the current feedforward of every packet"),
+    ("inertia_comp_enabled", "inertia feedforward",
+     "M(q) x the commanded acceleration (EXEC / JOG planned, RTI the stream's)"),
+    ("coriolis_comp_enabled", "Coriolis feedforward", "C(q, qd) x the commanded speed"),
+    ("friction_ff_enabled", "friction feedforward",
+     "the friction model on the commanded speed (EXEC / JOG / RTI); off as shipped"),
+    ("friction_comp_enabled", "friction compensation (freedrive)",
+     "the friction model in IDLE freedrive only; off at every start"),
+)
+
+_STATE_TEXT = {NOT_READ: "not read", UNKNOWN: "unknown to this firmware", NO_ANSWER: "no answer", ASKED: "asking…"}
+
+
+def estimate_delay_ms(kind: int, hz: float, at_hz: float = DELAY_AT_HZ) -> float:
+    """The delay [ms] the drive's speed estimate adds to a motion at `at_hz` (the phase lag over the angular
+    frequency). Kind 2, the direct PLL: (2ws + w^2) / (s^2 + 2ws + w^2); kind 1, the PLL whose speed is its
+    integrator: w^2 / (s + w)^2; kind 0, the moving average of 20 loops: 9.5 loops (constant). w = 2 pi hz. NaN for an
+    unknown kind or a frequency that is not above 0."""
+    if kind == 0:
+        return (AVERAGE_LOOPS - 1) / 2.0 * LOOP_S * 1000.0
+    if kind not in (1, 2) or not (hz > 0.0 and at_hz > 0.0):
+        return float("nan")
+    w, s = 2.0 * math.pi * hz, 1j * 2.0 * math.pi * at_hz
+    h = (2.0 * w * s + w * w) / (s * s + 2.0 * w * s + w * w) if kind == 2 else w * w / (s + w) ** 2
+    return -cmath.phase(h) / (2.0 * math.pi * at_hz) * 1000.0
+
+
+def features(bits: float) -> list:
+    """The names of parameter 79's bits that are set (FEATURE_BITS), in bit order."""
+    b = int(bits) & 0xFFFFFFFF
+    return [name for bit, name in FEATURE_BITS if b & (1 << bit)]
+
+
+def _xml(xml_cfg: dict, key: str, joint: int):
+    """The robot XML's value of motor_<key> for this joint, or None."""
+    try:
+        v = float(xml_cfg[f"motor_{key}"][joint])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    return None if math.isnan(v) else v
+
+
+def _same(a: float, b: float) -> bool:
+    return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=1e-9)
+
+
+def _reader(values, states, base: int):
+    """got(n) / val(n) / text(n, show) over one drive's slots: whether n was read, its value, its text (or why there
+    is none)."""
+    def got(n):
+        return int(states[base + n]) == READ
+
+    def val(n):
+        return float(values[base + n])
+
+    def text(n, show=None):
+        if not got(n):
+            return _STATE_TEXT.get(int(states[base + n]), "not read")
+        return show(val(n)) if show else fmt(n, val(n))
+
+    return got, val, text
+
+
+def _speed_rows(add, got, val, text, joint: int, xml_cfg: dict):
+    """The speed the loops use: 50 / 51, which RTI sends from the robot XML."""
+    g = "The speed the loops use"
+    kind_xml, hz_xml = _xml(xml_cfg, "speed_estimate_kind", joint), _xml(xml_cfg, "speed_estimate_hz", joint)
+    flag = ""
+    if got(50) and kind_xml is not None and not _same(val(50), kind_xml):
+        flag = "the drive holds another kind than the robot XML"
+    add(g, "speed estimate kind (50)", text(50, lambda v: f"{int(v)} {SPEED_EST_KINDS.get(int(v), '?')}"),
+        "" if kind_xml is None else f"XML {int(kind_xml)} {SPEED_EST_KINDS.get(int(kind_xml), '?')}",
+        "the speed the speed loop, PD's D term and the CAN reply use: 0 the average of 20 loops, 1 a PLL (smooth, "
+        "lags), 2 the direct PLL (no lag, more of the encoder's noise)", flag)
+    flag = ""
+    if got(51) and hz_xml is not None and not _same(val(51), hz_xml):
+        flag = "the drive holds another Hz than the robot XML"
+    delay = ""
+    if got(50) and got(51):
+        d = estimate_delay_ms(int(val(50)), val(51))
+        if math.isfinite(d):
+            delay = f" — {d:.2f} ms late at {DELAY_AT_HZ:g} Hz of motion"
+    add(g, "speed estimate Hz (51)", text(51, lambda v: f"{v:g} Hz{delay}"),
+        "" if hz_xml is None else f"XML {hz_xml:g} Hz",
+        "the PLL's natural frequency: lower = less noise and more delay (kind 0 ignores it)", flag)
+
+
+def _setpoint_rows(add, got, val, text):
+    """The setpoint and the integral: 74 / 75 / 90, drive-only (saved in the drive)."""
+    g = "Setpoint and integral (drive-only)"
+    for n, name, unit, what in (
+            (74, "position input filter (74)", " Hz",
+             "smooths the position setpoint between RTI's 4 ms packets (position and PD modes); 0 = off. On J1, "
+             "20 Hz cut the 250 Hz current 14x but grew its ~28 Hz wobble at speed (2026-12-04)"),
+            (75, "speed integral deadband (75)", " ticks",
+             "the speed integral ignores this much position error (position mode); 0 = off"),
+            (90, "reset integrals every packet (90)", "",
+             "1 zeroes the speed and current integrators at every setpoint packet (the integral never builds up); "
+             "0 = off")):
+        flag = "" if not got(n) or _same(val(n), EXPECTED[n]) else "not 0, the decided value on every drive"
+        add(g, name, text(n, lambda v, u=unit: f"{v:g}{u}"), f"expected {EXPECTED[n]:g}{unit}", what, flag)
+
+
+def _current_rows(add, got, val, text):
+    """The current loop: its bandwidth (11, 76, 77), 64, 58."""
+    g = "Current loop"
+    if got(11) and got(76) and got(77) and val(76) > 0 and val(77) > 0:
+        r_ohm, l_h = val(76) / 1000.0, val(77) / 1e6
+        bw = f"{current_bandwidth(val(11), r_ohm, l_h):.0f} Hz (KPIQ {val(11):g}, R {r_ohm:g} ohm, L {l_h * 1000:g} mH)"
+    else:
+        bw = "not read"
+    add(g, "current loop bandwidth (11, 76, 77)", bw, "",
+        "what KPIQ stands for with the motor's R and L, as the firmware computes it (parameter 49)")
+    flag = ""
+    if got(64) and not _same(val(64), COMM_DELAY_DEFAULT_US):
+        flag = "not the firmware's default"
+    add(g, "commutation delay compensation (64)", text(64, lambda v: f"{v:g} us"),
+        f"default {COMM_DELAY_DEFAULT_US:g} us",
+        "turns the voltage ahead by the time it takes to reach the motor (matters at speed); 0 = off", flag)
+    flag = "" if not got(58) or _same(val(58), EXPECTED[58]) else "not 0: a d-axis current only heats the motor"
+    add(g, "d-axis current (58)", text(58, lambda v: f"{v:g} mA"), "expected 0 mA",
+        "a current that makes no torque (field weakening / tests only)", flag)
+
+
+def _cogging_rows(add, got, val, text):
+    """Anti-cogging and the encoder table: 37 / 38 / 45 / 53 / 54, with what 79 says."""
+    g = "Anti-cogging and encoder"
+    feats = set(features(val(79))) if got(79) else set()
+    have = (" — a set in RAM" + (", saved" if "anti-cogging set saved" in feats else ", NOT saved")
+            if "anti-cogging set in RAM" in feats else (" — no set identified" if got(79) else ""))
+    add(g, "anti-cogging mode (37)", text(37, lambda v: f"{int(v)} {COGGING_MODES.get(int(v), '?')}{have}"), "",
+        "a current per rotor angle against the motor's cogging; firmware 110 adds it in velocity and position "
+        "modes only (not PD, not torque)")
+    add(g, "anti-cogging scale (38)", text(38, lambda v: f"{v:g} %"), "", "how much of the identified set is applied")
+    add(g, "identified cogging current (45)", text(45, lambda v: f"{v / 10:g} mA rms"), "",
+        "what the last identification found (0 = none since power-up)")
+    measured = (" — a table measured" if "encoder table measured" in feats else " — no table measured") if got(79) \
+        else ""
+    add(g, "encoder table in use (53)", text(53, lambda v: f"{int(v)}{measured}"), "",
+        "1 corrects the encoder with its measured table (less speed-estimate noise)")
+    add(g, "encoder error peak to peak (54)", text(54, lambda v: f"{v / 100:g} deg of the shaft"), "",
+        "what the measured table corrects")
+
+
+def _motor_rows(add, got, val, text):
+    """The motor and the drive's timing: 20 / 78, the interrupt's time (66-70), 79 decoded."""
+    g = "Motor and timing"
+    add(g, "Kt (20)", text(20, lambda v: f"{v:.4g} Nm/A"), "", "torque per amp of q current (the drive's value)")
+    add(g, "pole pairs (78)", text(78), "", "electrical turns per motor turn (cogging and the commutation)")
+    parts = (66, 67, 68, 69, 70)
+    if all(got(n) for n in parts):
+        us = sum(val(n) for n in parts) / 10.0
+        loop = f"{us:.1f} us of {LOOP_S * 1e6:.0f} us ({us / (LOOP_S * 1e6) * 100:.0f} %)"
+    else:
+        loop = "not read"
+    add(g, "control interrupt time (66-70)", loop, "",
+        "the loops, the transforms, the reads and the capture each loop: the room left for more work")
+    add(g, "in force (79)", (", ".join(features(val(79))) or "none") if got(79) else text(79), "",
+        "what the drive says is in RAM and running")
+
+
+def drive_rows(joint: int, values, states, xml_cfg: dict, slots: int = 256) -> list:
+    """The rows of one joint's drive (joint counted from 0; its CAN node). values / states: rti['drive_params'] /
+    rti['drive_params_state'] (index node * slots + number), or stand-ins."""
+    got, val, text = _reader(values, states, joint * slots)
+    rows = []
+
+    def add(group, name, drive, reference, what, flag=""):
+        rows.append({"group": group, "name": name, "drive": drive, "reference": reference, "what": what,
+                     "flag": flag})
+
+    _speed_rows(add, got, val, text, joint, xml_cfg)
+    _setpoint_rows(add, got, val, text)
+    _current_rows(add, got, val, text)
+    _cogging_rows(add, got, val, text)
+    _motor_rows(add, got, val, text)
+    return rows
+
+
+def host_rows(rti) -> list:
+    """The host's switches (HOST_SWITCHES) as rows: on / off from rti[] (a mapping of name -> array, or stand-ins)."""
+    rows = []
+    for key, name, what in HOST_SWITCHES:
+        try:
+            on = float(rti[key][0]) >= 0.5
+            drive = "on" if on else "off"
+        except (KeyError, IndexError, TypeError, ValueError):
+            drive = "?"
+        rows.append({"group": "Host (RTI's feedforwards)", "name": name, "drive": drive, "reference": "",
+                     "what": what, "flag": ""})
+    return rows

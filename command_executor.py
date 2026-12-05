@@ -3210,7 +3210,10 @@ def _pid_gains_problem(args):
     (2026-10-13): RTI silently ignores a joint it does not have, so a wrong index was answered "ok" and changed
     nothing; an unknown gain name (a typo) was dropped the same way. 2026-10-24: the arm's joints only (RTI ignored the
     gripper's index after an "ok"), no negative gain, and the robot XML's Ilim / vel_lim are ceilings nobody exceeds
-    (CLAUDE.md "Limits live in the robot XML")."""
+    (CLAUDE.md "Limits live in the robot XML"). 2026-12-05: the XML's voltage limit too — vlim was not checked, so a
+    program could set any voltage. 0 asks for the supply voltage (a mode), so it is refused where the XML sets a limit;
+    a joint whose XML says 0 (the supply voltage) takes any value. 1-5999 mV becomes 6000 in RTI, at most an XML limit
+    (the XML loader holds a real limit at 6000 or more)."""
     if not isinstance(args, dict) or "joint" not in args:
         return None, {}, "set_pid_gains needs a dict with a 'joint' field and one or more gains"
     unknown = sorted(k for k in args if k != "joint" and k not in _PID_GAIN_KEYS)
@@ -3232,6 +3235,10 @@ def _pid_gains_problem(args):
         if key in gains and not 0 < gains[key] <= ceiling:
             return None, {}, (f"set_pid_gains: {key} {gains[key]:g}{unit} — more than 0 and at most J{joint + 1}'s "
                               f"limit in the robot XML ({ceiling:g}{unit})")
+    vlim_ceiling = float(cfg["motor_voltage_limit"][joint]) if "vlim" in gains else 0.0
+    if vlim_ceiling > 0 and not 0 < gains["vlim"] <= vlim_ceiling:
+        return None, {}, (f"set_pid_gains: vlim {gains['vlim']:g} mV — more than 0 and at most J{joint + 1}'s limit in "
+                          f"the robot XML ({vlim_ceiling:g} mV); 0 would be the supply voltage")
     if "speed_est" in gains:
         from utility.drive_params import SPEED_EST_MAX_HZ, SPEED_EST_MIN_HZ
         v = gains["speed_est"]
