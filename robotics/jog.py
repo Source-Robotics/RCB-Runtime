@@ -44,7 +44,7 @@ _PROFILE_TO_IDX = {"trapezoidal": 0, "scurve": 1}   # trapezoidal = Ruckig with 
 _CONTROL_TO_IDX = {"pid": 0, "pd": 1}
 _REST = 1e-9            # rad/s along the ray: at rest
 _ARRIVED = 1e-6         # rad along the ray: at the planned limit
-_SAME_SPEED = 1e-6      # relative: two speeds this close count as equal (the re-plan rule in JogHandler.step)
+_SAME_SPEED = 1e-6      # relative: two speeds this close count as equal (JogHandler._replan_to)
 
 
 def ray_soft_free(ref, direction, lo, hi):
@@ -353,6 +353,17 @@ class JogHandler:
         if self._shared_data is not None:
             self._shared_data.rti['jog_dir'][:self.joint_num] = 0.0
 
+    def _replan_to(self, s_lim, v_jog):
+        """The ray's end now; when it is a new one (the collision worker's free length grew) the jog re-plans at its speed
+        `v_jog`. Never with a speed limit EXACTLY the speed the ramp is about to end at (2026-12-07): there Ruckig can miss the cruise
+        and brake gently all the way to the limit instead — a held jog slowed down by itself (J4 90 -> 58 deg/s). A
+        limit 2e-6 lower is enough, and never above the jog's speed."""
+        if s_lim == self._rk_tx[0]:
+            return
+        self._rk_tx[0] = s_lim
+        v_ramp_end = self._sv + 0.5 * self._sa * abs(self._sa) / self._rk_jmax[0]
+        self._replan_scale = 1.0 - 2.0 * _SAME_SPEED if abs(v_ramp_end - v_jog) <= _SAME_SPEED * v_jog else 1.0
+
     def step(self, ctx):
         rti = ctx.shared_data.rti
 
@@ -386,14 +397,7 @@ class JogHandler:
         if moving_same:
             inp.control_interface = ControlInterface.Position
             v_jog = self._v_ray * self._jog_speed_pct
-            if s_lim != self._rk_tx[0]:
-                # A re-plan (the collision worker's free length grew). Never one whose speed limit is EXACTLY the speed
-                # the ramp is about to end at (2026-12-07): there Ruckig can miss the cruise and brake gently all the
-                # way to the limit instead — a held jog slowed down by itself (J4 90 -> 58 deg/s). A limit 2e-6 lower
-                # is enough, and never above the jog's speed.
-                self._rk_tx[0] = s_lim
-                v_ramp_end = self._sv + 0.5 * self._sa * abs(self._sa) / self._rk_jmax[0]
-                self._replan_scale = 1.0 - 2.0 * _SAME_SPEED if abs(v_ramp_end - v_jog) <= _SAME_SPEED * v_jog else 1.0
+            self._replan_to(s_lim, v_jog)
             inp.target_position = self._rk_tx
             self._rk_vmax[0] = max(v_jog * self._replan_scale, 1e-9)
         else:
