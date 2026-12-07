@@ -202,6 +202,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- Jogging: a held jog could slow down by itself (seen on the arm: J4 from 90 to 58 deg/s over two seconds). The jog's
+  planner, asked for a new plan at the moment the joint was about to reach exactly its jog speed, sometimes planned one
+  long gentle stop instead of holding the speed. Where a jog stops did not change.
 - Dashboard, PID Config tab, Tune Joint: the voltage limit field's maximum was a fixed 12000 mV, so touching a joint
   tuned at 18-22 V cut its limit to 12000 on Apply. The three limit fields' maximum is now the selected joint's robot
   XML value. The joint list no longer offers the gripper: the robot refuses the gripper's drive for this command, so

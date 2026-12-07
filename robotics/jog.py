@@ -44,6 +44,7 @@ _PROFILE_TO_IDX = {"trapezoidal": 0, "scurve": 1}   # trapezoidal = Ruckig with 
 _CONTROL_TO_IDX = {"pid": 0, "pd": 1}
 _REST = 1e-9            # rad/s along the ray: at rest
 _ARRIVED = 1e-6         # rad along the ray: at the planned limit
+_SAME_SPEED = 1e-6      # relative: two speeds this close count as equal (the re-plan rule in JogHandler.step)
 
 
 def ray_soft_free(ref, direction, lo, hi):
@@ -174,6 +175,7 @@ class JogHandler:
         self._rk_x   = np.zeros(1); self._rk_v = np.zeros(1); self._rk_a = np.zeros(1)
         self._rk_tx  = np.zeros(1); self._rk_zero = np.zeros(1)
         self._rk_vmax = np.zeros(1); self._rk_amax = np.zeros(1); self._rk_jmax = np.zeros(1)
+        self._replan_scale = 1.0         # the speed limit of the plan in use, as a share of the jog's speed (step)
         self._rk_in.target_velocity = self._rk_zero
         self._rk_in.target_acceleration = self._rk_zero
 
@@ -383,9 +385,17 @@ class JogHandler:
         inp.current_position, inp.current_velocity, inp.current_acceleration = self._rk_x, self._rk_v, self._rk_a
         if moving_same:
             inp.control_interface = ControlInterface.Position
-            self._rk_tx[0] = s_lim
+            v_jog = self._v_ray * self._jog_speed_pct
+            if s_lim != self._rk_tx[0]:
+                # A re-plan (the collision worker's free length grew). Never one whose speed limit is EXACTLY the speed
+                # the ramp is about to end at (2026-12-07): there Ruckig can miss the cruise and brake gently all the
+                # way to the limit instead — a held jog slowed down by itself (J4 90 -> 58 deg/s). A limit 2e-6 lower
+                # is enough, and never above the jog's speed.
+                self._rk_tx[0] = s_lim
+                v_ramp_end = self._sv + 0.5 * self._sa * abs(self._sa) / self._rk_jmax[0]
+                self._replan_scale = 1.0 - 2.0 * _SAME_SPEED if abs(v_ramp_end - v_jog) <= _SAME_SPEED * v_jog else 1.0
             inp.target_position = self._rk_tx
-            self._rk_vmax[0] = max(self._v_ray * self._jog_speed_pct, 1e-9)
+            self._rk_vmax[0] = max(v_jog * self._replan_scale, 1e-9)
         else:
             inp.control_interface = ControlInterface.Velocity
             self._rk_vmax[0] = max(self._v_ray, abs(self._sv), 1e-9)
