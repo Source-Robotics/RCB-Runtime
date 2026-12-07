@@ -77,6 +77,12 @@ def add_loop_overview_card(shared_data, joint_num: int, xml_cfg: dict, poll_fn, 
 
     read_btn.on_click(read)
 
+    def angle(j):
+        """The motor angle's calibration, for its row (the Mastering tab's record)."""
+        from gui_motor_angle import get_model
+        r = get_model(xml_cfg, joint_num, shared_data).row(shared_data, j + 1)
+        return ("", r["text"]) if r["state"] == "changed" else (r["text"] if r["state"] != "unknown" else "", "")
+
     def refresh():
         if not is_visible():
             return
@@ -90,7 +96,8 @@ def add_loop_overview_card(shared_data, joint_num: int, xml_cfg: dict, poll_fn, 
             return
         title.text = f"What else shapes J{j + 1}'s loops"
         age.text = read_age(rti.get("drive_params_time", []), j)
-        rows = drive_rows(j, rti["drive_params"], rti["drive_params_state"], xml_cfg) + host_rows(rti)
+        rows = (drive_rows(j, rti["drive_params"], rti["drive_params_state"], xml_cfg, angle=angle(j))
+                + host_rows(rti))
         for g, t in tables.items():
             new = [r for r in rows if r["group"] == g]
             if new != t.rows:

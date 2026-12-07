@@ -446,6 +446,26 @@ def _parse_poses(poses_elem: ET.Element | None, joint_num: int) -> dict[str, lis
     return out
 
 
+def _parse_motor_angle_poses(elem: ET.Element | None, joint_num: int) -> dict[int, dict]:
+    """<motor_angle_poses><pose joint="3" upper="4.15">rad ...</pose> -> {joint (1-based): {"pose": [rad, one per joint],
+    "upper": rad or None}} (2026-12-07, utility/motor_angle.py). A malformed pose is dropped with a warning: it must not
+    become a move, and without one that joint's calibration is refused."""
+    out: dict[int, dict] = {}
+    for el in elem.findall('pose') if elem is not None else ():
+        try:
+            joint = int(el.get('joint') or '')
+            pose = [float(v) for v in (el.text or '').split()]
+            upper = None if el.get('upper') is None else float(el.get('upper') or '')
+        except ValueError:
+            joint, pose, upper = 0, [], None
+        if (not 1 <= joint <= joint_num or joint in out or len(pose) != joint_num
+                or not all(math.isfinite(v) for v in [*pose, upper or 0.0])):
+            logger.warning("robot XML <motor_angle_poses>: the pose for joint %r is not usable — ignored", el.get('joint'))
+            continue
+        out[joint] = {"pose": pose, "upper": upper}
+    return out
+
+
 def _apply_gripper_home_offsets(cfg: dict, gripper_elem: ET.Element, gripper_name: str) -> None:
     """The active gripper's <arm_joint_home_offsets> replace the robot XML's home offset of the joints flagged
     home_offset_gripper_dependent (and are listed in cfg['gripper_home_offset_joints']); a value that is not a
@@ -743,6 +763,7 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
     # the park pose, a malformed one is dropped with a warning: it must not become a move command, nor stop the start.
     # "park" and "master" come from <park_pose> and <calibration_screw_rad>, so a <pose> with either name is ignored.
     cfg['poses'] = _parse_poses(root.find('poses'), cfg['joint_num'])
+    cfg['motor_angle_poses'] = _parse_motor_angle_poses(root.find('motor_angle_poses'), cfg['joint_num'])
 
     # ---- optional homing sequence file ----
     homing_config_tag = root.find('homing_config')

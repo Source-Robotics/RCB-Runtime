@@ -3,7 +3,7 @@ TODO/driver_110_rtb15_plan.md, 110 feature 2).
 
 Firmware 109+ answers a parameter request (CAN command 37 -> reply 38: [number][value i32], or [number] alone for a
 number it does not know). The catalogue here is the installed library's (Spectral_BLDC.PARAMETER_NAMES + the STEPFOC loop
-profile, 92 numbers), grouped for the dashboard, with the robot XML key of the ten values RTI itself sends every drive at
+profile + FIRMWARE_111, 96 numbers), grouped for the dashboard, with the robot XML key of the ten values RTI itself sends every drive at
 its start and after a reconnect (gains and limits) — shown next to what the drive holds.
 
 ParamRead is RTI's side: a read is started on demand (read_params:<node>, the executor's read_drive_parameters) and runs
@@ -16,7 +16,7 @@ object (Motor.parameters) in the normal receive path; a few ticks after asking, 
   rti['drive_params_read']   float64 [5]                       state (0 idle, 1 reading, 2 done), done, total,
                                                                the node being read (-1 none), the read's sequence
   rti['drive_params_time']   float64 [nodes]                   when each node's read finished (Unix time, 0 = never)
-A full read of 7 drives is 644 requests, one every other tick: ~5 s. The requests go number by number across the drives
+A full read of 7 drives is 672 requests, one every other tick: ~5 s. The requests go number by number across the drives
 (param 1 of every drive, then param 2, ...): a drive gets one request every ~14 ticks, so its answers never overlap.
 """
 from __future__ import annotations
@@ -35,12 +35,22 @@ def _library():
     return Spectral.SpectralCAN
 
 
+# Firmware 111's settings that the installed library does not name yet (2026-12-07); a drive on 110 answers "unknown".
+# Its 97-100 (the calibration and the offset check, started over CAN) are left out on purpose: see NEVER_WRITTEN.
+FIRMWARE_111 = {94: "setpoint runs on between commands, ms (0 = off)",
+                95: "anti-cogging in PD and torque modes (0/1)",
+                96: "overcurrent error mA (0 = off)",
+                101: "speed limit in torque and PD modes, ticks/s (0 = off)"}
+
+
 def catalogue() -> dict:
-    """{number: name} of every parameter the installed library names (+ the STEPFOC loop profile)."""
+    """{number: name} of every parameter the installed library names (+ the STEPFOC loop profile, FIRMWARE_111)."""
     m = _library()
     names = dict(getattr(m, "PARAMETER_NAMES", {}))
     for n, label in dict(getattr(m, "PARAM_PROFILE", {})).items():
         names.setdefault(n, f"loop profile: {label} (us)")
+    for n, label in FIRMWARE_111.items():
+        names.setdefault(n, label)
     return dict(sorted(names.items()))
 
 
@@ -92,7 +102,12 @@ def joints_only_problem(number: int, value: float) -> str | None:
     return None
 
 
-DRIVE_EDITABLE = (76, 77, 49, 50, 51, 64, 74, 75, 58, 90, 91, 2, 3, 4, 5, 19, 81, 37, 38, 53, 46)
+# 61, the electrical offset, and 94: firmware 111 (2026-12-07; 110 ignores the write). 61 is how an assembled arm's
+# commutation angle is corrected: the drive refuses a step over 30 deg electrical, silently — hence the read-back.
+DRIVE_EDITABLE = (76, 77, 49, 50, 51, 64, 74, 75, 94, 58, 61, 90, 91, 2, 3, 4, 5, 19, 81, 37, 38, 53, 46)
+# Writing one of these makes the MOTOR TURN BY ITSELF (43 the anti-cogging run, 52 the encoder table, 97 the whole
+# calibration, 98 the offset check: up to several motor turns). Never in DRIVE_EDITABLE: on an arm they hit something.
+NEVER_WRITTEN = frozenset({43, 52, 97, 98})
 
 
 def kind(number: int, gripper: bool = False) -> str:
@@ -135,11 +150,11 @@ def xml_set_value(text: str, tag: str, value_text: str, joint_id: int | None = N
 GROUPS = [
     ("Identity and build", [86, 87, 84, 85, 23, 1, 78, 83]),
     ("Gains and limits (RTI sends these from the robot XML)", [8, 9, 10, 11, 12, 51, 13, 14, 15, 16, 17]),
-    ("Behaviour", [18, 91, 92, 93, 90]),
+    ("Behaviour", [18, 91, 92, 93, 90, 96, 101]),
     ("Watchdog", [6, 7, 2, 3, 4, 5, 19]),
     ("Motor model and current sensing", [76, 77, 20, 58, 21, 22, 40, 41, 42, 46, 47, 48, 59, 60, 61, 62, 63, 88, 89]),
-    ("Control loops and estimates", [49, 50, 64, 74, 75, 65, 71, 72]),
-    ("Encoder and anti-cogging", [53, 52, 54, 55, 56, 57, 37, 38, 43, 44, 45]),
+    ("Control loops and estimates", [49, 50, 64, 74, 75, 94, 65, 71, 72]),
+    ("Encoder and anti-cogging", [53, 52, 54, 55, 56, 57, 37, 38, 95, 43, 44, 45]),
     ("Status and sound", [79, 80, 81, 82]),
     ("Scope (capture)", [24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 39, 34, 35, 36]),
     ("Loop profile", [66, 67, 68, 69, 70]),

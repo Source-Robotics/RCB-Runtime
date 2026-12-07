@@ -6837,9 +6837,11 @@ class RobotClient:
         its motor model (R, L), its control loops' bandwidths, the gripper
         drive's speed estimate and its kind (a joint's are sent by the robot),
         the commutation delay, the position input filter, the integral deadband,
-        the Id setpoint, Rstint, the thermistor, the watchdog fallback, the
-        heartbeat, the sound limit, and the anti-cogging, encoder-table and
-        switching-zero switches (`get_drive_parameters()` lists their numbers).
+        the Id setpoint, the electrical offset and how long the setpoint runs on
+        between commands (both from drive firmware 111), Rstint, the thermistor,
+        the watchdog fallback, the heartbeat, the sound limit, and the
+        anti-cogging, encoder-table and switching-zero switches
+        (`get_drive_parameters()` lists their numbers).
         The value goes into the drive's working memory and is read back at once;
         it is lost at the drive's next power-off unless `save_drive_config()`
         stores it. Only with the arm disabled. The gains, limits and joints'

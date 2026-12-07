@@ -39,6 +39,20 @@
         <pose name="dh_reference">0.0000000 -1.5707963 3.1415927 0.0000000 0.0000000 3.1415927</pose>
     </poses>
 
+    <!-- The motor angle calibration's poses (2026-12-07, the dashboard's Mastering tab, utility/motor_angle.py): where
+         the arm stands while each joint's motor angle is measured. RADIANS, one per joint; that joint's own angle is
+         the middle of its stroke (J1 +-55 deg, J2 +-14, J3 +-20, J4 +-87, J5 +-87, J6 +-35). Chosen on the arm: at
+         least 61 mm above the table, and little gravity current on the joint (a current both directions share moves
+         the reading). upper = the highest angle the stroke may reach (J3: its wiring, 4.2 rad). -->
+    <motor_angle_poses>
+        <pose joint="1">0.0000000 -1.8325957 2.8797933 0.0000000 -0.6981317 3.1415927</pose>
+        <pose joint="2">0.0000000 -1.9722221 3.0543262 0.0000000 -0.6981317 3.1415927</pose>
+        <pose joint="3" upper="4.1503930">0.0000000 -2.2340214 3.7786378 0.0000000 -0.6981317 3.1415927</pose>
+        <pose joint="4">0.0000000 -1.8325957 2.8797933 0.0000000 0.0000000 3.1415927</pose>
+        <pose joint="5">0.0000000 -1.8325957 2.8797933 1.5707963 -0.0436332 3.1415927</pose>
+        <pose joint="6">0.0000000 -1.8325957 2.8797933 0.0000000 0.0000000 3.1415927</pose>
+    </motor_angle_poses>
+
     <joints count="6">
         <joint id="0">
             <name>joint1</name>

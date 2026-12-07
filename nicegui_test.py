@@ -2238,6 +2238,16 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             _mastering = None
             logger.exception("Mastering tab unavailable")
             ui.label("Mastering tab unavailable — see logs/gui.log").classes("text-negative")
+        # Each drive's motor angle: calibrated or not, and the button that does it (gui_motor_angle.py, 2026-12-07)
+        try:
+            from gui_motor_angle import add_motor_angle_card, get_model as _motor_angle_model
+            _grip_raw = _xml_cfg.get('gripper_CAN_gripper', 0)          # (_gui_has_can_gripper is defined later)
+            add_motor_angle_card(_motor_angle_model(_xml_cfg, JOINTS, shared_data), shared_data,
+                                 not (isinstance(_grip_raw, float) and math.isnan(_grip_raw)) and int(_grip_raw) == 1,
+                                 is_visible=lambda: _active_tab_name(tabs.value) == 'Mastering')
+        except Exception:
+            logger.exception("Motor angle card unavailable")
+            ui.label("Motor angle card unavailable — see logs/gui.log").classes("text-negative")
         # TEMPORARY (2026-11-29, the user: removed once the joint limits are decided): the stop survey — each joint
         # pushed by hand onto its mechanical stops, read per arm (gui_stop_survey.py, robotics/stop_survey.py).
         try:

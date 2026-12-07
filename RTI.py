@@ -121,6 +121,7 @@ from communication.can_message_handlers import send_brake_on_idle, fetch_board_i
 from communication.can_message_handlers import (send_speed_estimates, send_current_gains_both_axes,
                                                 speed_estimate_frames)
 from utility.drive_params import ParamRead, catalogue as drive_param_catalogue
+from utility import motor_angle
 from utility.drive_capture import DriveCapture
 # Loaded here, at start: the drive checks import it inside functions that first run IN a tick (250 / 3000 and a gripper
 # change) — a first import there read and compiled files in the loop (review D16, 2026-11-22).
@@ -1018,6 +1019,12 @@ def main():
                     if node < joint_num and any(n in SPEED_AND_CURRENT for n, _v, _h in bad):
                         _queue_speed_estimates_and_current_loops((node,))  # T8: a fast current loop needs both
                         log_startup.warning("%s: the speed estimate and both current loops' gains sent again", label)
+            at = node * SLOTS + motor_angle.OFFSET               # its motor angle (2026-12-07, utility/motor_angle.py)
+            moved = motor_angle.changed_at_start(_motor_angles, "gripper" if label == "GRIPPER" else label, _boards[node],
+                                                 int(vals[at]) if read_done and int(states[at]) == READ else None)
+            if moved:
+                found.append(f"{label}:MOTOR_ANGLE_CHANGED_WARNING")
+                log_startup.warning("%s: its motor angle: %s (parameter 61)", label, moved)
             product_id = getattr(Motor[node], "product_id", None)
             if product_id is None:
                 unnamed.append(label)
@@ -1164,6 +1171,7 @@ def main():
     if "start_board_id" in shared_data.rti:      # the dashboard's "a different arm is connected" banner (2026-11-28)
         shared_data.rti["start_board_id"][:joint_num] = [float(int(_boards[j], 16)) if _boards[j] else 0.0
                                                          for j in range(joint_num)]
+    _motor_angles = motor_angle.load_store(os.path.join(str(TEMP_DATA_DIR), "motor_angle.json"))    # before the loop
     _arm_check = homing_ctrl.arm_check
     _by_boards = _arm_check.set_boards({j: _boards[j] for j in range(joint_num)},
                                        {j: _cals[j] for j in range(joint_num)})

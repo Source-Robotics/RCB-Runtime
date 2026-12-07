@@ -279,6 +279,14 @@ CATALOG = {
                                 "Select the gripper XML of the gripper that is fitted (<active_gripper> in "
                                 "config/system.xml), or, if the drive's id is wrong, store the right one from the "
                                 "Gripper tab (store_gripper_tool_id()). The check clears within a few seconds."),
+    "MOTOR_ANGLE_CHANGED_WARNING": _e(2117, "Drive's motor angle is not the calibrated one",
+                                      "After the start-up read of the drives' parameters, this drive's motor angle offset "
+                                      "(parameter 61) was not the value its calibration saved. The start-up log names "
+                                      "both.",
+                                      "Warning only: the robot runs as usual, but that motor may run rough or weak. The "
+                                      "warning stays until the robot service restarts.",
+                                      "Calibrate that motor's angle again (the dashboard's Mastering tab), then restart "
+                                      "the robot service."),
     "KT_MISMATCH_WARNING": _e(2110, "Drive's torque constant far from the robot file",
                               "At start a drive reported a torque constant (Kt) further from the robot XML's <kt> "
                               "than <kt_tolerance> in config/system.xml allows. The start-up log names both values.",

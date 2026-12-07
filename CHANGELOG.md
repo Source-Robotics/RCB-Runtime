@@ -15,6 +15,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Added
 
+- Dashboard, Mastering tab: **Motor angle**, for drives with firmware 111. A drive whose stored motor angle is off runs its
+  motor weak and rough. The card shows which drives are calibrated and with which value; its Calibrate button measures
+  one drive by moving its joint, corrects the value, and asks before the drive saves it. A drive that later holds another value
+  than its calibration saved is a warning at start (`MOTOR_ANGLE_CHANGED_WARNING`).
 - **A program asks the robot for its UDP telemetry, and gets it for as long as it is connected.**
   `robot.subscribe_telemetry()` sends the packets (port 30003) to the asking program's own computer;
   `robot.unsubscribe_telemetry()`, a disconnect or a lost connection (noticed within about 11 s) sends them back to

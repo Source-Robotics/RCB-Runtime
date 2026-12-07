@@ -209,11 +209,14 @@ def _cogging_rows(add, got, val, text):
         "what the measured table corrects")
 
 
-def _motor_rows(add, got, val, text):
-    """The motor and the drive's timing: 20 / 78, the interrupt's time (66-70), 79 decoded."""
+def _motor_rows(add, got, val, text, angle):
+    """The motor and the drive's timing: 20 / 78, the motor angle (61), the interrupt's time (66-70), 79 decoded."""
     g = "Motor and timing"
     add(g, "Kt (20)", text(20, lambda v: f"{v:.4g} Nm/A"), "", "torque per amp of q current (the drive's value)")
     add(g, "pole pairs (78)", text(78), "", "electrical turns per motor turn (cogging and the commutation)")
+    add(g, "motor angle offset (61)", text(61, lambda v: f"{v:g} ({v / 10:.1f} deg electrical)"), angle[0],
+        "the angle between the encoder and the motor; wrong = a weak, rough motor. Calibrated in the Mastering tab",
+        angle[1])
     parts = (66, 67, 68, 69, 70)
     if all(got(n) for n in parts):
         us = sum(val(n) for n in parts) / 10.0
@@ -226,9 +229,10 @@ def _motor_rows(add, got, val, text):
         "what the drive says is in RAM and running")
 
 
-def drive_rows(joint: int, values, states, xml_cfg: dict, slots: int = 256) -> list:
+def drive_rows(joint: int, values, states, xml_cfg: dict, slots: int = 256, angle=("", "")) -> list:
     """The rows of one joint's drive (joint counted from 0; its CAN node). values / states: rti['drive_params'] /
-    rti['drive_params_state'] (index node * slots + number), or stand-ins."""
+    rti['drive_params_state'] (index node * slots + number), or stand-ins. `angle`: the motor angle's calibration as
+    (what it should be, why it is not) texts (utility/motor_angle.py)."""
     got, val, text = _reader(values, states, joint * slots)
     rows = []
 
@@ -240,7 +244,7 @@ def drive_rows(joint: int, values, states, xml_cfg: dict, slots: int = 256) -> l
     _setpoint_rows(add, got, val, text)
     _current_rows(add, got, val, text)
     _cogging_rows(add, got, val, text)
-    _motor_rows(add, got, val, text)
+    _motor_rows(add, got, val, text, angle)
     return rows
 
 
