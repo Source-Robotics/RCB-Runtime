@@ -1,9 +1,14 @@
 name: Release bundle
 # One release bundle of the runtime (release/build_bundle.sh): the file a robot box installs, from its image build or
 # from the dashboard's Update card (updater/rcb_update.py).
-#   a tag v*                 -> the bundle is built and published as that tag's GitHub release
-#   a push that changes release/, updater/ or this file -> built only, kept as the run's artifact (to try it)
-#   by hand (Actions tab)    -> built only
+#   a tag v*                 -> built, SIGNED and published as that tag's GitHub release
+#   a push that changes release/, updater/ or this file -> built only, unsigned, kept as the run's artifact (to try it)
+#   by hand (Actions tab)    -> built only, unsigned
+#
+# Signing (the user, 2026-12-09: "sign only release tags"). The private key is the secret RCB_RELEASE_SIGNING_KEY of
+# the GitHub environment "release", which only tags v* may use (its deployment rule), so a workflow changed on a branch
+# cannot read it either. The public key is release/keys/*.pem. A box installs a signed bundle without asking; an
+# unsigned one (every branch build, anyone else's) only after "I trust this file".
 on:
   push:
     # Both lists are needed: with tags alone a branch push never starts it. The paths apply to branch pushes only
@@ -16,13 +21,12 @@ on:
       - '.github/workflows/release.yml'
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
   bundle:
     # GitHub's arm64 machine with the robot box's OS (Ubuntu 24.04): the wheels are built for the box, not emulated.
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -34,24 +38,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y python3.11 python3.11-venv python3.11-dev build-essential
 
-      - name: The signing key, when the repository has one
-        env:
-          KEY: ${{ secrets.RCB_RELEASE_SIGNING_KEY }}
-        run: |
-          if [ -n "$KEY" ]; then
-            umask 077
-            printf '%s\n' "$KEY" > "$RUNNER_TEMP/signing.key"
-            echo "RCB_SIGNING_KEY_FILE=$RUNNER_TEMP/signing.key" >> "$GITHUB_ENV"
-          else
-            echo "no secret RCB_RELEASE_SIGNING_KEY: the bundle is not signed"
-          fi
-
-      - name: Build the bundle
+      - name: Build the bundle (unsigned)
         run: release/build_bundle.sh out
-
-      - name: Remove the signing key
-        if: always()
-        run: rm -f "$RUNNER_TEMP/signing.key"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -59,8 +47,49 @@ jobs:
           path: out/
           compression-level: 0
 
-      - name: Publish the release (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    # Tags v* only: sign the bundle the job above built, check the signature with the updater itself against the
+    # public keys of this commit, then publish.
+    needs: bundle
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rcb-runtime-bundle
+          path: out/
+
+      - name: Sign the bundle
+        env:
+          KEY: ${{ secrets.RCB_RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::no RCB_RELEASE_SIGNING_KEY in the environment 'release': a release is never published unsigned"
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/signing.key"
+          for b in out/*.rcb; do release/sign_bundle.sh "$b" "$RUNNER_TEMP/signing.key"; done
+
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/signing.key"
+
+      - name: Check the signature as a box does
+        run: |
+          for b in out/*.rcb; do
+            python3 updater/rcb_update.py --json verify "$b" --keys release/keys | tail -1 > verify.json
+            cat verify.json
+            python3 -c "import json, sys; d = json.load(open('verify.json')); sys.exit(0 if d['ok'] and d['data']['signer'] else 1)" \
+              || { echo "::error::$b: no key in release/keys made its signature"; exit 1; }
+          done
+
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
