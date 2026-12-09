@@ -512,15 +512,27 @@ def service_runs(autorun: Path, unit=Path("/etc/systemd/system/autorun.service")
     return any(line.strip() == f"ExecStart=/bin/bash {autorun}" for line in text.splitlines())
 
 
-def write_autorun(p: Paths, template: Path):
+def write_autorun(p: Paths, template: Path) -> Path | None:
+    """Writes the start script from the release's template. A different script there before (one edited by hand,
+    or the one from before the updater) is kept in the store first: returns where, or None."""
     text = template.read_text(encoding="utf-8")
     if HOOK_MARK not in text:
         raise UpdateError(f"{template} has no updater hook: this release cannot be installed by the updater")
     text = text.replace("{{REPO}}", str(p.repo))
+    kept = None
+    try:
+        old = p.autorun.read_text(encoding="utf-8")
+    except OSError:
+        old = None
+    if old is not None and old != text:
+        kept = p.store / "autorun-before" / f"autorun.sh.{_stamp()}"
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        kept.write_text(old, encoding="utf-8")
     tmp = p.autorun.with_name(p.autorun.name + ".rcb-tmp")
     tmp.write_text(text, encoding="utf-8")
     os.chmod(tmp, 0o755)
     os.replace(tmp, p.autorun)
+    return kept
 
 
 def install_bin(p: Paths, src_dir: Path):
@@ -605,7 +617,9 @@ def cmd_prepare(args, p: Paths, out: Out) -> int:
                                      f"{base_id} -> {info['id']}"])
         # The pieces that run at the next start: the new release's updater and its start script.
         install_bin(p, p.pending / "updater")
-        write_autorun(p, p.pending / "systemd" / "autorun.sh.in")
+        kept = write_autorun(p, p.pending / "systemd" / "autorun.sh.in")
+        if kept:
+            out.log(f"{p.autorun} is the new release's start script now; the one there before is kept as {kept}")
         (p.pending / ".rcb-pending.json").write_text(json.dumps({"id": info["id"]}) + "\n")
         st["installed"] = st.get("installed") or base_id
         st["pending"] = {"id": info["id"], "version": meta["version"], "commit": meta["commit"], "ref": meta.get("ref"),

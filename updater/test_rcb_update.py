@@ -174,10 +174,14 @@ class WholeCycle(unittest.TestCase):
         self.assertEqual(self.run_cmd("prepare", str(unsigned), "--repo", str(self.box), "--any-machine"), 2)
         self.assertFalse(self.box.with_name("RCB-Runtime_PENDING").exists())
 
+        (self.tmp / "Desktop" / "autorun.sh").write_text("#!/bin/bash\n# edited by hand on this box\n")
         self.assertEqual(self.run_cmd("prepare", str(good), "--repo", str(self.box), "--any-machine"), 0)
         pending = self.box.with_name("RCB-Runtime_PENDING")
         self.assertTrue((pending / ".venv").is_symlink())
         self.assertIn(str(self.box), (self.tmp / "Desktop" / "autorun.sh").read_text())
+        kept = list((self.store / "autorun-before").iterdir())
+        self.assertEqual([k.read_text() for k in kept], ["#!/bin/bash\n# edited by hand on this box\n"],
+                         "the start script from before is kept")
         self.assertTrue((self.store / "bin" / "rcb_update.py").exists())
         self.assertEqual((self.box / "robots" / "PAR6.xml").read_bytes(), XML_BASE.replace(b"0.10", b"0.135"),
                          "prepare changes nothing in use")
