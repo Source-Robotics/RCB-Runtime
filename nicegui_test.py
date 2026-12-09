@@ -938,6 +938,15 @@ try:
 except Exception:
     logger.exception("arm-changed banner unavailable")
 
+# The factory login password still set (2026-12-09, gui_password.py, utility/box_password.py): a banner on every page
+# with "Change the password…" — the image's boxes all start with the same one and SSH password login on. In a try.
+try:
+    from gui_page_lifecycle import Guarded as _BannerGuard  # noqa: E402
+    from gui_password import add_password_banner  # noqa: E402
+    ui.timer(2.0, _BannerGuard(add_password_banner(), "the password banner", logger))
+except Exception:
+    logger.exception("password banner unavailable")
+
 # ─────────────────────────────────────────────────────────────
 # TABS
 # ─────────────────────────────────────────────────────────────
@@ -1690,6 +1699,13 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             add_update_card(shared_data)
         except Exception:
             logger.exception("update card unavailable")
+
+        # The login password: factory or not, and its change (gui_password.py, 2026-12-09). In a try.
+        try:
+            from gui_password import add_password_card
+            add_password_card()
+        except Exception:
+            logger.exception("password card unavailable")
 
         # Sound through the motors: the four sounds on / off, the playing drive, Identify (gui_sound_card.py,
         # utility/sound.py, 2026-11-17). Built in a try: a failure must not break the page.
