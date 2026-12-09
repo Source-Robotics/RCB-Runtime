@@ -758,7 +758,8 @@ def _last_update_to(p: Paths, release_id: str | None) -> Path | None:
 def _spawn_watch(p: Paths, out: Out):
     try:
         log = open(p.logfile, "a")
-        subprocess.Popen(watch_argv(p), stdout=log, stderr=log, start_new_session=True)
+        # Its Out writes the log itself; stderr catches what goes wrong before that (a bad command line, a crash).
+        subprocess.Popen(watch_argv(p), stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
     except OSError as e:
         out.log(f"the watcher could not be started: {e}")
 
