@@ -763,6 +763,30 @@ def watch_argv(p: Paths) -> list[str]:
     return [sys.executable, str(Path(__file__).resolve()), "--store", str(p.store), "watch", "--repo", str(p.repo)]
 
 
+def prune_store(p: Paths, st: dict, out: Out) -> list[str]:
+    """Remove what nothing needs any more (run when an update's start check passed): every release but the
+    installed one, the one before it (Go back) and a prepared one; every Python environment no runtime folder
+    that stays links to. Each release is ~350 MB and an environment ~1.4 GB: without this the card fills up."""
+    keep = {st.get("installed"), st.get("previous"), (st.get("pending") or {}).get("id")} - {None}
+    folders = [p.repo, p.pending] + ([Path(st["previous_folder"])] if st.get("previous_folder") else [])
+    keep_venvs = {(st.get("pending") or {}).get("venv")} - {None}
+    for f in folders:
+        link = f / ".venv"
+        if link.is_symlink():
+            keep_venvs.add(Path(os.readlink(link)).name)
+    removed = []
+    for parent, wanted in ((p.releases, keep), (p.venvs, keep_venvs)):
+        if not parent.is_dir():
+            continue
+        for d in sorted(parent.iterdir()):
+            if d.is_dir() and not d.is_symlink() and d.name not in wanted:
+                shutil.rmtree(d, ignore_errors=True)
+                removed.append(f"{parent.name}/{d.name}")
+    if removed:
+        out.log(f"removed what nothing needs any more: {', '.join(removed)}")
+    return removed
+
+
 def _last_update_to(p: Paths, release_id: str | None) -> Path | None:
     if not release_id or not p.updates.is_dir():
         return None
@@ -844,6 +868,11 @@ def cmd_watch(args, p: Paths, out: Out) -> int:
             save_state(p, st)
             _note(trial, f"\nCHECKED at {_now_iso()}: the dashboard answers and RTI accepted its configuration.\n")
             out.log(f"update {st.get('installed')} started well")
+            try:
+                with Lock(p):
+                    prune_store(p, load_state(p), out)
+            except (UpdateError, OSError) as e:
+                out.log(f"the store was not cleaned up this time: {e}")
             return 0
         time.sleep(3)
     missing = " and ".join(x for x, ok in (("the dashboard did not answer on port 8081", gui),
