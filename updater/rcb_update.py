@@ -702,7 +702,8 @@ def _apply_now(p: Paths, st: dict, pend: dict, out: Out) -> int:
             pass
         return 0
     st.update(installed=pend["id"], previous=base_id, previous_folder=str(keep), pending=None,
-              trial={"started": time.time(), "update_dir": str(update_dir), "starts": 1})
+              trial={"started": time.time(), "update_dir": str(update_dir), "starts": 1},
+              last_rollback=None, last_failure=None)    # older news: the dashboard stops showing them
     save_state(p, st)
     out.log(f"installed {pend['id']}; the watcher checks its start")
     _spawn_watch(p, out)

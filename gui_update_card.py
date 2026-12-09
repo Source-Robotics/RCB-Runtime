@@ -118,6 +118,7 @@ def add_update_card(shared_data):
         back_btn = ui.button("Go back to the version from before…", icon="undo").props("flat dense color=negative")
 
     def on_msg(msg):
+        log.set_visibility(True)
         kind = msg.get("type")
         if kind == "progress":
             stage.set_text(f"{msg.get('stage', '')}: {msg.get('message', '')}")
@@ -173,6 +174,7 @@ def add_update_card(shared_data):
                 ui.label("none yet").classes("text-xs text-gray-500")
 
     def show_report(path):
+        report_view.set_visibility(True)
         try:
             report_view.set_text((Path(path) / "report.txt").read_text(encoding="utf-8"))
         except OSError as exc:
@@ -272,6 +274,8 @@ def add_update_card(shared_data):
         then=lambda: run_updater(["rollback", "--reason", "asked from the dashboard"], on_msg)))
     ready.set_visibility(False)
     back_btn.set_visibility(False)
+    log.set_visibility(False)                            # shown once the updater says something
+    report_view.set_visibility(False)                    # shown with a report
     ui.timer(0.1, refresh, once=True)
     ui.timer(30.0, refresh)                              # a rollback or a finished check shows up
     return refresh
