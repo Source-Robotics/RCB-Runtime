@@ -45,6 +45,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -319,7 +320,9 @@ def build_venv(rel: Path, manifest: dict, p: Paths, out: Out, runner=subprocess.
 
 # ------------------------------------------------------------------------------------------------- the box's files
 def walk_files(root: Path) -> dict[str, Path]:
-    """Every file under root (relative path with /), without the Python environment, git's folder and caches."""
+    """Every file under root (relative path with /), without the Python environment, git's folder and caches. Only
+    regular files and links: the runtime keeps named pipes in its folder (.lgd-*, seen on a box 2026-12-09), and a
+    pipe, a socket or a device is the running runtime's, never data to carry over."""
     found = {}
     for d, dirs, files in os.walk(root):
         dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS)
@@ -327,7 +330,12 @@ def walk_files(root: Path) -> dict[str, Path]:
             if f.endswith((".pyc", ".pyo", ".rcb-tmp")) or f in SKIP_FILES:
                 continue
             path = Path(d) / f
-            found[path.relative_to(root).as_posix()] = path
+            try:
+                mode = os.lstat(path).st_mode
+            except OSError:
+                continue
+            if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
+                found[path.relative_to(root).as_posix()] = path
     return found
 
 
@@ -604,6 +612,8 @@ def cmd_prepare(args, p: Paths, out: Out) -> int:
                          "venv": key, "base": base_id, "prepared": _now_iso(), "signer": info["signer"],
                          "bundle": str(bundle)}
         save_state(p, st)
+        if not out.as_json:
+            print(text, flush=True)
         out.result(True, f"{meta['version']} is ready: it is installed at the next start of the runtime "
                          f"(Restart to apply)", {"id": info["id"], "version": meta["version"], "preview": text})
     return 0

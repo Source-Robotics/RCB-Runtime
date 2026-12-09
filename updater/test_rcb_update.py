@@ -63,6 +63,7 @@ class CarryOver(unittest.TestCase):
         write(self.tmp / "base", base)
         write(self.tmp / "new", new)
         write(self.tmp / "box", box)
+        os.mkfifo(self.tmp / "box" / ".lgd-test")          # the runtime's named pipes are not carried over
         base_files = {k: sha(v) for k, v in base.items()}
         upd = self.tmp / "upd"
         dry = ru.carry_over(self.tmp / "box", self.tmp / "base", base_files, self.tmp / "new", None, dry_run=True)
@@ -84,6 +85,7 @@ class CarryOver(unittest.TestCase):
         self.assertEqual(rep["kept"], ["data.json"])
         self.assertEqual(rep["deleted"], ["del.txt"])
         self.assertEqual(rep["carried"], 2)
+        self.assertFalse((self.tmp / "new" / ".lgd-test").exists())
         text = ru.report_text(rep, ["head"])
         self.assertIn("robot / joints / joint[id=0] / KPV: 0.135", text)
         self.assertIn("the RELEASE's copy is used", text)
