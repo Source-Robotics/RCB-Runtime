@@ -203,6 +203,10 @@ class WholeCycle(unittest.TestCase):
         st = json.loads((self.store / "state.json").read_text())
         self.assertEqual(st["installed"], "1.1.0-" + "b" * 12)
         self.assertTrue(st["trial"])
+        # The watcher's own command line must parse (the first one put --store after the command's name).
+        argv = ru.watch_argv(ru.Paths(str(self.box), str(self.store)))
+        args = ru.build_parser().parse_args(argv[2:])
+        self.assertEqual((args.fn, args.store, args.repo), (ru.cmd_watch, str(self.store), str(self.box)))
 
         self.assertEqual(self.run_cmd("rollback", "--repo", str(self.box)), 0)
         self.assertEqual(self.run_cmd("at-start", "--repo", str(self.box)), 0)

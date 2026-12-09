@@ -744,11 +744,15 @@ def _rollback_now(p: Paths, st: dict, out: Out) -> int:
     return 0
 
 
+def watch_argv(p: Paths) -> list[str]:
+    """The watcher's command line. --store belongs to the main parser: it goes before the command's name."""
+    return [sys.executable, str(Path(__file__).resolve()), "--store", str(p.store), "watch", "--repo", str(p.repo)]
+
+
 def _spawn_watch(p: Paths, out: Out):
     try:
         log = open(p.logfile, "a")
-        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "watch", "--repo", str(p.repo),
-                          "--store", str(p.store)], stdout=log, stderr=log, start_new_session=True)
+        subprocess.Popen(watch_argv(p), stdout=log, stderr=log, start_new_session=True)
     except OSError as e:
         out.log(f"the watcher could not be started: {e}")
 
@@ -965,7 +969,7 @@ def cmd_download(args, p: Paths, out: Out) -> int:
     return 0
 
 
-def main(argv=None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="The robot box's updater (see the module's text).")
     ap.add_argument("--json", action="store_true", help="one JSON object per line (for the dashboard)")
     ap.add_argument("--store", help=f"the updater's store (default {STORE_DEFAULT})")
@@ -999,7 +1003,11 @@ def main(argv=None) -> int:
     sp = add("download", cmd_download, "download a bundle into the store")
     sp.add_argument("url")
     sp.add_argument("--sha256-url")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
     p = Paths(args.repo, args.store)
     out = Out(args.json, p.logfile)
     try:
