@@ -268,6 +268,38 @@ class WholeCycle(unittest.TestCase):
         self.assertIn("ROLLED BACK", (last / "report.txt").read_text())
         self.assertTrue(json.loads((last / "report.json").read_text())["status"].startswith("ROLLED BACK"))
 
+    def test_first_install(self):
+        """The image build's step: a box with no runtime gets one, as if the updater had installed it."""
+        box = self.tmp / "fresh" / "Desktop" / "RCB-Runtime"
+        b = make_bundle(self.tmp / "f", "1.1.0", "b" * 40, self.v2, self.key)
+
+        def first(*extra):
+            return ru.main(["--store", str(self.store), "first-install", str(b), "--repo", str(box), *extra])
+        self.assertEqual(first("--sha256", "0" * 64), 2, "a bundle that is not the pinned one is refused")
+        self.assertFalse(box.exists())
+        self.assertEqual(first("--sha256", ru.sha256_file(b)), 0)
+        self.assertEqual((box / "VERSION").read_text(), "1.1.0\n")
+        self.assertTrue((box / ".venv").is_symlink())
+        self.assertTrue((box / "logs").is_dir() and (box / "temp_data").is_dir())
+        autorun = (box.parent / "autorun.sh").read_text()
+        self.assertIn(f'BOX="{box}"', autorun)
+        self.assertIn("rcb_update.py", autorun)
+        self.assertTrue((self.store / "bin" / "rcb_update.py").exists())
+        st = json.loads((self.store / "state.json").read_text())
+        self.assertEqual((st["installed"], st["trial"]), ("1.1.0-" + "b" * 12, None))
+        firsts = [d.name for d in (self.store / "updates").iterdir()]
+        self.assertTrue(len(firsts) == 1 and firsts[0].endswith("_none_to_1.1.0-" + "b" * 12), firsts)
+        self.assertEqual(first(), 2, "a second first install is refused")
+
+        # Its first update: the release is the base, and the release's key is the box's, so a signed bundle is
+        # installed without --allow-unsigned.
+        v3 = release_files("1.2.0", XML_BASE.replace(b"0.20", b"0.30"),
+                           extra={"release/keys/maintainer.pem": (self.keys / "maintainer.pem").read_bytes()})
+        b3 = make_bundle(self.tmp / "f3", "1.2.0", "c" * 40, v3, self.key)
+        self.assertEqual(ru.main(["--store", str(self.store), "prepare", str(b3), "--repo", str(box),
+                                  "--any-machine"]), 0)
+        self.assertEqual(json.loads((self.store / "state.json").read_text())["pending"]["base"], "1.1.0-" + "b" * 12)
+
     def test_rti_log_check(self):
         log = self.tmp / "RTI.log"
         log.write_text("INFO     | 2026-12-09T16:21:04.888842Z |         0 | config        | XML validation: OK — all\n")

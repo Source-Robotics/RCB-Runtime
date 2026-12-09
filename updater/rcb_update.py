@@ -518,7 +518,9 @@ def write_autorun(p: Paths, template: Path) -> Path | None:
     text = template.read_text(encoding="utf-8")
     if HOOK_MARK not in text:
         raise UpdateError(f"{template} has no updater hook: this release cannot be installed by the updater")
-    text = text.replace("{{REPO}}", str(p.repo))
+    # the placeholders scripts/setup_system.sh fills in (its render()), so both write the same file
+    text = (text.replace("{{REPO}}", str(p.repo)).replace("{{AUTORUN_SH}}", str(p.autorun))
+            .replace("{{USER}}", _user_name()))
     kept = None
     try:
         old = p.autorun.read_text(encoding="utf-8")
@@ -533,6 +535,15 @@ def write_autorun(p: Paths, template: Path) -> Path | None:
     os.chmod(tmp, 0o755)
     os.replace(tmp, p.autorun)
     return kept
+
+
+def _user_name() -> str:
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError):
+        import getpass
+        return getpass.getuser()
 
 
 def install_bin(p: Paths, src_dir: Path):
@@ -630,6 +641,64 @@ def cmd_prepare(args, p: Paths, out: Out) -> int:
             print(text, flush=True)
         out.result(True, f"{meta['version']} is ready: it is installed at the next start of the runtime "
                          f"(Restart to apply)", {"id": info["id"], "version": meta["version"], "preview": text})
+    return 0
+
+
+def cmd_first_install(args, p: Paths, out: Out) -> int:
+    """A box's FIRST runtime, from a bundle: what the image build runs (2026-12-09, "one bundle used two ways").
+
+    The box then starts as if the updater had installed it: the release unpacked in the store, its Python environment
+    in venvs/, the runtime folder a copy of the release with .venv a link, the updater in bin/, the start script with
+    the updater's step, the description package, a state that names the release, and a first entry in updates/. Its
+    first update uses the release as its base, as on any box the updater installed, and the release's keys
+    (release/keys) are the box's from the start: a signed release installs without asking.
+
+    Refused where a runtime exists (a box that has one is updated with prepare). No signature is asked for: there is
+    no installed key to check it against; the image build checks the bundle's SHA-256 against the one pinned in its
+    profile (--sha256 here does the same)."""
+    bundle = Path(args.bundle)
+    with Lock(p):
+        if p.repo.exists() and any(p.repo.iterdir()):
+            raise UpdateError(f"{p.repo} exists and is not empty: a box with a runtime is updated with prepare")
+        if load_state(p).get("installed"):
+            raise UpdateError(f"the store {p.store} names an installed release already")
+        if args.sha256:
+            got = sha256_file(bundle)
+            if got != args.sha256.strip().lower():
+                raise UpdateError(f"{bundle.name}: SHA-256 {got}, not the one given ({args.sha256})")
+            out.log(f"{bundle.name}: SHA-256 as given")
+        out.progress("check", bundle.name)
+        info = verify_bundle(bundle, Path(os.devnull))
+        meta = info["meta"]
+        out.log(f"{bundle.name}: runtime {meta['version']} ({meta.get('ref')}, {meta['commit'][:12]}), signature "
+                f"{info['signature']} (not checked: no runtime is installed yet)")
+        out.progress("unpack", info["id"])
+        rel = extract_release(bundle, info, p, out)
+        manifest = json.loads((rel / "manifest.json").read_text(encoding="utf-8"))
+        key = build_venv(rel, manifest, p, out)
+        out.progress("install", str(p.repo))
+        p.repo.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(rel / "runtime", p.repo, symlinks=True, dirs_exist_ok=True)
+        os.symlink(p.venvs / key, p.repo / ".venv")
+        for d in ("logs", "temp_data"):
+            (p.repo / d).mkdir(exist_ok=True)
+        install_bin(p, p.repo / "updater")
+        kept = write_autorun(p, p.repo / "systemd" / "autorun.sh.in")
+        if kept:
+            out.log(f"the start script there before is kept as {kept}")
+        update_dir = p.updates / f"{_stamp()}_none_to_{info['id']}"
+        update_dir.mkdir(parents=True)
+        descr = _install_description(p, rel / "description" / "par6_description", manifest, update_dir)
+        text = (f"First install of {info['id']} ({meta.get('ref')}), {_now_iso()}: this box's first runtime "
+                f"({args.why}).\nPython environment: {key}\nPAR6 description package: {descr}\n")
+        (update_dir / "report.txt").write_text(text, encoding="utf-8")
+        (update_dir / "report.json").write_text(json.dumps(
+            {"from": None, "to": info["id"], "at": _now_iso(), "status": f"first install ({args.why})"},
+            indent=1) + "\n", encoding="utf-8")
+        save_state(p, {"installed": info["id"], "previous": None, "previous_folder": None, "pending": None,
+                       "trial": None, "first_install": {"at": _now_iso(), "why": args.why}})
+        out.result(True, f"{meta['version']} installed in {p.repo} (first install)",
+                   {"id": info["id"], "venv": key, "description": descr})
     return 0
 
 
@@ -1049,6 +1118,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--allow-unsigned", action="store_true", help="install a bundle no key of this box signed")
     sp.add_argument("--replace", action="store_true", help="replace an update that is prepared already")
     sp.add_argument("--any-machine", action="store_true", help=argparse.SUPPRESS)
+    sp = add("first-install", cmd_first_install, "a box's first runtime from a bundle (the image build)")
+    sp.add_argument("bundle")
+    sp.add_argument("--sha256", help="the bundle's SHA-256 as pinned by whoever installs it")
+    sp.add_argument("--why", default="the image build", help="said in the first report")
     add("at-start", cmd_at_start, "(autorun.sh) install a prepared update, or roll back, before the runtime starts")
     sp = add("watch", cmd_watch, "(at-start) check the first start of an update")
     sp.add_argument("--timeout", type=float, default=WATCH_S)
