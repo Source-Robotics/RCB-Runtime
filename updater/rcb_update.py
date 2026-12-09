@@ -729,15 +729,14 @@ def _rollback_now(p: Paths, st: dict, out: Out) -> int:
     shutil.rmtree(p.failed, ignore_errors=True)
     os.replace(p.repo, p.failed)
     os.replace(prev, p.repo)
-    out.log(f"ROLLED BACK to {st.get('previous')}: {reason}. The version that failed is in {p.failed.name}.")
+    out.log(f"ROLLED BACK to {st.get('previous')}: {reason}. The version that was installed is in {p.failed.name}.")
     note = (f"\nROLLED BACK at {_now_iso()}: {reason}\nThe runtime from before ({st.get('previous')}) is in place "
             f"again; the one that was installed is in {p.failed.name}, with what it wrote while it ran.\n")
-    if trial.get("update_dir"):
-        try:
-            with open(Path(trial["update_dir"]) / "report.txt", "a", encoding="utf-8") as fh:
-                fh.write(note)
-        except OSError:
-            pass
+    # The update's own folder: the trial's while the first start is checked, else the last one to this release
+    # (a "Go back" after the check passed).
+    update_dir = trial.get("update_dir") or _last_update_to(p, st.get("installed"))
+    if update_dir:
+        _note({"update_dir": str(update_dir)}, note)
     st.update(installed=st.get("previous"), previous=None, previous_folder=None, trial=None, rollback=None,
               last_rollback={"at": _now_iso(), "reason": reason, "failed": str(p.failed)})
     save_state(p, st)
@@ -747,6 +746,13 @@ def _rollback_now(p: Paths, st: dict, out: Out) -> int:
 def watch_argv(p: Paths) -> list[str]:
     """The watcher's command line. --store belongs to the main parser: it goes before the command's name."""
     return [sys.executable, str(Path(__file__).resolve()), "--store", str(p.store), "watch", "--repo", str(p.repo)]
+
+
+def _last_update_to(p: Paths, release_id: str | None) -> Path | None:
+    if not release_id or not p.updates.is_dir():
+        return None
+    found = sorted(d for d in p.updates.iterdir() if d.is_dir() and d.name.endswith(f"_to_{release_id}"))
+    return found[-1] if found else None
 
 
 def _spawn_watch(p: Paths, out: Out):

@@ -239,6 +239,17 @@ class WholeCycle(unittest.TestCase):
         self.assertIn(b"0.30", xml)
         self.assertEqual((self.box.with_name("RCB-Runtime_BACKUP") / "VERSION").read_text(), "1.1.0\n")
 
+        # "Go back" after the watcher found the start good: the note still lands in that update's report.
+        st = json.loads((self.store / "state.json").read_text())
+        st["trial"] = None
+        (self.store / "state.json").write_text(json.dumps(st))
+        self.assertEqual(self.run_cmd("rollback", "--repo", str(self.box), "--reason", "the person went back"), 0)
+        self.assertEqual(self.run_cmd("at-start", "--repo", str(self.box)), 0)
+        self.assertEqual((self.box / "VERSION").read_text(), "1.1.0\n")
+        last = sorted((self.store / "updates").glob("*_to_1.2.0-" + "c" * 12))[-1]
+        self.assertIn("ROLLED BACK", (last / "report.txt").read_text())
+        self.assertTrue(json.loads((last / "report.json").read_text())["status"].startswith("ROLLED BACK"))
+
     def test_rti_log_check(self):
         log = self.tmp / "RTI.log"
         log.write_text("INFO     | 2026-12-09T16:21:04.888842Z |         0 | config        | XML validation: OK — all\n")
