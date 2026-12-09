@@ -782,6 +782,14 @@ def prune_store(p: Paths, st: dict, out: Out) -> list[str]:
             if d.is_dir() and not d.is_symlink() and d.name not in wanted:
                 shutil.rmtree(d, ignore_errors=True)
                 removed.append(f"{parent.name}/{d.name}")
+    # The bundles uploaded or downloaded: once unpacked into releases/ nothing reads them again (331 MB each; on the
+    # test Pi three were left after three uploads). Only a prepared update's own bundle stays.
+    pending_bundle = (st.get("pending") or {}).get("bundle")
+    if p.incoming.is_dir():
+        for f in sorted(p.incoming.iterdir()):
+            if f.is_file() and f.suffix in (".rcb", ".part") and str(f) != pending_bundle:
+                f.unlink(missing_ok=True)
+                removed.append(f"incoming/{f.name}")
     if removed:
         out.log(f"removed what nothing needs any more: {', '.join(removed)}")
     return removed
@@ -1060,7 +1068,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     p = Paths(args.repo, args.store)
-    out = Out(args.json, p.logfile)
+    # status is asked every 30 s by each open dashboard page, verify changes nothing: neither goes into the log (on
+    # the test Pi status was a line every 30 s, 2026-12-09)
+    out = Out(args.json, None if args.cmd in ("status", "verify") else p.logfile)
     try:
         return args.fn(args, p, out)
     except UpdateError as e:

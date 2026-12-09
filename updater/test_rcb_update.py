@@ -245,12 +245,16 @@ class WholeCycle(unittest.TestCase):
 
         # The cleanup after a good start: the installed release and the one before it stay, with their environment.
         (self.store / "venvs" / "cp311-0000000000000000").mkdir()          # an environment nothing links to
+        (self.store / "incoming").mkdir(exist_ok=True)
+        (self.store / "incoming" / "uploaded-before.rcb").write_text("x")  # an uploaded bundle, unpacked long ago
         st = json.loads((self.store / "state.json").read_text())
         removed = ru.prune_store(ru.Paths(str(self.box), str(self.store)), st, ru.Out(False))
         self.assertEqual(sorted(d.name for d in (self.store / "releases").iterdir()),
                          ["1.1.0-" + "b" * 12, "1.2.0-" + "c" * 12])
         self.assertEqual([d.name for d in (self.store / "venvs").iterdir()], [venv.name])
         self.assertIn("venvs/cp311-0000000000000000", removed)
+        self.assertIn("incoming/uploaded-before.rcb", removed)
+        self.assertFalse((self.store / "incoming" / "uploaded-before.rcb").exists())
         self.assertTrue(any(r.startswith("releases/git-") for r in removed), removed)
 
         # "Go back" after the watcher found the start good: the note still lands in that update's report.
