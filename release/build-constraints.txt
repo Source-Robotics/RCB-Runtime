@@ -1,0 +1,7 @@
+# Limits on the tools pip uses to BUILD a package from its source (pip install / pip wheel --build-constraint).
+#
+# ruckig 0.17.3 is source only on PyPI and asks for scikit-build-core with no version; it uses `cmake.targets`,
+# which scikit-build-core 0.10 and newer refuse ("Use build.targets instead of cmake.targets for scikit-build-core
+# >= 0.10"). Measured 2026-12-09 on a fresh robot box. PIP_CONSTRAINT does not reach the build in pip 26.3;
+# --build-constraint does.
+scikit-build-core<0.10

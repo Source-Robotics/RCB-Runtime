@@ -1,0 +1,69 @@
+name: Release bundle
+# One release bundle of the runtime (release/build_bundle.sh): the file a robot box installs, from its image build or
+# from the dashboard's Update card (updater/rcb_update.py).
+#   a tag v*                 -> the bundle is built and published as that tag's GitHub release
+#   a push that changes release/, updater/ or this file -> built only, kept as the run's artifact (to try it)
+#   by hand (Actions tab)    -> built only
+on:
+  push:
+    # Both lists are needed: with tags alone a branch push never starts it. The paths apply to branch pushes only
+    # (GitHub does not look at paths for a tag).
+    branches: ['**']
+    tags: ['v*']
+    paths:
+      - 'release/**'
+      - 'updater/**'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bundle:
+    # GitHub's arm64 machine with the robot box's OS (Ubuntu 24.04): the wheels are built for the box, not emulated.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python 3.11, as on the robot box
+        run: |
+          # The deadsnakes package source with its key (release/apt/), so the build does not ask Launchpad for the
+          # key (it answered with HTTP 500 once, 2026-12-09).
+          sudo install -m 0644 release/apt/deadsnakes.sources /etc/apt/sources.list.d/deadsnakes.sources
+          sudo apt-get update
+          sudo apt-get install -y python3.11 python3.11-venv python3.11-dev build-essential
+
+      - name: The signing key, when the repository has one
+        env:
+          KEY: ${{ secrets.RCB_RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -n "$KEY" ]; then
+            umask 077
+            printf '%s\n' "$KEY" > "$RUNNER_TEMP/signing.key"
+            echo "RCB_SIGNING_KEY_FILE=$RUNNER_TEMP/signing.key" >> "$GITHUB_ENV"
+          else
+            echo "no secret RCB_RELEASE_SIGNING_KEY: the bundle is not signed"
+          fi
+
+      - name: Build the bundle
+        run: release/build_bundle.sh out
+
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/signing.key"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcb-runtime-bundle
+          path: out/
+          compression-level: 0
+
+      - name: Publish the release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "Release $TAG."
+          gh release upload "$TAG" out/*.rcb out/*.rcb.sha256 --clobber

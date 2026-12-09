@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Tests of rcb_update.py on folders made here (Linux: symlinks, openssl).   python3 -m unittest -v test_rcb_update
+(from this folder). No Python environment is built: the store gets a ready-made one for the bundle's requirements."""
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+import rcb_update as ru
+
+HERE = Path(__file__).resolve().parent
+XML_BASE = b"""<robot>
+    <joints>
+        <joint id="0"><KPV>0.10</KPV> <!-- gain --></joint>
+        <joint id="1"><KPV>0.20</KPV></joint>
+    </joints>
+</robot>
+"""
+
+
+def write(root: Path, files: dict):
+    for rel, data in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data if isinstance(data, bytes) else data.encode())
+
+
+def sha(data) -> str:
+    return hashlib.sha256(data if isinstance(data, bytes) else data.encode()).hexdigest()
+
+
+AUTORUN_IN = '#!/bin/bash\nBOX="{{REPO}}"\n# rcb_update.py at-start\n"$BOX/.venv/bin/python3" supervisor.py\n'
+
+
+def release_files(version: str, xml: bytes, tool_py: str = "print(1)\n", extra=None) -> dict:
+    files = {"VERSION": version + "\n", "supervisor.py": "pass\n", "requirements.txt": "numpy==1\n",
+             "robots/PAR6.xml": xml, "tools/tool.py": tool_py, "robots/calib.json": "{}\n",
+             "logs/.gitkeep": "", "systemd/autorun.sh.in": AUTORUN_IN,
+             "updater/rcb_update.py": (HERE / "rcb_update.py").read_bytes(),
+             "updater/settings_merge.py": (HERE / "settings_merge.py").read_bytes()}
+    files.update(extra or {})
+    return files
+
+
+class CarryOver(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def test_the_rules(self):
+        base = {"a.xml": XML_BASE, "code.py": "old\n", "data.json": "{}\n", "gone.json": "1\n", "del.txt": "x\n",
+                "same.txt": "s\n"}
+        new = {"a.xml": XML_BASE.replace(b"0.20", b"0.25"), "code.py": "new\n", "data.json": "{}\n",
+               "del.txt": "x\n", "same.txt": "s\n", "added.py": "n\n"}
+        box = {"a.xml": XML_BASE.replace(b"0.10", b"0.135"), "code.py": "mine\n", "data.json": '{"cal": 1}\n',
+               "gone.json": "2\n", "same.txt": "s\n", "logs/run.log": "log\n", "programs/p.json": "prog\n"}
+        write(self.tmp / "base", base)
+        write(self.tmp / "new", new)
+        write(self.tmp / "box", box)
+        base_files = {k: sha(v) for k, v in base.items()}
+        upd = self.tmp / "upd"
+        dry = ru.carry_over(self.tmp / "box", self.tmp / "base", base_files, self.tmp / "new", None, dry_run=True)
+        self.assertEqual((self.tmp / "new" / "code.py").read_text(), "new\n", "a dry run writes nothing")
+        rep = ru.carry_over(self.tmp / "box", self.tmp / "base", base_files, self.tmp / "new", upd, dry_run=False)
+        self.assertEqual({k: v for k, v in dry.items() if k != "merged"}, {k: v for k, v in rep.items() if k != "merged"})
+        merged = (self.tmp / "new" / "a.xml").read_bytes()
+        self.assertIn(b"<KPV>0.135</KPV> <!-- gain -->", merged)        # the box's value, the release's comment
+        self.assertIn(b"<KPV>0.25</KPV>", merged)                        # the release's new value
+        self.assertEqual((self.tmp / "new" / "code.py").read_text(), "new\n")          # code: the release's
+        self.assertEqual((upd / "before" / "code.py").read_text(), "mine\n")
+        self.assertEqual((self.tmp / "new" / "data.json").read_text(), '{"cal": 1}\n')  # only the box changed it
+        self.assertFalse((self.tmp / "new" / "del.txt").exists())                       # the box deleted it
+        self.assertEqual((self.tmp / "new" / "logs" / "run.log").read_text(), "log\n")  # the box's own files
+        self.assertEqual((self.tmp / "new" / "programs" / "p.json").read_text(), "prog\n")
+        self.assertEqual((upd / "after" / "a.xml").read_bytes(), merged)
+        self.assertEqual(rep["dropped"], ["gone.json"])
+        self.assertEqual(rep["release_code"], ["code.py"])
+        self.assertEqual(rep["kept"], ["data.json"])
+        self.assertEqual(rep["deleted"], ["del.txt"])
+        self.assertEqual(rep["carried"], 2)
+        text = ru.report_text(rep, ["head"])
+        self.assertIn("robot / joints / joint[id=0] / KPV: 0.135", text)
+        self.assertIn("the RELEASE's copy is used", text)
+
+
+def make_key(folder: Path, name: str) -> Path:
+    key = folder / f"{name}.key"
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(key)], check=True, capture_output=True)
+    subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout", "-out", str(folder / f"{name}.pem")], check=True,
+                   capture_output=True)
+    return key
+
+
+def make_bundle(folder: Path, version: str, commit: str, files: dict, key: Path | None, tamper=False) -> Path:
+    stage = folder / f"stage-{version}"
+    write(stage / "runtime", files)
+    write(stage / "description" / "par6_description", {"package.xml": "<package><version>2.19.1</version></package>"})
+    (stage / "wheels").mkdir(parents=True)
+    manifest = {"format": 1, "name": "rcb-runtime", "version": version, "commit": commit, "ref": f"v{version}",
+                "python": "cp311", "requirements_sha256": sha(files["requirements.txt"]),
+                "files": {k: sha(v) for k, v in files.items()}, "wheels": []}
+    (stage / "manifest.json").write_text(json.dumps(manifest))
+    payload = folder / f"payload-{version}.tar.gz"
+    with tarfile.open(payload, "w:gz") as tf:
+        for name in ("manifest.json", "runtime", "wheels", "description"):
+            tf.add(stage / name, arcname=name)
+    data = payload.read_bytes()
+    signed = json.dumps({"format": 1, "name": "rcb-runtime", "version": version, "commit": commit,
+                         "ref": f"v{version}", "payload": "payload.tar.gz", "payload_size": len(data),
+                         "payload_sha256": sha(data)}).encode()
+    if tamper:
+        data = data[:-1] + bytes([data[-1] ^ 1])
+    out = folder / f"rcb-runtime-{version}.rcb"
+    with tarfile.open(out, "w") as tf:
+        def add(name, blob):
+            info = tarfile.TarInfo(name)
+            info.size = len(blob)
+            tf.addfile(info, io.BytesIO(blob))
+        add("signed.json", signed)
+        if key is not None:
+            (folder / "s.json").write_bytes(signed)
+            subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(key), "-rawin", "-in", str(folder / "s.json"),
+                            "-out", str(folder / "s.sig")], check=True, capture_output=True)
+            add("signed.json.sig", (folder / "s.sig").read_bytes())
+        add("payload.tar.gz", data)
+    return out
+
+
+class WholeCycle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.keys = self.tmp / "keys"
+        self.keys.mkdir()
+        self.key = make_key(self.keys, "maintainer")
+        self.box = self.tmp / "Desktop" / "RCB-Runtime"
+        self.store = self.tmp / "store"
+        self.v1 = release_files("1.0.0", XML_BASE, extra={"release/keys/maintainer.pem": (self.keys / "maintainer.pem").read_bytes()})
+        self.v2 = release_files("1.1.0", XML_BASE.replace(b"0.20", b"0.25"), tool_py="print(2)\n",
+                                extra={"release/keys/maintainer.pem": (self.keys / "maintainer.pem").read_bytes()})
+        # the box: a git checkout of 1.0.0, with a tuned value, a log and a program
+        write(self.box, self.v1)
+        subprocess.run(["git", "init", "-q", str(self.box)], check=True)
+        subprocess.run(["git", "-C", str(self.box), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.box), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "v1"],
+                       check=True)
+        write(self.box, {"robots/PAR6.xml": XML_BASE.replace(b"0.10", b"0.135"), "logs/RTI.log": "x\n",
+                         "programs/p.json": "{}\n"})
+        # the Python environment the bundle asks for, ready (no pip here)
+        venv = self.store / "venvs" / f"cp311-{sha(self.v2['requirements.txt'])[:16]}"
+        (venv / "bin").mkdir(parents=True)
+        (venv / ".rcb-ok").write_text("test\n")
+
+    def run_cmd(self, *args) -> int:
+        return ru.main(["--store", str(self.store), *args])
+
+    def test_verify_prepare_install_rollback(self):
+        good = make_bundle(self.tmp, "1.1.0", "b" * 40, self.v2, self.key)
+        unsigned = make_bundle(self.tmp / "u", "1.1.0", "b" * 40, self.v2, None)
+        tampered = make_bundle(self.tmp / "t", "1.1.0", "b" * 40, self.v2, self.key, tamper=True)
+
+        info = ru.verify_bundle(good, self.box / "release" / "keys")
+        self.assertEqual((info["signer"], info["id"]), ("maintainer", "1.1.0-" + "b" * 12))
+        with self.assertRaisesRegex(ru.UpdateError, "SHA-256"):
+            ru.verify_bundle(tampered, self.box / "release" / "keys")
+        self.assertEqual(self.run_cmd("prepare", str(unsigned), "--repo", str(self.box), "--any-machine"), 2)
+        self.assertFalse(self.box.with_name("RCB-Runtime_PENDING").exists())
+
+        self.assertEqual(self.run_cmd("prepare", str(good), "--repo", str(self.box), "--any-machine"), 0)
+        pending = self.box.with_name("RCB-Runtime_PENDING")
+        self.assertTrue((pending / ".venv").is_symlink())
+        self.assertIn(str(self.box), (self.tmp / "Desktop" / "autorun.sh").read_text())
+        self.assertTrue((self.store / "bin" / "rcb_update.py").exists())
+        self.assertEqual((self.box / "robots" / "PAR6.xml").read_bytes(), XML_BASE.replace(b"0.10", b"0.135"),
+                         "prepare changes nothing in use")
+
+        ru._spawn_watch = lambda p, out: None              # no watcher process in a test
+        self.assertEqual(self.run_cmd("at-start", "--repo", str(self.box)), 0)
+        self.assertEqual((self.box / "VERSION").read_text(), "1.1.0\n")
+        xml = (self.box / "robots" / "PAR6.xml").read_bytes()
+        self.assertIn(b"0.135", xml)
+        self.assertIn(b"0.25", xml)
+        self.assertEqual((self.box / "logs" / "RTI.log").read_text(), "x\n")
+        self.assertEqual((self.box / "programs" / "p.json").read_text(), "{}\n")
+        self.assertFalse((self.box / ".git").exists())
+        gits = list(self.box.parent.glob("RCB-Runtime_git-*"))
+        self.assertEqual(len(gits), 1)
+        self.assertTrue((gits[0] / ".git").is_dir(), "the git checkout is kept whole")
+        updates = list((self.store / "updates").iterdir())
+        self.assertEqual(len(updates), 1)
+        report = (updates[0] / "report.txt").read_text()
+        self.assertIn("robot / joints / joint[id=0] / KPV: 0.135", report)
+        self.assertEqual((updates[0] / "before" / "robots" / "PAR6.xml").read_bytes(),
+                         XML_BASE.replace(b"0.10", b"0.135"))
+        st = json.loads((self.store / "state.json").read_text())
+        self.assertEqual(st["installed"], "1.1.0-" + "b" * 12)
+        self.assertTrue(st["trial"])
+
+        self.assertEqual(self.run_cmd("rollback", "--repo", str(self.box)), 0)
+        self.assertEqual(self.run_cmd("at-start", "--repo", str(self.box)), 0)
+        self.assertEqual((self.box / "VERSION").read_text(), "1.0.0\n")
+        self.assertTrue((self.box / ".git").is_dir(), "back to the git checkout")
+        self.assertEqual((self.box / "robots" / "PAR6.xml").read_bytes(), XML_BASE.replace(b"0.10", b"0.135"))
+        self.assertTrue((self.box.with_name("RCB-Runtime_FAILED") / "VERSION").exists())
+        self.assertIn("ROLLED BACK", (updates[0] / "report.txt").read_text())
+        self.assertEqual(self.run_cmd("at-start", "--repo", str(self.box)), 0)      # nothing to do: nothing changes
+        self.assertEqual((self.box / "VERSION").read_text(), "1.0.0\n")
+
+    def test_release_to_release_with_backup(self):
+        good = make_bundle(self.tmp, "1.1.0", "b" * 40, self.v2, self.key)
+        ru._spawn_watch = lambda p, out: None
+        self.assertEqual(self.run_cmd("prepare", str(good), "--repo", str(self.box), "--any-machine"), 0)
+        self.assertEqual(self.run_cmd("at-start", "--repo", str(self.box)), 0)
+        st = json.loads((self.store / "state.json").read_text())
+        st["trial"] = None                                   # as if the watcher had found it well
+        (self.store / "state.json").write_text(json.dumps(st))
+        v3 = release_files("1.2.0", XML_BASE.replace(b"0.20", b"0.30"),
+                           extra={"release/keys/maintainer.pem": (self.keys / "maintainer.pem").read_bytes()})
+        venv = self.store / "venvs" / f"cp311-{sha(v3['requirements.txt'])[:16]}"
+        self.assertTrue(venv.exists(), "same requirements: the same environment")
+        b3 = make_bundle(self.tmp / "3", "1.2.0", "c" * 40, v3, self.key)
+        self.assertEqual(self.run_cmd("prepare", str(b3), "--repo", str(self.box), "--any-machine"), 0)
+        self.assertEqual(self.run_cmd("at-start", "--repo", str(self.box)), 0)
+        self.assertEqual((self.box / "VERSION").read_text(), "1.2.0\n")
+        xml = (self.box / "robots" / "PAR6.xml").read_bytes()
+        self.assertIn(b"0.135", xml)                          # the box's value survives two updates
+        self.assertIn(b"0.30", xml)
+        self.assertEqual((self.box.with_name("RCB-Runtime_BACKUP") / "VERSION").read_text(), "1.1.0\n")
+
+    def test_rti_log_check(self):
+        log = self.tmp / "RTI.log"
+        log.write_text("INFO     | 2026-12-09T16:21:04.888842Z |         0 | config        | XML validation: OK — all\n")
+        import datetime as dt
+        t = dt.datetime(2026, 12, 9, 16, 21, 0, tzinfo=dt.timezone.utc).timestamp()
+        self.assertTrue(ru.rti_config_ok_since(log, t))
+        self.assertFalse(ru.rti_config_ok_since(log, t + 60))
+
+
+if __name__ == "__main__":
+    unittest.main()

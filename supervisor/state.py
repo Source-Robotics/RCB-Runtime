@@ -34,4 +34,5 @@ ui = {
 processes = {}
 global_monitor_data = {}
 action_queue = queue.Queue()   # UI -> monitor thread (single owner of `processes`)
+exit_requested = False         # a SERVICE restart (utility/runtime_restart.py): the main loop ends, systemd starts it again
 scripts_stopped = False        # "Stop all" / Reboot / Shutdown from the menu: the monitor restarts nothing (2026-11-18)

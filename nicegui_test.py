@@ -1683,6 +1683,14 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
         except Exception:
             logger.exception("versions card unavailable")
 
+        # Update the runtime from a release bundle: check online or upload a file; each update's report and Go back
+        # (gui_update_card.py, updater/rcb_update.py, 2026-12-09). Built in a try: a failure must not break the page.
+        try:
+            from gui_update_card import add_update_card
+            add_update_card(shared_data)
+        except Exception:
+            logger.exception("update card unavailable")
+
         # Sound through the motors: the four sounds on / off, the playing drive, Identify (gui_sound_card.py,
         # utility/sound.py, 2026-11-17). Built in a try: a failure must not break the page.
         try:

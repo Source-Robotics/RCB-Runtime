@@ -1,0 +1,4 @@
+# The PAR6 description package (the arm's and its grippers' URDFs and meshes) a release carries: "<url> <commit>".
+# The runtime reads it from "PAR6 Description/urdf/par6_description" next to its own folder (project_paths.py) and
+# needs at least the version robots/PAR6.xml names in <description_package min>. The commit is the tag v2.19.1.
+https://github.com/Source-Robotics/robot_descriptions.git c8da9c40ac2b8b78a084a61a6e9c79f6c9eeb179

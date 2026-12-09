@@ -81,8 +81,26 @@ say "Verifying required binary wheels are available"
 RTB_REQUIREMENT="$(grep '^roboticstoolbox-python==' "${REQUIREMENTS}")"
 python -m pip install --only-binary=:all: --no-deps "${RTB_REQUIREMENT}"
 
+say "Downloading the wheels that are not on PyPI (release/extra-wheels.txt)"
+# (2026-12-09, measured on a fresh robot box) pinokin is not on PyPI: without its wheel pip stops with "No matching
+# distribution found for pinokin". Each file is checked against its pinned SHA-256.
+EXTRA_WHEELS="$(mktemp -d)"
+trap 'rm -rf "${EXTRA_WHEELS}"' EXIT
+while read -r sha url; do
+    case "${sha}" in ""|"#"*) continue ;; esac
+    f="${EXTRA_WHEELS}/$(basename "${url}")"
+    if [ "$(uname -m)" != "aarch64" ] && [[ "${url}" == *aarch64* ]]; then
+        warn "skipping $(basename "${url}"): it is for aarch64, this machine is $(uname -m)"
+        continue
+    fi
+    curl -fsSL --retry 3 -o "${f}" "${url}"
+    echo "${sha}  ${f}" | sha256sum --check --quiet - || { warn "$(basename "${url}"): checksum differs"; exit 1; }
+done < "${ROOT_DIR}/release/extra-wheels.txt"
+
 say "Installing Python dependencies from requirements.txt"
-python -m pip install -r "${REQUIREMENTS}"
+# --build-constraint: ruckig's source needs an older scikit-build-core to build (release/build-constraints.txt).
+python -m pip install --build-constraint "${ROOT_DIR}/release/build-constraints.txt" \
+    --find-links "${EXTRA_WHEELS}" -r "${REQUIREMENTS}"
 
 say "Creating runtime directories"
 mkdir -p "${ROOT_DIR}/logs" "${ROOT_DIR}/temp_data"
