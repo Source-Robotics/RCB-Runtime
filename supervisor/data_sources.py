@@ -95,6 +95,11 @@ def ethernet_auto():
     ethernet_mod.panel_auto()
 
 
+def web_port80():
+    """The card image sends port 80 to the dashboard: addresses need no ':8081' (a file check, no process)."""
+    return _safe(ethernet_mod.web_port_enabled, False)
+
+
 def mem_pct():  return _safe(lambda: f"{psutil.virtual_memory().percent:.0f}%")
 def load1():    return _safe(lambda: f"{os.getloadavg()[0]:.2f}")
 

@@ -33,6 +33,8 @@ TRY_S = 120
 TIMEOUT_S = 40.0
 KEPT_FILE = os.environ.get("RCB_NETWORK_KEPT", "/var/lib/rcb/network/kept")
 TRY_FILE = os.environ.get("RCB_NETWORK_TRY", "/run/rcb-network/try")
+CONFLICT_FILE = os.environ.get("RCB_NETWORK_CONFLICT", "/run/rcb-network/conflict")
+WEB_PORT_UNIT = "rcb-web-port.service"         # the card image's: port 80 goes to the dashboard (no ":8081")
 HOTSPOT_NET = ipaddress.ip_network("10.42.0.0/24")     # rcb-hotspot's: a fixed address must not overlap it
 LINK_LOCAL = ipaddress.ip_network("169.254.0.0/16")
 
@@ -76,7 +78,50 @@ def setting(now: float | None = None) -> dict:
             left = 0
         out.update({"trying": tried["mode"], "try_address": tried.get("address", "-"),
                     "try_gateway": tried.get("gateway", "-"), "try_dns": tried.get("dns", "-"), "try_left": left})
+    clash = _read(CONFLICT_FILE)
+    if clash.get("address"):
+        # Another device answered on the kept fixed address at this start: the box took an automatic one instead
+        out.update({"conflict": clash["address"], "conflict_mac": clash.get("mac", "?")})
     return out
+
+
+def mac() -> str:
+    """The Ethernet port's network card ID (MAC), for a reservation in the router."""
+    try:
+        with open(f"/sys/class/net/{IFACE}/address") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+_web = {"t": -1e9, "on": False}
+
+
+def web_port() -> bool:
+    """Port 80 goes to the dashboard (the card image's rcb-web-port.service): addresses need no ':8081'. Asked of
+    systemd at most once a minute."""
+    now = time.monotonic()
+    if now - _web["t"] >= 60:
+        try:
+            r = subprocess.run(["systemctl", "is-active", "--quiet", WEB_PORT_UNIT], timeout=5)
+            _web["on"] = r.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            _web["on"] = False
+        _web["t"] = now
+    return _web["on"]
+
+
+WEB_PORT_WANTS = "/etc/systemd/system/multi-user.target.wants/" + WEB_PORT_UNIT
+
+
+def web_port_enabled() -> bool:
+    """The same answer as web_port() for the front panel, from a file only (its loop never waits on a process)."""
+    return os.path.exists(WEB_PORT_WANTS)
+
+
+def url(host: str, port: int = 8081) -> str:
+    """http://<host>, or http://<host>:8081 on a box without port 80."""
+    return f"http://{host}" if web_port() else f"http://{host}:{port}"
 
 
 # --- what the port has now (ip, resolvectl; no sudo) ---------------------------------------------------------------
@@ -195,6 +240,23 @@ def check_fixed(address: str, mask: str, gateway: str = "", dns: str = "") -> tu
     return "", {"cidr": f"{ip}/{prefix}", "gateway": gw, "dns": ",".join(servers) or "-"}
 
 
+NAME_MAX = 32          # it is also the hotspot's Wi-Fi name (SSID): 32 bytes at most
+
+
+def check_name(name: str) -> tuple[str, str]:
+    """('', the name) or (a sentence saying what is wrong, ''). The same rules as rcb-network: lowercase letters,
+    digits and hyphens, not at either end, 1 to NAME_MAX characters. Capitals are made lowercase (names on a network
+    are not case-sensitive)."""
+    n = (name or "").strip().lower()
+    if not n:
+        return "give a name", ""
+    if len(n) > NAME_MAX:
+        return f"a name has at most {NAME_MAX} characters (it is also the hotspot's Wi-Fi name)", ""
+    if not all(c.isascii() and (c.isalnum() or c == "-") for c in n) or n[0] == "-" or n[-1] == "-":
+        return "a name has only letters a-z, digits and hyphens, and does not start or end with a hyphen", ""
+    return "", n
+
+
 # --- changes (root, through sudo -n) -----------------------------------------------------------------------------
 def _run(args: list[str]) -> dict:
     geteuid = getattr(os, "geteuid", None)            # not on Windows, where the tests also run
@@ -231,16 +293,38 @@ def auto_now() -> dict:
     return _run(["auto"])
 
 
+def recheck() -> dict:
+    """The kept fixed address another device had at the start: used again if no device answers on it now."""
+    return _run(["recheck"])
+
+
+def rename(name: str) -> dict:
+    """The box's name (check_name()'s): NAME.local, and the hotspot's Wi-Fi name (it restarts with it if on)."""
+    return _run(["name", name])
+
+
+def can_rename() -> bool:
+    """The helper knows `name` and `recheck` (a card image from the second Network round of 2026-12-10 on)."""
+    try:
+        with open(HELPER, encoding="utf-8", errors="replace") as f:
+            return "    name)" in f.read()
+    except OSError:
+        return False
+
+
 # --- the front panel ----------------------------------------------------------------------------------------------
 _panel = {"busy": False}
 
 
 def panel_mode() -> str:
-    """'auto', 'fixed', 'trying' or '...' (being set): what the front panel shows. Reads files only."""
+    """'auto', 'fixed', 'trying', 'conflict' (another device has the fixed address: automatic for now) or '...'
+    (being set): what the front panel shows. Reads files only."""
     if _panel["busy"]:
         return "..."
     st = setting()
-    return "trying" if "trying" in st else st["mode"]
+    if "trying" in st:
+        return "trying"
+    return "conflict" if "conflict" in st else st["mode"]
 
 
 def panel_auto() -> None:

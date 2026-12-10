@@ -64,6 +64,17 @@ class CheckFixedTest(unittest.TestCase):
         self.assertIn("DNS", self.bad("192.168.1.50", "24", "", "8.8.8.x"))
 
 
+class NameTest(unittest.TestCase):
+    def test_names(self):
+        self.assertEqual(eth.check_name("par6-cell2"), ("", "par6-cell2"))
+        self.assertEqual(eth.check_name(" PAR6-Lab "), ("", "par6-lab"))     # names are not case-sensitive
+        self.assertEqual(eth.check_name("a" * 32)[1], "a" * 32)
+        for bad in ("", "-x", "x-", "par6_lab", "par6.lab", "a b", "čelik", "a" * 33):
+            err, name = eth.check_name(bad)
+            self.assertTrue(err, bad)
+            self.assertEqual(name, "")
+
+
 class ParseTest(unittest.TestCase):
     IP_JSON = ('[{"ifindex":2,"ifname":"eth0","addr_info":['
                '{"family":"inet","local":"192.168.0.218","prefixlen":24,"dynamic":true,"valid_life_time":86388},'
@@ -170,6 +181,39 @@ class SettingTest(unittest.TestCase):
                 time.sleep(0.01)
         self.assertEqual(calls, ["auto"])
         self.assertEqual(eth.panel_mode(), "auto")
+
+    def test_conflict_at_the_start(self):
+        """Another device answered on the kept fixed address at this start: the box took an automatic one."""
+        self.write(self.kept, "address=192.168.0.123/24\ngateway=192.168.0.1\ndns=-\n")
+        with mock.patch.object(eth, "CONFLICT_FILE", os.path.join(self.tmp.name, "conflict")):
+            self.write(eth.CONFLICT_FILE, "address=192.168.0.123\nmac=aa:bb:cc:00:11:22\nat=2026-12-10T18:00:00\n")
+            st = eth.setting()
+            self.assertEqual((st["mode"], st["conflict"], st["conflict_mac"]),
+                             ("fixed", "192.168.0.123", "aa:bb:cc:00:11:22"))
+            self.assertEqual(eth.panel_mode(), "conflict")
+            os.remove(eth.CONFLICT_FILE)
+            self.assertEqual(eth.panel_mode(), "fixed")
+
+    def test_rename_and_recheck_go_through_sudo(self):
+        calls = []
+
+        def fake(argv, **kw):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "name=par6-cell2\nmode=auto\n", "")
+        with mock.patch.object(eth.subprocess, "run", fake):
+            self.assertEqual(eth.rename("par6-cell2")["name"], "par6-cell2")
+            eth.recheck()
+        self.assertEqual([c[3:] for c in calls], [["name", "par6-cell2"], ["recheck"]])
+        self.assertFalse(eth.can_rename())                  # this test's helper has no "name)" case
+        with open(self.helper, "a") as f:
+            f.write('case "$1" in\n    name)\n        ;;\nesac\n')
+        self.assertTrue(eth.can_rename())
+
+    def test_url_with_and_without_port_80(self):
+        with mock.patch.object(eth, "web_port", lambda: True):
+            self.assertEqual(eth.url("par6-98c9.local"), "http://par6-98c9.local")
+        with mock.patch.object(eth, "web_port", lambda: False):
+            self.assertEqual(eth.url("10.42.0.1"), "http://10.42.0.1:8081")
 
     def test_no_helper(self):
         os.remove(self.helper)
