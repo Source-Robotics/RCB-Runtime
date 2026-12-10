@@ -145,10 +145,13 @@ def trigger(sign: float) -> tuple:
 
 
 def _whole_turns(vel, dt, what) -> slice:
-    """The stretch of one leg's record at a steady speed, cut to whole motor turns."""
-    vc = float(np.median(vel[np.abs(vel) > 0.5 * np.abs(vel).max()]))
+    """The stretch of one leg's record at a steady speed, cut to whole motor turns. The cruise speed comes from the
+    SMOOTHED speed (2026-12-09: the first arm's J6 records speed samples that spike to 2.3 x the cruise; taken from the
+    raw samples above half the highest one, the cruise came out 35 % too fast and a steady run was refused)."""
     w = max(1, int(round(SMOOTH_S / dt)))
     sm = np.convolve(vel, np.ones(w) / w, mode="same")
+    core = sm[w // 2: len(sm) - w // 2] if len(sm) > w else sm      # without the smoothing's own edges
+    vc = float(np.median(core[np.abs(core) > 0.5 * np.abs(core).max()]))
     idx = np.empty(0, dtype=int)
     for band in (STEADY, STEADY_WIDE):
         steady = np.abs(sm - vc) < band * abs(vc)

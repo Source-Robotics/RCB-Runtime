@@ -206,6 +206,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- Dashboard, Mastering tab, Motor angle: a joint whose speed record swings a lot sample to sample (seen on a PAR6's J6:
+  between half and one and a half times its speed, about 200 times a second) was refused with "the joint never ran at a
+  steady speed" although it had. The cruise speed is now taken from the smoothed speed.
 - Jogging: a held jog could slow down by itself (seen on the arm: J4 from 90 to 58 deg/s over two seconds). The jog's
   planner, asked for a new plan at the moment the joint was about to reach exactly its jog speed, sometimes planned one
   long gentle stop instead of holding the speed. Where a jog stops did not change.
