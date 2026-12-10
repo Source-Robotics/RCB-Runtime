@@ -28,6 +28,11 @@ from gui_update_card import HEAD, PRE, ask_restart, run_updater, store
 logger = logging.getLogger("gui")
 
 
+def size_text(n: int) -> str:
+    """Sizes for people: a save of settings alone is tens of kB (a test Pi's: 25 kB, 2026-12-10)."""
+    return f"{n / 1e6:.1f} MB" if n >= 1e6 else f"{max(1, round(n / 1e3))} kB"
+
+
 def add_box_save_card(shared_data):
     busy = {"on": False}
 
@@ -108,7 +113,7 @@ def add_box_save_card(shared_data):
                 with ui.row().classes("items-center gap-2"):
                     ui.button("Download", on_click=lambda s=s: ui.download.file(s["path"], s["name"])).props(
                         "flat dense size=sm")
-                    ui.label(f"{s['name']} ({s['size'] / 1e6:.1f} MB)").classes("text-xs font-mono")
+                    ui.label(f"{s['name']} ({size_text(s['size'])})").classes("text-xs font-mono")
 
     async def save():
         res = await run_updater(["save"], on_msg)
@@ -119,7 +124,7 @@ def add_box_save_card(shared_data):
         summary.set_visibility(True)
         summary.set_text(data.get("summary", ""))
         ui.download.file(data["path"], data["name"])
-        ui.notify(f"Saved {data.get('files')} files ({data.get('size', 0) / 1e6:.1f} MB): the browser downloads "
+        ui.notify(f"Saved {data.get('files')} files ({size_text(data.get('size', 0))}): the browser downloads "
                   f"{data['name']}", type="positive", timeout=10000)
 
     async def _uploaded(event):
@@ -137,7 +142,7 @@ def add_box_save_card(shared_data):
                 target.write_bytes(await f.read())
             else:                                            # an older NiceGUI
                 target.write_bytes(event.content.read())
-            log.push(f"uploaded {name} ({target.stat().st_size / 1e6:.1f} MB)")
+            log.push(f"uploaded {name} ({size_text(target.stat().st_size)})")
             try:
                 res = await run_updater(["restore", str(target), "--replace"], on_msg)
             finally:
@@ -159,7 +164,9 @@ def add_box_save_card(shared_data):
         shared_data, "Put the save back now?",
         "Every runtime process stops (the arm goes LIMP: it must be parked or supported; homing is cleared), the "
         "save's files are put into the runtime folder and the runtime starts again. If it does not start properly "
-        "the folder from before comes back by itself; 'Undo the restore' on the Update card does the same later.",
+        "the folder from before comes back by itself; 'Undo the restore' on the Update card does the same later. "
+        "Going back to the runtime version from before the last update is then no longer possible: the folder "
+        "kept for that is replaced by the one from before the restore.",
         who="dashboard (Save / restore card)"))
     ready.set_visibility(False)
     summary.set_visibility(False)                        # shown after a save

@@ -696,7 +696,7 @@ def save_text(meta: dict) -> str:
              "back. box/ holds the box's files, base/ the release's untouched copy of each release file the box",
              "changed.",
              "",
-             f"Files: {len(files)}, {size / 1e6:.1f} MB",
+             f"Files: {len(files)}, " + (f"{size / 1e6:.1f} MB" if size >= 1e6 else f"{max(1, round(size / 1e3))} kB"),
              f"Release files this box changed ({len(changed)}):"]
     lines += _rows(changed) or ["  none"]
     key = [r for r in own if r.split("/")[-1] in ("mastering.json", "homing_arms.json", "stop_survey.json",
@@ -1069,7 +1069,8 @@ def cmd_save(args, p: Paths, out: Out) -> int:
         size = target.stat().st_size
     if not out.as_json:
         print(text, flush=True)
-    out.result(True, f"saved {len(files)} files of {host} ({size / 1e6:.1f} MB): {target}",
+    out.result(True, f"saved {len(files)} files of {host} "
+                     f"({f'{size / 1e6:.1f} MB' if size >= 1e6 else f'{max(1, round(size / 1e3))} kB'}): {target}",
                {"path": str(target), "name": name, "size": size, "files": len(files), "skipped": len(skipped),
                 "summary": text})
     return 0
