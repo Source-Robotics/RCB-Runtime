@@ -1781,7 +1781,7 @@ class RobotClient:
 
         Args:
             mass_kg: The part's mass, in kilograms: from 0 up to the robot XML's
-                `<max_payload_kg>` (0.4 kg on PAR6).
+                `<max_payload_kg>` (0.5 kg on PAR6).
             com_m: The part's centre of mass `(x, y, z)`, in metres, in the tool
                 frame: its origin is the tool centre point, and +z points from the
                 flange toward the jaws. At most 0.5 m from that origin. The default
@@ -1824,7 +1824,7 @@ class RobotClient:
 
         Examples:
             >>> robot.set_payload(0.2, (0.0, 0.0, 0.03))
-            {'mass': 0.2, 'com': [0.0, 0.0, 0.03], 'max_payload_kg': 0.4}
+            {'mass': 0.2, 'com': [0.0, 0.0, 0.03], 'max_payload_kg': 0.5}
             >>> robot.set_payload(0)
         """
         return self._immediate("set_payload", [float(mass_kg), [float(v) for v in com_m]])

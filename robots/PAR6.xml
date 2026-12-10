@@ -609,7 +609,10 @@
         <!-- The heaviest part a program may declare with set_payload (kg) — robotclient / dashboard "Payload".
              0.75 kg: the user's working limit for PAR6 (2026-10-04, "for now"); a claim above it is refused
              (PAYLOAD_LIMIT). Missing in a robot XML -> 1.0. -->
-        <max_payload_kg>0.4</max_payload_kg> <!-- 2026-12-10 (the user): 0.4 until J5's motor-angle fix (drive firmware 112): with
+        <max_payload_kg>0.5</max_payload_kg> <!-- 2026-12-10 ~15:40 (the user: "max payload should stay 0.5"): after J5's
+             0.5 kg lifts with drive firmware 112's encoder table all passed (TODO/top_speed_accel_plan.md, the 112 entry).
+             The table is in J5's RAM only on the first arm: a power cycle drops it. -->
+        <!-- Before: 2026-12-10 (the user): 0.4 until J5's motor-angle fix (drive firmware 112): with
              0.5 kg J5 broke loose on both arms (TODO/top_speed_accel_plan.md, 2026-12-09). The speed and acceleration limits
              above were confirmed WITH 0.5 kg (0.5 here from 2026-12-06 for that stage), so they hold at 0.4.
              0.75 until 2026-10-18; lowered by the user "until more testing": api_tests/78

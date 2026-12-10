@@ -142,8 +142,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
   at 100 % runs at these top speeds (J1 at 180 deg/s, was 275). J4's and J5's current limit is 2.5 A (was 2.1). Each
   drive's own speed cap is now 25 % above its joint's top speed (it was at the top speed for J2-J6, so J4 could not run
   its full speed). The joints' loop gains are the ones tuned with the payload. The overspeed warning comes at 1.2 times
-  the new top speeds, so moving the arm fast by hand warns sooner (J3 at 120 deg/s). The rated payload stays 0.4 kg
-  until the next drive firmware.
+  the new top speeds, so moving the arm fast by hand warns sooner (J3 at 120 deg/s). The rated payload is now
+  0.5 kg (was 0.4): `set_payload` accepts up to 0.5 kg on a PAR6.
 - **The robot's UDP telemetry no longer goes to every device on the network.** As shipped (`config/system.xml`
   `<telemetry destination="127.0.0.1"/>`), and for a system.xml that names no destination or an unreadable one, the
   packets stay on the robot (was: broadcast to `255.255.255.255`). Broadcast, one packet a tick (250 a second, 424
