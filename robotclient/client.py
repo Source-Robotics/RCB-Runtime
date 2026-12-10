@@ -7016,6 +7016,11 @@ class RobotClient:
         joints' speed estimates (and their kinds) the robot sends are set with
         `set_pid_gains()` and `save_drive_parameter_to_xml()` instead.
 
+        A joint's setpoint run-on time (parameter 94) is one the robot also
+        sends: the robot XML's `<setpoint_run_on_ms>`, at every start and
+        whenever the joint's drive comes back. A value written here lasts
+        until then; to change it for good, change the robot XML.
+
         Args:
             drive: 1 to the number of joints for a joint, one more for a CAN
                 gripper.

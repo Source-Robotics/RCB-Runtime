@@ -37,7 +37,7 @@ def _library():
 
 # Firmware 111's settings that the installed library does not name yet (2026-12-07); a drive on 110 answers "unknown".
 # Its 97-100 (the calibration and the offset check, started over CAN) are left out on purpose: see NEVER_WRITTEN.
-FIRMWARE_111 = {94: "setpoint runs on between commands, ms (0 = off)",
+FIRMWARE_111 = {94: "setpoint runs on between commands, ms (0 = off; joints: the robot XML's at every start)",
                 95: "anti-cogging in PD and torque modes (0/1)",
                 96: "overcurrent error mA (0 = off)",
                 101: "speed limit in torque and PD modes, ticks/s (0 = off)"}
@@ -108,6 +108,13 @@ def joints_only_problem(number: int, value: float) -> str | None:
         return f"the speed estimate is a whole number of Hz, {SPEED_EST_MIN_HZ} to {SPEED_EST_MAX_HZ}, not {value!r}"
     return None
 
+
+# 94 (firmware 111), how long a drive's setpoint runs on between two commands, ms: the firmware's range. RTI sends each
+# JOINT the robot XML's <setpoint_run_on_ms> at every start and reconnect (2026-12-10; the drive keeps it in RAM only).
+# It stays in DRIVE_EDITABLE below for a test: a value written to the drive alone lasts until RTI's next start or the
+# drive's reconnect, then the XML's is back — to change it for good, change the XML.
+SETPOINT_RUN_ON = 94
+SETPOINT_RUN_ON_MAX_MS = 100
 
 # 61, the electrical offset, and 94: firmware 111 (2026-12-07; 110 ignores the write). 61 is how an assembled arm's
 # commutation angle is corrected: the drive refuses a step over 30 deg electrical, silently — hence the read-back.

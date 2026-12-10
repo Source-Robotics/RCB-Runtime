@@ -21,6 +21,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
   reads it back, has the drive take it and checks the table in force; only with the arm disabled. The drive keeps the
   table until its next power-off unless its config is saved. Drive parameters tab: parameters 102 (the table's state)
   and 103 (the overspeed error of firmware 112) are shown by name.
+- Robot XML: `<setpoint_run_on_ms>` per joint, for joint drives with firmware 111 or later. Between two of the robot's
+  commands (one every 4 ms) a drive's position setpoint stood still, a staircase that showed as a 250 Hz ripple in the
+  motor current; with this value the drive lets the setpoint run on at the commanded speed, for at most that many ms. A
+  drive forgets it at every power-off, so the robot sends it at every start and whenever a drive comes back, and the
+  start-up drive check warns about a joint that does not hold it (`GAINS_MISMATCH_WARNING`). A PAR6's joints all have
+  6 ms. A robot XML without the tag sends nothing; a drive with older firmware ignores it, which the log says.
 - **A joint that keeps swinging is stopped by the robot.** A joint commanded to stand still whose motor pushes at full current
   one way, the other way and back is a new error, `JOINT_SWING` (1210): the robot is disabled and every joint holds at zero
   speed, which ends the swing. A stop harder than a joint can brake, or a knock, can start one, most easily with a heavy

@@ -119,7 +119,7 @@ from communication.can_message_handlers import receive_and_process_can_messages,
 from communication.can_message_handlers import send_gripper_commands, load_motor_configs, load_gripper_configs, handle_motor_reconnect, write_motor_config_to_shared, write_gripper_config_to_shared, GRIPPER_IDLE_PACK_REPEATS
 from communication.can_message_handlers import send_brake_on_idle, fetch_board_ids, board_ids_of, reask_board_ids
 from communication.can_message_handlers import (send_speed_estimates, send_current_gains_both_axes,
-                                                speed_estimate_frames)
+                                                speed_estimate_frames, send_setpoint_run_on, PARAM_SETPOINT_RUN_ON)
 from utility.drive_params import ParamRead, catalogue as drive_param_catalogue
 from utility import motor_angle
 from utility.drive_capture import DriveCapture
@@ -473,6 +473,10 @@ def main():
     # not sent; set_pid_gains' speed_est_kind changes it). Sent with the Hz, in the order speed_estimate_frames keeps
     # (2026-12-03, TODO/loop_tuning_reevaluation_2026-12-02.md 2.1: the drive powers up on 2; PAR6 J5 runs on 1).
     motor_speed_estimate_kind = [float(v) for v in cfg.get('motor_speed_estimate_kind', [float("nan")] * joint_num)]
+    # How long each joint's drive lets its setpoint run on between two commands, ms (parameter 94, drive firmware 111;
+    # robot XML <setpoint_run_on_ms>, NaN = not sent). The drive keeps it in RAM only: sent at every start and
+    # reconnect (2026-12-10, TODO/top_speed_accel_plan.md).
+    motor_setpoint_run_on_ms = [float(v) for v in cfg.get('motor_setpoint_run_on_ms', [float("nan")] * joint_num)]
     motor_encoder         = cfg['motor_encoder']
     master_position       = cfg['master_position']
     gear_ratio            = cfg['gear_ratio']
@@ -934,6 +938,17 @@ def main():
                 drive_capture.send_parameter(i, number, value)
         _send_current_gains_both_axes(nodes)
 
+    def _queue_setpoint_run_on(nodes):
+        """The setpoint run-on time (parameter 94, robot XML <setpoint_run_on_ms>; 2026-12-10) of every joint in
+        `nodes` that has one, through the capture queue (one frame every other free poll slot). After each pass of the
+        tick-50 / 150 / 300 block — which does not send it, and must not change — and when the start-up check finds a
+        joint without it: a drive that powered up after the boot config is at 0 (its setpoint stands still between
+        RTI's commands). A drive that has it already gets the same value again (nothing changes)."""
+        for i in nodes:
+            ms = motor_setpoint_run_on_ms[i]
+            if math.isfinite(ms):
+                drive_capture.send_parameter(i, PARAM_SETPOINT_RUN_ON, int(ms))
+
     SOUND_BOOT_TICK = 3200               # the boot chime: the robot is ready (after the drive checks at 3000)
     _sound_err_prev = [0.0]
 
@@ -986,15 +1001,17 @@ def main():
         RTI sent (from the start-up read; skipped when a homing ran meanwhile — its current limit is the homing's), and
         each is the product its XML's <driver_type> declares. Once, at DRIVE_CHECKS_TICK. A gains mismatch is a
         warning; a product mismatch a hard error re-raised every tick (the arm cannot be enabled)."""
-        from utility.drive_checks import (BRAKE, BRAKE_ON_IDLE, GAIN_NAMES, SPEED_AND_CURRENT, gains_mismatches,
-                                          product_mismatch, sent_values)
-        from utility.drive_params import READ, SLOTS
+        from utility.drive_checks import (BRAKE, BRAKE_ON_IDLE, GAIN_NAMES, SETPOINT_RUN_ON, SPEED_AND_CURRENT,
+                                          gains_mismatches, product_mismatch, sent_values,
+                                          without_missing_in_firmware)
+        from utility.drive_params import READ, SLOTS, UNKNOWN
         vals, states = shared_data.rti["drive_params"], shared_data.rti["drive_params_state"]
         nodes = [(f"J{j + 1}", j, sent_values(motor_KPP[j], motor_KPV[j], motor_KIV[j], motor_KPIQ[j], motor_KIIQ[j],
                                               motor_KP[j], motor_KD[j], motor_velocity_limit[j], motor_Ilim[j],
                                               motor_voltage_limit[j], brake=BRAKE,
                                               speed_estimate=motor_speed_estimate_hz[j],
-                                              speed_estimate_kind=motor_speed_estimate_kind[j]),
+                                              speed_estimate_kind=motor_speed_estimate_kind[j],
+                                              setpoint_run_on=motor_setpoint_run_on_ms[j]),
                   cfg['motor_driver_type'][j])
                  for j in range(joint_num)]
         if active_CAN_gripper:
@@ -1008,8 +1025,13 @@ def main():
         # Review C9 (2026-11-21): a drive that answered no read and no identity passed both checks unjudged, and the
         # summary said it "holds what RTI sent" — now named as not checked
         unread, unnamed = [], []
+        older = []                       # the drives whose firmware has no parameter 94 (before 111): not judged on it
         for label, node, sent, driver_type in nodes:
             if read_done and not homing_ran:
+                asked = len(sent)
+                sent = without_missing_in_firmware(sent, [n for n in sent if int(states[node * SLOTS + n]) == UNKNOWN])
+                if len(sent) < asked:
+                    older.append(label)
                 held = {n: float(vals[node * SLOTS + n]) for n in sent if int(states[node * SLOTS + n]) == READ}
                 if len(held) < len(sent):
                     unread.append(f"{label} ({len(sent) - len(held)} of {len(sent)} values)")
@@ -1024,6 +1046,9 @@ def main():
                     if node < joint_num and any(n in SPEED_AND_CURRENT for n, _v, _h in bad):
                         _queue_speed_estimates_and_current_loops((node,))  # T8: a fast current loop needs both
                         log_startup.warning("%s: the speed estimate and both current loops' gains sent again", label)
+                    if node < joint_num and any(n == SETPOINT_RUN_ON for n, _v, _h in bad):
+                        _queue_setpoint_run_on((node,))                    # parameter 94: its drive powered up late
+                        log_startup.warning("%s: the setpoint run-on time sent again", label)
             at = node * SLOTS + motor_angle.OFFSET               # its motor angle (2026-12-07, utility/motor_angle.py)
             moved = motor_angle.changed_at_start(_motor_angles, "gripper" if label == "GRIPPER" else label, _boards[node],
                                                  int(vals[at]) if read_done and int(states[at]) == READ else None)
@@ -1045,6 +1070,10 @@ def main():
                                 ", ".join(unread))
         if unnamed:
             log_startup.warning("product not checked, the drive sent no identity reply: %s", ", ".join(unnamed))
+        if older:
+            log_startup.info("%s: this drive firmware has no setpoint run-on time (parameter 94, from firmware 111) — "
+                             "the robot XML's <setpoint_run_on_ms> is not in force there, the setpoint stands still "
+                             "between commands as before", ", ".join(older))
         products = ("every drive is the product its XML declares" if not unnamed else
                     f"every drive that identified itself is the product its XML declares ({', '.join(unnamed)} did "
                     f"not)")
@@ -1148,6 +1177,18 @@ def main():
     # brake in RAM here and after each reconnect (send_brake_on_idle's docstring). A separate call, not part of
     # _reload_motor_config, whose tick-50/150/300 use must not change.
     send_brake_on_idle(Motor, range(joint_num))
+    # Each joint's setpoint run-on time (robot XML <setpoint_run_on_ms>, the drive's parameter 94; 2026-12-10, the
+    # user): a drive keeps it in RAM only and powers up at 0 — its setpoint then stands still between RTI's commands,
+    # a staircase its loop follows (a 250 Hz line in the motor current). Twice, like the passes above: no frame is
+    # answered; the start-up drive check reads it back. A separate call, as the brake's.
+    for _pass in range(2):
+        _run_on_sent = send_setpoint_run_on(Motor, range(joint_num), motor_setpoint_run_on_ms)
+        time.sleep(BOOT_CONFIG_PACE_S)
+    if _run_on_sent:
+        log_startup.info("setpoint run-on time sent: %s (robot XML <setpoint_run_on_ms>, the drive's parameter 94; "
+                         "'-' = not sent, the drive keeps its own)",
+                         ", ".join(f"J{j + 1} {f'{ms:.0f} ms' if math.isfinite(ms) else '-'}"
+                                   for j, ms in enumerate(motor_setpoint_run_on_ms)))
     log_startup.info(f"brake when idle: sent to J1-J{joint_num} (in RAM; firmware before 107 ignores it)")
 
     # ==========================================================================
@@ -3876,6 +3917,7 @@ def main():
         # passes, every joint's speed estimate and then both current loops' gains, queued (paced).
         if _tick in (50, 150, 300):
             _queue_speed_estimates_and_current_loops(range(joint_num))
+            _queue_setpoint_run_on(range(joint_num))     # parameter 94 (2026-12-10), queued after them
 
         # ==========================================================================
         # OPTION B — read first, send early (TODO/can_tx_timing_plan.md §9; system.xml <can_read_first>, ON by default).
@@ -4300,6 +4342,7 @@ def main():
                 limits_in_force=_limits_in_force,
                 motor_speed_estimate_hz=motor_speed_estimate_hz,
                 motor_speed_estimate_kind=motor_speed_estimate_kind,
+                motor_setpoint_run_on_ms=motor_setpoint_run_on_ms,
             )
             # a drive whose board-id request was lost (a full CAN queue after the arm was unplugged, 2026-11-28) is
             # asked again every 2 s — the arm check, mastering and the dashboard's arm-changed banner need its id

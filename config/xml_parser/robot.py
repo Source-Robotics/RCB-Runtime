@@ -293,6 +293,30 @@ def _speed_estimate_kind(values: Iterable[float | None]) -> list[float]:
     return out
 
 
+def _setpoint_run_on_ms(values: Iterable[float | None]) -> list[float]:
+    """<setpoint_run_on_ms> per joint (2026-12-10, TODO/top_speed_accel_plan.md): for how long, at most, the drive
+    lets its position setpoint run on at the commanded speed between two of RTI's commands (its parameter 94, drive
+    firmware 111; 0 = it stands still until the next command, what a drive does at power-up). About 1.5 x RTI's tick:
+    6 with the 4 ms tick. The drive's own loop is far faster than RTI's commands, so a setpoint that stands still
+    between them is a staircase — its steps showed as a 250 Hz line in the motor current. The drive keeps the value in
+    RAM only (a save does not store it), so RTI sends it at every start and reconnect. Missing -> NaN: not sent, the
+    drive keeps its own (a robot XML from before runs as it did). Not a whole number in the firmware's range -> NaN
+    with a warning."""
+    from utility.drive_params import SETPOINT_RUN_ON_MAX_MS
+    out = []
+    for i, v in enumerate(values):
+        v = float(v) if v is not None else float("nan")
+        if not math.isfinite(v):
+            out.append(float("nan"))
+        elif v == int(v) and 0 <= v <= SETPOINT_RUN_ON_MAX_MS:
+            out.append(v)
+        else:
+            logger.warning("robot XML joint %d <setpoint_run_on_ms> = %s is not a whole number 0-%d ms — not sent "
+                           "(the drive keeps its own)", i, v, SETPOINT_RUN_ON_MAX_MS)
+            out.append(float("nan"))
+    return out
+
+
 def _hold_osc_ma(values: Iterable[float | None]) -> list[float]:
     """<hold_oscillation_ma> per joint: missing -> HOLD_OSC_DEFAULT_MA (a robot XML from before the check still gets
     it), 0 -> that joint unchecked, outside [0, 5000] -> the default with a warning."""
@@ -641,6 +665,8 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
         'motor_speed_estimate_hz': _speed_estimate_hz(get_all_values(joints, 'speed_estimate_hz')),
         # ... and its KIND (parameter 50; 2026-12-03): sent with the Hz; NaN = not sent
         'motor_speed_estimate_kind': _speed_estimate_kind(get_all_values(joints, 'speed_estimate_kind')),
+        # How long the drive's setpoint runs on between commands, ms (parameter 94; 2026-12-10); NaN = not sent
+        'motor_setpoint_run_on_ms': _setpoint_run_on_ms(get_all_values(joints, 'setpoint_run_on_ms')),
         'motor_encoder':          get_all_values(joints, 'encoder'),
         'joint_limit_negative':             get_all_values(joints, 'joint_limit_negative'),
         'joint_limit_positive':             get_all_values(joints, 'joint_limit_positive'),
