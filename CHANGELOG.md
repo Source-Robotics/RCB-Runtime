@@ -234,6 +234,13 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- Queued moves (EXEC): the first move after EXEC mode was entered could start with a jolt. If the arm was still moving
+  at the moment the mode was entered (settling right after an enable, sagging under a payload that was not declared
+  yet, or moved by hand), the first tick of the next move, however much later it came, carried a wrong inertia
+  feedforward for one tick (seen on a PAR6's J5 lifting 0.5 kg: -7197 mA asked, clamped to its 2500 mA limit, a
+  0.2-0.3 deg kick). The same jolt could come on the first move after a path that ran dry while the arm was moving
+  (its next part did not arrive in time, so the arm held where it was). Both are fixed: a move's first tick after
+  the arm was holding no longer takes its acceleration from what was commanded before the hold.
 - Dashboard, Mastering tab, Motor angle: a joint whose speed record swings a lot sample to sample (seen on a PAR6's J6:
   between half and one and a half times its speed, about 200 times a second) was refused with "the joint never ran at a
   steady speed" although it had. The cruise speed is now taken from the smoothed speed.

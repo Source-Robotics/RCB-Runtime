@@ -185,6 +185,7 @@ class ExecHandler:
         self._acc_zero       = np.zeros(joint_num, dtype=np.float64)  # rad/s^2, hold acceleration
         self._last_target_pos = np.zeros(joint_num, dtype=np.float64)  # rad, hold position
         self._last_target_vel = np.zeros(joint_num, dtype=np.float64)  # rad/s, for finite-diff acceleration
+        self._after_hold = True          # the tick before was a hold (or nothing has played yet): _acc_from_velocity
         self._settle_error   = np.zeros(joint_num, dtype=np.float64)  # rad
 
         # Reused ControlOutput — fields overwritten each tick (no per-tick alloc).
@@ -277,10 +278,13 @@ class ExecHandler:
         self._mirror_exec_state(ctx)
         self._underrun_ticks = 0
         self._last_target_pos[:] = ctx.shared_data.joint['joint_position'][:self.joint_num]
-        # Filtered, not raw: this seeds trajectory continuity, and a raw (encoder-dither) speed
-        # here would put noise into the next move's start velocity. Before the 2026-07-17
-        # raw/filtered split joint_speed WAS filtered, so this restores that behaviour.
-        self._last_target_vel[:] = ctx.shared_data.joint['joint_speed_filtered'][:self.joint_num]
+        # ZERO, the speed the hold that follows commands — never the measured speed (2026-12-10). This is the
+        # "previous commanded velocity" the next move's first tick differences into its acceleration: seeded with the
+        # measured speed (as it was), an arm still moving when EXEC was entered (falling under an undeclared weight
+        # right after an enable, or moved by hand) put (0 - that speed) / dt into the inertia feedforward for one
+        # tick, however much later the move came — J5 with 0.5 kg: -7197 mA asked, a 0.2-0.3 deg kick.
+        self._last_target_vel.fill(0.0)
+        self._after_hold = True          # and no difference across the entry itself (_acc_from_velocity)
 
     def pause(self):
         """Brake along the planned path to rest and hold there (exec_paused once at rest); resume() continues."""
@@ -396,8 +400,7 @@ class ExecHandler:
         self._target_pos[:]    = self._current['joint_positions'][i]
         self._target_vel[:]    = self._current['joint_velocities'][i]
         self._target_trq_ff[:] = self._current['torque_ff'][i]
-        np.subtract(self._target_vel, self._last_target_vel, out=self._target_acc)
-        self._target_acc *= (1.0 / ctx.delta_t) if ctx.delta_t > 0 else 0.0
+        self._acc_from_velocity(ctx.delta_t)
         self._index += 1
         self._last_target_pos[:] = self._target_pos
         self._last_target_vel[:] = self._target_vel
@@ -500,8 +503,23 @@ class ExecHandler:
     # Internals
     # ------------------------------------------------------------------ #
 
+    def _acc_from_velocity(self, dt):
+        """This tick's acceleration (what the inertia feedforward is computed from): the commanded velocity's change
+        over the tick — never across a hold tick (2026-12-10). A hold commands zero speed, while _last_target_vel
+        still holds whatever was commanded before it; differenced across the hold, the first sample of the next move
+        carried that speed / dt for one tick: after EXEC was entered with the arm moving (J5 with 0.5 kg: -7197 mA
+        asked, a 0.2-0.3 deg kick), and after an underrun followed by a new program. The first sample after a hold
+        takes zero: one tick of a plan's own starting acceleration, nothing a move from rest notices."""
+        if self._after_hold:
+            self._after_hold = False
+            self._target_acc.fill(0.0)
+            return
+        np.subtract(self._target_vel, self._last_target_vel, out=self._target_acc)
+        self._target_acc *= (1.0 / dt) if dt > 0 else 0.0
+
     def _hold(self, ctx):
         """Hold last target position with Speed=0 and gravity feedforward."""
+        self._after_hold = True
         if bool(ctx.shared_data.rti['gravity_comp_enabled'][0]):
             self._trq[:] = ctx.shared_data.joint['joint_gravity_torque'][:self.joint_num]
         else:
@@ -775,8 +793,7 @@ class ExecHandler:
         p = self._path_point(last + new, 'joint_positions', self._target_pos)
         self._path_point(p, 'torque_ff', self._target_trq_ff)
         np.multiply(self._ramp_w, new, out=self._target_vel)
-        np.subtract(self._target_vel, self._last_target_vel, out=self._target_acc)
-        self._target_acc *= (1.0 / dt) if dt > 0 else 0.0
+        self._acc_from_velocity(dt)
         self._last_target_pos[:] = self._target_pos
         self._last_target_vel[:] = self._target_vel
         self._rate = new
