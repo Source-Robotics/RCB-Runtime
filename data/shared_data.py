@@ -867,6 +867,10 @@ def setup(joints: int = 6, force_reinit: bool = False):
                         # samples as the drive sent them, and [seq, state, request, node, count, trigger index, divider,
                         # loop rate Hz, signal ids A / B / C, trigger, level, pre-trigger, lost, Unix time it ended]
                         ("drive_scope", 3 * 1024), ("drive_scope_meta", 16),
+                        # a drive's encoder table written or read (utility/encoder_table.py, 2026-12-10; drive firmware
+                        # 112): the 128 entries last read from the drive, and [seq, state, request, node, 1 write /
+                        # 0 read, parameter 102 as read (-1 not read), parameter 53 (-1 not read), Unix time it ended]
+                        ("encoder_table", 128), ("encoder_table_meta", 8),
                         # the gripper drive's tool id against the gripper XML's (utility/drive_checks.py, 2026-11-17):
                         # [the drive's (-1 not known), the XML's (-1 none declared), TOOL_STATES code]
                         ("gripper_tool", 3),

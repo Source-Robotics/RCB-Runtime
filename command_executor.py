@@ -774,6 +774,7 @@ RTI_ANSWER_CODES = {
     "play_sound": ("RTI_REFUSED",),
     "play_tune": ("RTI_REFUSED",),
     "read_drive_parameters": ("RTI_REFUSED",),
+    "read_encoder_table": ("RTI_REFUSED",),
     "start_drive_capture": ("RTI_REFUSED",),
     "reload_filters": ("RTI_REFUSED",),
     "reload_recipes": ("RTI_REFUSED",),
@@ -815,6 +816,7 @@ RTI_ANSWER_CODES = {
     "store_gripper_tool_id": ("RTI_REFUSED",),
     "suspend_joint_wall": ("RTI_REFUSED",),
     "write_drive_parameter": ("RTI_REFUSED",),
+    "write_encoder_table": ("RTI_REFUSED",),
 }
 _answer_seq = itertools.count(1)
 _ANSWER_PREFIX = f"{_os.getpid()}-"        # a token of an executor that restarted is never mistaken for a new one
@@ -1594,6 +1596,71 @@ def _handle_get_drive_capture(args, cid, conn):
     if args:
         return _bad_args(cid, conn, "get_drive_capture", f"get_drive_capture takes no argument, got {len(args)}")
     rep = scope_report(shared_data.rti["drive_scope"], shared_data.rti["drive_scope_meta"])
+    label_of = {node: label for label, node in _drive_nodes()}
+    rep["drive"] = label_of.get(rep.pop("node"), None) if rep["state"] != "idle" else None
+    ended = rep.pop("ended")
+    rep["ended_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ended)) if ended > 0 else None
+    reply(conn, {"id": cid, "status": "ok", "data": rep})
+
+
+_encoder_table_seq = [0]        # the number given to each encoder table write / read
+
+
+def _encoder_table_request():
+    _encoder_table_seq[0] = (_encoder_table_seq[0] % 1_000_000) + 1
+    return _encoder_table_seq[0]
+
+
+def _handle_write_encoder_table(args, cid, conn):
+    """write_encoder_table drive entries — an encoder table (128 whole numbers, 1/16 count of the motor shaft) into a
+    joint drive's RAM: written, read back, taken by the drive, the table in force compared (utility/encoder_table.py;
+    drive firmware 112; 2026-12-10). Only with the arm disabled (the rule; RTI checks again). RTI does it paced in the
+    poll slot, about 1 s; get_encoder_table reports the outcome. Kept by the drive only after save_drive_config.
+    -> {request}."""
+    from utility.encoder_table import problem
+    cmd = "write_encoder_table"
+    if len(args) != 2:
+        return _bad_args(cid, conn, cmd, f"{cmd} needs a drive and the entries, got {len(args)} argument(s)")
+    try:
+        node = _arg_drive(args[0])
+    except ValueError as e:
+        return _bad_args(cid, conn, cmd, f"{cmd}: {args[0]!r} — expected {e}")
+    if node >= JOINT_NUM:
+        return _bad_args(cid, conn, cmd, f"{cmd}: an encoder table is written to a joint's drive only")
+    why = problem(args[1])
+    if why:
+        return _bad_args(cid, conn, cmd, f"{cmd}: {why}")
+    req = _encoder_table_request()
+    entries = ",".join(str(int(v)) for v in args[1])
+    _answered(conn, cid, f"{cmd}({args[0]}, {len(args[1])} entries)", f"encoder_table:write:{node}:{req}:{entries}",
+              data={"request": req})
+
+
+def _handle_read_encoder_table(args, cid, conn):
+    """read_encoder_table drive — read the encoder table in force in a drive, and whether it was written by a host and
+    is in use (utility/encoder_table.py; 2026-12-10). RTI reads it paced in the poll slot, under 1 s; get_encoder_table
+    reports it. Open to every client, any mode; moves nothing, changes nothing. -> {request}."""
+    cmd = "read_encoder_table"
+    if len(args) != 1:
+        return _bad_args(cid, conn, cmd, f"{cmd} needs one drive, got {len(args)} argument(s)")
+    try:
+        node = _arg_drive(args[0])
+    except ValueError as e:
+        return _bad_args(cid, conn, cmd, f"{cmd}: {args[0]!r} — expected {e}")
+    req = _encoder_table_request()
+    _answered(conn, cid, _fmt_command(cmd, args), f"encoder_table:read:{node}:{req}", data={"request": req})
+
+
+def _handle_get_encoder_table(args, cid, conn):
+    """get_encoder_table — the last encoder table write or read as RTI published it (shared memory;
+    utility/encoder_table.py report): its state (idle / running / done / refused / mismatch / failed), the request's
+    number, the drive, what it was (write / read), the drive's parameter 102 in a number and in words, whether the
+    table is a host's and in use, and the 128 entries read from the drive. Open to every client; moves nothing
+    (2026-12-10)."""
+    from utility.encoder_table import report
+    if args:
+        return _bad_args(cid, conn, "get_encoder_table", f"get_encoder_table takes no argument, got {len(args)}")
+    rep = report(shared_data.rti["encoder_table"], shared_data.rti["encoder_table_meta"])
     label_of = {node: label for label, node in _drive_nodes()}
     rep["drive"] = label_of.get(rep.pop("node"), None) if rep["state"] != "idle" else None
     ended = rep.pop("ended")
@@ -3544,6 +3611,9 @@ IMMEDIATE_HANDLERS = {
     "get_drive_parameters": _handle_get_drive_parameters,
     "start_drive_capture": _handle_start_drive_capture,       # one capture inside a drive, on demand (2026-11-30)
     "get_drive_capture": _handle_get_drive_capture,
+    "write_encoder_table": _handle_write_encoder_table,       # a joint drive's encoder table (2026-12-10)
+    "read_encoder_table": _handle_read_encoder_table,
+    "get_encoder_table": _handle_get_encoder_table,
     "write_drive_parameter": _handle_write_drive_parameter,
     "save_drive_config":    _handle_save_drive_config,
     "save_drive_parameter_to_xml": _handle_save_drive_parameter_to_xml,

@@ -123,6 +123,7 @@ from communication.can_message_handlers import (send_speed_estimates, send_curre
 from utility.drive_params import ParamRead, catalogue as drive_param_catalogue
 from utility import motor_angle
 from utility.drive_capture import DriveCapture
+from utility import encoder_table
 # Loaded here, at start: the drive checks import it inside functions that first run IN a tick (250 / 3000 and a gripper
 # change) — a first import there read and compiled files in the loop (review D16, 2026-11-22).
 import utility.drive_checks  # noqa: E402,F401
@@ -844,6 +845,10 @@ def main():
                                  scope_samples=shared_data.rti["drive_scope"],
                                  scope_meta=shared_data.rti["drive_scope_meta"])
     scheduled_state["capture"] = drive_capture
+    # A joint drive's encoder table written or read (utility/encoder_table.py, 2026-12-10; drive firmware 112;
+    # encoder_table:..., the executor's write_encoder_table / read_encoder_table)
+    table_job = encoder_table.TableJob(shared_data.rti["encoder_table"], shared_data.rti["encoder_table_meta"])
+    scheduled_state["table"] = table_job
     # Sound through the motors (utility/sound.py, 2026-11-17): system.xml <sound>; homing done, an error, identify,
     # programs' tones — each switched on / off
     sound = SoundPlayer(_sys["sound"])
@@ -2078,6 +2083,49 @@ def main():
         log_handler.info("drive capture on node %d: signals %d / %d / %d, every %d loop(s), trigger %d at %d, %d "
                          "samples before it (request %d)", node, a, b, c, divider, trigger, level, pre, req)
 
+    def _handle_encoder_table(cmd_msg, cmd_dict):
+        """encoder_table:write:<node>:<request>:<128 entries, comma separated> — write an encoder table to joint drive
+        <node>, read it back and have the drive take it (utility/encoder_table.py TableJob; drive firmware 112;
+        2026-12-10). Only with the arm disabled: the joint must stand still, the reported position steps by the table's
+        value at that angle. In the drive's RAM until save_drive.
+        encoder_table:read:<node>:<request> — read the table in force in drive <node> and whether it is a host's and in
+        use. Any mode but a maintenance one; changes nothing.
+        Both paced in the poll slot like a parameter read; rti['encoder_table'] / rti['encoder_table_meta'] hold the
+        outcome."""
+        parts = cmd_msg.split(":")
+        try:
+            what, node, req = parts[1], int(parts[2]), int(parts[3])
+            entries = [int(x) for x in parts[4].split(",")] if what == "write" else None
+        except (IndexError, ValueError):
+            what = None
+        if what not in ("write", "read") or len(parts) != (5 if what == "write" else 4):
+            _refused(log_handler, "encoder_table: %r is not write:<node>:<request>:<128 entries> or "
+                                  "read:<node>:<request>", cmd_msg[:80])
+            return
+        if what == "write":
+            why = _drive_write_refusal(node)
+        elif st.current_mode in MAINTENANCE_MODES:
+            why = _MAINTENANCE_NO_CAN
+        else:
+            why = None if node in range(joint_num + (1 if active_CAN_gripper else 0)) else f"no drive {node} here"
+        if not why and what == "write":
+            if node >= joint_num:
+                why = "an encoder table is written to a joint's drive only"
+            elif int(shared_data.motor["SOFTWARE_VERSION"][node]) < encoder_table.MIN_FIRMWARE:
+                why = (f"J{node + 1}'s drive runs firmware {int(shared_data.motor['SOFTWARE_VERSION'][node])}: a table "
+                       f"is written from firmware {encoder_table.MIN_FIRMWARE}")
+            else:
+                why = encoder_table.problem(entries)
+        why = why or table_job.start(node, req, entries)
+        if why:
+            _refused(log_handler, "encoder_table %s refused: %s", what, why)
+            return
+        if what == "write":
+            log_handler.info("encoder table of node %d: %d entries, %d to %d units, written and taken paced in the poll "
+                             "slot (request %d)", node, len(entries), min(entries), max(entries), req)
+        else:
+            log_handler.info("encoder table of node %d: reading the table in force (request %d)", node, req)
+
     def _handle_gripper_change(cmd_msg, cmd_dict):
         """gripper_change:1 | gripper_change:0 — the Change-gripper mode (TODO/live_gripper_swap_plan.md P1, 2026-11-17,
         user: the arm disabled and holding while the gripper is swapped).
@@ -3253,6 +3301,7 @@ def main():
         "sound_set":         _handle_sound_set,
         "write_param":       _handle_write_param,
         "drive_capture":     _handle_drive_capture,          # one capture on demand (2026-11-30, loop tuning)
+        "encoder_table":     _handle_encoder_table,          # a joint drive's encoder table (2026-12-10, firmware 112)
         "save_drive":        _handle_save_drive,
         "tool_id":           _handle_tool_id,
         "gripper_change":    _handle_gripper_change,
@@ -3327,6 +3376,7 @@ def main():
                 frame_age_out=_can_age_buf,
                 data_reply_count_out=_can_reply_buf,
                 receive=fast_can_reader.receive_can_messages if _read_first else None,
+                buffer_frame=table_job.on_frame,
             )
         can_reply_monitor.step(_can_reply_buf, _tick_now, _can_sent_prev and not _bus_silent)
         _can_sent_prev = _can_sent_now

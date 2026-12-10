@@ -15,6 +15,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Added
 
+- `write_encoder_table(drive, entries)`, `read_encoder_table(drive)` and `get_encoder_table()`, for joint drives with
+  firmware 112. A drive's angle sensor is a little wrong within each turn of its motor, which makes the motor weaker and
+  rougher at high current. The table corrects it: 128 numbers measured on the assembled arm. The robot writes the table,
+  reads it back, has the drive take it and checks the table in force; only with the arm disabled. The drive keeps the
+  table until its next power-off unless its config is saved. Drive parameters tab: parameters 102 (the table's state)
+  and 103 (the overspeed error of firmware 112) are shown by name.
 - **A joint that keeps swinging is stopped by the robot.** A joint commanded to stand still whose motor pushes at full current
   one way, the other way and back is a new error, `JOINT_SWING` (1210): the robot is disabled and every joint holds at zero
   speed, which ends the swing. A stop harder than a joint can brake, or a knock, can start one, most easily with a heavy

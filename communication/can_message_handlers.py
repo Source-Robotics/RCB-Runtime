@@ -630,6 +630,9 @@ def handle_polling_and_overrides(motors, state, joint_num, active_CAN_gripper=0)
     if capture is not None:
         capture.step(motors)
     sound = state.get("sound")                     # sound through the motors (utility/sound.py)
+    table = state.get("table")                     # a drive's encoder table written or read (utility/encoder_table.py)
+    if table is not None and table.active:
+        table.step(motors)
     step = state["step"]
     idx = state["joint_index"]
 
@@ -644,18 +647,20 @@ def handle_polling_and_overrides(motors, state, joint_num, active_CAN_gripper=0)
     elif 500 <= state["device_info_counter"] < (500 + total_motors):
         motors[idx].Send_Respond_Identity()
     elif ((params is not None and params.queue) or (capture is not None and capture.queue)
-          or (sound is not None and sound.queue)) and _job_turn(state):
+          or (sound is not None and sound.queue) or (table is not None and table.queue)) and _job_turn(state):
         # A drive-parameter read (2026-11-16) or a drive capture's requests (2026-11-17): every other free poll slot
         # sends ONE of their requests instead of a telemetry request — the frames per tick stay what they are; the
         # answers come through the normal receive path. The round robin waits for the next tick, so every drive keeps
         # its telemetry (at half the rate meanwhile). Sound (2026-11-17) first — a tune is a few frames and should
-        # sound when it is asked for; then the parameter read; then the capture.
+        # sound when it is asked for; then the parameter read; then the capture; then an encoder table (2026-12-10).
         if sound is not None and sound.queue:
             sound.send_next(motors)
         elif params is not None and params.queue:
             params.send_next(motors)
-        else:
+        elif capture is not None and capture.queue:
             capture.send_next(motors)
+        else:
+            table.send_next(motors)
         return
     else:
         # Normal Telemetry
@@ -909,7 +914,7 @@ def receive_and_process_can_messages(communication, Motor, Motor_data, Gripper_d
                                      joint_num, active_CAN_gripper, loop_tick_cnt,
                                      received_ids, latest_commands_id,
                                      node_error_bits=None, frame_age_out=None, data_reply_count_out=None,
-                                     receive=None):
+                                     receive=None, buffer_frame=None):
     """
     Receive and process CAN messages from all motors.
     
@@ -933,6 +938,9 @@ def receive_and_process_can_messages(communication, Motor, Motor_data, Gripper_d
         receive (callable): if given, used instead of communication.receive_can_messages — the same
             (message, (node, command, error_bit)) contract; option B passes hardware/can_hardware.FastCanReader's
             (2026-10-12)
+        buffer_frame (callable): if given, called with (node, the frame's data) for every buffer answer (command 42):
+            the encoder table a host writes is buffer 5, which the library does not decode
+            (utility/encoder_table.py TableJob.on_frame, 2026-12-10)
 
     Returns:
         tuple: (Hall_index, received_ids, latest_commands_id)
@@ -1011,7 +1019,9 @@ def receive_and_process_can_messages(communication, Motor, Motor_data, Gripper_d
                 
                 # Unpack data
                 Motor[node_id].UnpackData(message, msg_ID)
-                
+                if command_id == 42 and buffer_frame is not None:      # a buffer answer (rare: a table job only)
+                    buffer_frame(node_id, message.data)
+
                 # Process based on command ID
                 Hall_index, additional_pin2, Edge_detect = process_can_message(
                     Motor[node_id], node_id, command_id, error_bit,

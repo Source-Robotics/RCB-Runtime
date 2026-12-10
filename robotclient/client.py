@@ -6830,6 +6830,172 @@ class RobotClient:
                 raise RobotTimeout(f"get_drive_capture: the capture had not ended after {timeout:g} s")
             time.sleep(0.1)
 
+    def write_encoder_table(self, drive: int, entries: Sequence[int], timeout: float = 10.0) -> dict:
+        """Write an encoder table into a joint's drive.
+
+        A drive reads its motor's angle from an encoder that is a little wrong
+        within each turn of the motor, and the table corrects it. The table is
+        128 whole numbers, one per 1/128 of a motor turn: entry `i` is how far
+        the encoder reads ahead of the true angle at encoder count `128 * i`, in
+        1/16 of an encoder count (a motor turn has 16384 counts). The robot
+        writes the table to the drive, reads it back, has the drive take it, and
+        compares the table then in force with what was sent. This takes about a
+        second. The drive uses the table at once and keeps it until its next
+        power-off, unless `save_drive_config()` stores it. Drive parameter 53
+        switches the table off (0) and on (1) with `write_drive_parameter()`.
+        Only with the arm disabled, and only for a joint whose drive has
+        firmware 112 or newer.
+
+        Args:
+            drive: 1 to the number of joints.
+            entries: The 128 entries. At 50 pole pairs one electrical degree is
+                14.56. The drive takes no entry beyond 30 electrical degrees
+                (420), no table that spans more than 4 degrees of the motor
+                shaft (2912) from its lowest to its highest entry, and no mean
+                beyond 2 electrical degrees (28): a mean belongs to the drive's
+                electrical offset (parameter 61).
+            timeout: Seconds to wait for the outcome.
+
+        Returns:
+            The outcome, a dict as `get_encoder_table()` returns it. The table
+            is in force only when its `state` is `"done"`.
+
+        Raises:
+            CommandRejected: The robot refused it: the arm is enabled, another
+                client holds control, no such joint, or a table the drive would
+                not take. Or RTI refused it or did not answer within 1 s
+                (`Errors:`).
+            RobotTimeout: The robot did not answer within 5 s, or the write had
+                not ended after `timeout`.
+            RobotConnectionError: The client is not connected.
+
+        Errors:
+            BAD_ARGS: No such joint, or not a table the drive takes. The message
+                says why.
+            RTI_REFUSED: RTI refused it: the arm is enabled, the drive's
+                firmware is older than 112, or another table is being written
+                or read. The message says why.
+            RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
+                responding. The command may still have taken effect.
+
+        Warning:
+            A table that does not belong to that motor makes it weaker and
+            rougher. Write only a table measured on that joint. When the drive
+            takes a table, the joint's reported position changes at once by
+            the table's value at that angle, a few encoder counts.
+
+        See also:
+            `read_encoder_table()`, `get_encoder_table()`, `save_drive_config()`
+
+        Examples:
+            >>> outcome = robot.write_encoder_table(5, table)
+            >>> outcome["state"]
+            'done'
+        """
+        data = self._immediate("write_encoder_table", [drive, [v.item() if hasattr(v, "item") else v for v in entries]])
+        return self._wait_encoder_table(data, timeout, "write_encoder_table")
+
+    def read_encoder_table(self, drive: int, timeout: float = 10.0) -> dict:
+        """Read the encoder table that a drive uses.
+
+        The robot asks the drive for the table in force and for whether a host
+        wrote it and whether the drive uses it. This takes under a second. It
+        moves nothing and changes nothing.
+
+        Args:
+            drive: 1 to the number of joints for a joint, one more for a CAN
+                gripper.
+            timeout: Seconds to wait for the table.
+
+        Returns:
+            The table, a dict as `get_encoder_table()` returns it. `state` is
+            `"done"` when the drive sent the whole table.
+
+        Raises:
+            CommandRejected: The robot refused it: no such drive. Or RTI refused
+                it or did not answer within 1 s (`Errors:`).
+            RobotTimeout: The robot did not answer within 5 s, or the read had
+                not ended after `timeout`.
+            RobotConnectionError: The client is not connected.
+
+        Errors:
+            BAD_ARGS: No such drive.
+            RTI_REFUSED: RTI refused it: another table is being written or
+                read, or the drives are being flashed. The message says why.
+            RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
+                responding. The command may still have taken effect.
+
+        See also:
+            `write_encoder_table()`, `get_encoder_table()`
+
+        Examples:
+            >>> table = robot.read_encoder_table(5)
+            >>> table["from_host"], table["in_use"], len(table["entries"])
+            (True, True, 128)
+        """
+        data = self._immediate("read_encoder_table", [drive])
+        return self._wait_encoder_table(data, timeout, "read_encoder_table")
+
+    def _wait_encoder_table(self, data, timeout: float, name: str) -> dict:
+        request = int((data or {}).get("request", 0))
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            table = self.get_encoder_table()
+            if table.get("request") == request and table.get("state") != "running":
+                return table
+            if time.monotonic() > deadline:
+                raise RobotTimeout(f"{name}: it had not ended after {timeout:g} s")
+            time.sleep(0.05)
+
+    def get_encoder_table(self) -> dict:
+        """Return the outcome of the last encoder table write or read.
+
+        Nothing is written to or read from a drive now: this returns what the
+        robot has published. `write_encoder_table()` and `read_encoder_table()`
+        wait for their outcome and return this dict themselves.
+
+        Returns:
+            A dict:
+            `state`: `"idle"` (none yet), `"running"`, `"done"`, `"refused"`
+                (the drive did not take the table; `take_text` says why),
+                `"mismatch"` (the table read back from the drive differed from
+                what was sent; the drive took nothing) or `"failed"` (the drive
+                did not answer, or the table in force is not the one sent).
+            `request`: the write's or read's number.
+            `drive`: `"J1"` ... or `"gripper"`; `None` when idle.
+            `what`: `"write"` or `"read"`.
+            `take`: the drive's parameter 102 at the end: 0 no table written by
+                a host, 1 a table written by a host, 10 to 13 a refused write;
+                `None` when it was not read (also a drive before firmware 112).
+            `take_text`: the same in words.
+            `from_host`: whether the table in the drive was written by a host
+                (`take` is 1); `None` when not known.
+            `in_use`: whether the drive uses its table (parameter 53); `None`
+                when it was not read.
+            `entries`: the 128 entries read from the drive: the table in force
+                (a read, and a write that ended `"done"`), or what the drive
+                held for the write (`"refused"`, `"mismatch"`). `None` when
+                running, failed or idle.
+            `ended_utc`: when it ended, an ISO 8601 UTC time, or `None`.
+            `seq`: a counter that goes up each time a write or read ends.
+
+        Raises:
+            CommandRejected: The robot refused it: it takes no argument.
+            RobotTimeout: The robot did not answer within 5 s.
+            RobotConnectionError: The client is not connected.
+
+        Errors:
+            BAD_ARGS: An argument was sent; the command takes none.
+
+        See also:
+            `write_encoder_table()`, `read_encoder_table()`
+
+        Examples:
+            >>> robot.get_encoder_table()["state"]
+            'done'
+        """
+        return self._immediate("get_encoder_table")
+
     def write_drive_parameter(self, drive: int, number: int, value: float) -> None:
         """Write one of a drive's own settings into the drive.
 

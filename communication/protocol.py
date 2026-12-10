@@ -86,6 +86,9 @@ ALWAYS_OPEN = frozenset({
     # One capture inside a drive, on demand (2026-11-30, loop tuning): its recorder set up and read out, paced in RTI's
     # poll slot — moves nothing, changes no setting that acts on the motor.
     "start_drive_capture", "get_drive_capture",
+    # The encoder table in force in a drive (2026-12-10, drive firmware 112): a read, paced in RTI's poll slot — moves
+    # nothing, changes nothing. Writing one (write_encoder_table) is OWNED.
+    "read_encoder_table", "get_encoder_table",
     # "Which arm is this?" (2026-11-17): a short tune through one motor — moves nothing.
     "identify_arm",
     # make-it-safer — anyone, always, no exceptions
@@ -182,6 +185,12 @@ COMMAND_RULES = {
     # next start uses it; set_pid_gains applies it live) — any mode. Owned: they change the robot.
     "write_drive_parameter": (IMMEDIATE, None, "DISABLED", False),
     "save_drive_config":    (IMMEDIATE, None, "DISABLED", False),
+    # A joint drive's encoder table (2026-12-10, drive firmware 112; utility/encoder_table.py): written into the drive's
+    # RAM only with the arm DISABLED (the joint stands still: the reported position steps by the table's value at that
+    # angle), owned; reading the table in force is open.
+    "write_encoder_table":  (IMMEDIATE, None, "DISABLED", False),
+    "read_encoder_table":   (IMMEDIATE, None, None, False),
+    "get_encoder_table":    (IMMEDIATE, None, None, False),
     # the gripper XML's tool id into the gripper drive's flash (2026-11-17): like save_drive_config, arm disabled
     "store_gripper_tool_id": (IMMEDIATE, None, "DISABLED", False),
     # the Change-gripper mode (TODO/live_gripper_swap_plan.md P1, 2026-11-17): begun in IDLE with the arm disabled;
