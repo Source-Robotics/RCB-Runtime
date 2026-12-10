@@ -146,7 +146,9 @@ def _fill_motion_limit_defaults(cfg: dict) -> dict:
 _MODE_LIMIT_MAP = {
     'exec': [('velocity', 'exec_velocity_limit', 'joint_velocity_limit'),
              ('acceleration', 'exec_acceleration_limit', 'joint_acceleration_limit'),
-             ('jerk', 'exec_jerk_limit', 'joint_jerk_limit')],
+             ('jerk', 'exec_jerk_limit', 'joint_jerk_limit'),
+             # how hard a Stop / a Pause brakes the joint (2026-12-08; motion/exec_handler.py)
+             ('stop_acceleration', 'exec_stop_acceleration_limit', 'joint_acceleration_limit')],
     'rti':  [('velocity', 'rti_velocity_limit', 'joint_velocity_limit'),
              ('acceleration', 'rti_acceleration_limit', 'joint_acceleration_limit'),
              ('jerk', 'rti_jerk_limit', 'joint_jerk_limit'),
@@ -192,6 +194,13 @@ def _fill_mode_limit_defaults(cfg: dict) -> dict:
 
             cfg[key] = vals
 
+    # A Stop brakes at least as hard as EXEC's own moves (2026-12-08): below that a path's own braking would be harder
+    # than the Stop, and a Stop pressed during it could not be followed. Raised, with a warning.
+    accel, stop = cfg['exec_acceleration_limit'], cfg['exec_stop_acceleration_limit']
+    for i in _np.where(stop < accel)[0]:
+        logger.warning("robot XML exec_stop_acceleration_limit joint %d is %.4g, below exec_acceleration_limit=%.4g — "
+                       "raised to it. A Stop brakes at least as hard as a move.", int(i), float(stop[i]), float(accel[i]))
+    cfg['exec_stop_acceleration_limit'] = _np.maximum(stop, accel)
     return cfg
 
 
@@ -615,6 +624,7 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
         'exec_velocity_limit':     get_all_values(joints, 'exec_limits/velocity'),
         'exec_acceleration_limit': get_all_values(joints, 'exec_limits/acceleration'),
         'exec_jerk_limit':         get_all_values(joints, 'exec_limits/jerk'),
+        'exec_stop_acceleration_limit': get_all_values(joints, 'exec_limits/stop_acceleration'),
         'rti_velocity_limit':      get_all_values(joints, 'rti_limits/velocity'),
         'rti_acceleration_limit':  get_all_values(joints, 'rti_limits/acceleration'),
         'rti_jerk_limit':          get_all_values(joints, 'rti_limits/jerk'),

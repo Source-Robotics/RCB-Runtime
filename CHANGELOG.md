@@ -15,10 +15,21 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Added
 
+- **A joint that keeps swinging is stopped by the robot.** A joint commanded to stand still whose motor pushes at full current
+  one way, the other way and back is a new error, `JOINT_SWING` (1210): the robot is disabled and every joint holds at zero
+  speed, which ends the swing. A stop harder than a joint can brake, or a knock, can start one, most easily with a heavy
+  payload. `<safety_monitor><joint_swing>` in system.xml: `stop` (as shipped), `warn` (`JOINT_SWING_WARNING`) or `off`.
+- Robot XML: `<exec_limits><stop_acceleration>`, how hard `stop()` and `pause()` brake a joint in EXEC mode. A joint without it
+  brakes at its `<joint_acceleration_limit>`, as before, and none is softer than the joint's own moves. A PAR6's joints all
+  have one (see Changed): J1 10 rad/s² (it braked at 32), the others as hard as their moves; from full speed a Stop takes
+  at most about 0.5 s (J5). Errors and the E-stop stop the arm at once, as before.
 - Dashboard, Mastering tab: **Motor angle**, for drives with firmware 111. A drive whose stored motor angle is off runs its
   motor weak and rough. The card shows which drives are calibrated and with which value; its Calibrate button measures
   one drive by moving its joint, corrects the value, and asks before the drive saves it. A drive that later holds another value
   than its calibration saved is a warning at start (`MOTOR_ANGLE_CHANGED_WARNING`).
+- Dashboard, Drive parameters tab, and `write_drive_parameter()`: the settings of drive firmware 111 are shown by name, and four
+  can be written: the motor angle offset (61), how long the setpoint runs on between commands (94), the overcurrent error (96)
+  and the speed limit in torque and PD modes (101). A drive that the overcurrent error trips no longer holds its joint.
 - **A program asks the robot for its UDP telemetry, and gets it for as long as it is connected.**
   `robot.subscribe_telemetry()` sends the packets (port 30003) to the asking program's own computer;
   `robot.unsubscribe_telemetry()`, a disconnect or a lost connection (noticed within about 11 s) sends them back to
@@ -116,6 +127,23 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Changed
 
+- **A PAR6's speed and acceleration limits are now measured values.** Each joint has one top speed and one acceleration,
+  confirmed with a 0.5 kg payload in the joint's worst pose; queued moves, RTI streaming and jogging all use them (a
+  program asks for less with `speed` / `accel`). Queued moves:
+
+  | | J1 | J2 | J3 | J4 | J5 | J6 |
+  |---|---|---|---|---|---|---|
+  | Top speed, deg/s (was) | 180 (275) | 90 (69) | 100 (97) | 441 (441) | 441 (441) | 225 (178) |
+  | Acceleration, rad/s² (was) | 8 (9.6) | 6 (3.0) | 8 (3.4) | 20 (15.4) | 15 (15.4) | 45 (6.2) |
+  | Jerk, rad/s³ (was) | 32 (28.8) | 40 (9.0) | 60 (10.2) | 200 (46.2) | 150 (46.2) | 450 (18.6) |
+
+  RTI streaming has the same top speeds and accelerations (its accelerations were 2-5 times higher, values never
+  tested). A Stop brakes each joint as hard as its moves, J1 at 10 rad/s²: at most about 0.5 s from full speed. A jog
+  at 100 % runs at these top speeds (J1 at 180 deg/s, was 275). J4's and J5's current limit is 2.5 A (was 2.1). Each
+  drive's own speed cap is now 25 % above its joint's top speed (it was at the top speed for J2-J6, so J4 could not run
+  its full speed). The joints' loop gains are the ones tuned with the payload. The overspeed warning comes at 1.2 times
+  the new top speeds, so moving the arm fast by hand warns sooner (J3 at 120 deg/s). The rated payload stays 0.4 kg
+  until the next drive firmware.
 - **The robot's UDP telemetry no longer goes to every device on the network.** As shipped (`config/system.xml`
   `<telemetry destination="127.0.0.1"/>`), and for a system.xml that names no destination or an unreadable one, the
   packets stay on the robot (was: broadcast to `255.255.255.255`). Broadcast, one packet a tick (250 a second, 424

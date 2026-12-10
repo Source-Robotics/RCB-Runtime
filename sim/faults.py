@@ -3,7 +3,8 @@ something go wrong — a drive drops off the bus, reports a fault, loses replies
 the middle of a motion; the E-stop is pressed (the simulated I/O, hardware/gpio_handler.py); S6 (2026-10-13): the five
 drive faults no other scenario raised, and the disturbances of sim/drive_sim.py — a hand pushing a joint past its soft
 limit, a runaway, a lagging drive, a buzzing hold — each tripping its safety-monitor check; 2026-10-14: a joint that
-cannot reach its endstop while homing (an obstacle: a false stall) — and checks the runtime's reaction in the simulated activity log and the drives' real state
+cannot reach its endstop while homing (an obstacle: a false stall); 2026-12-08: a joint swinging at full current — and
+checks the runtime's reaction in the simulated activity log and the drives' real state
 (the simulator's control channel, sim/drives.request). Run by tools/sim_run.py --faults; RTI's death ends the run, so
 'rti_lost' runs last.
 """
@@ -21,7 +22,7 @@ from utility import sim_mode
 
 ACTIVITY = os.path.join("temp_data", "sim", "logs", "activity_rti.log")
 ORDER = ("node_lost", "drive_fault", "drive_flags", "reply_loss", "drive_reboot", "hand_push", "push_through",
-         "runaway", "tracking_lag", "hold_buzz", "homing_false_stall", "executor_lost", "estop",
+         "runaway", "tracking_lag", "hold_buzz", "joint_swing", "homing_false_stall", "executor_lost", "estop",
          "motors_off_with_error", "gripper_hold", "stop_after_executor_restart", "gripper_swap", "rti_lost")
 ARMS = os.path.join("temp_data", "sim", "data", "homing_arms.json")    # the simulated arm table (project_paths)
 # gpio_states (uint8[16], data/shared_data.py) read as a FILE, with the name prefix shared_data applies — never
@@ -522,6 +523,32 @@ def hold_buzz(ctx, notes):
         r.disconnect()
 
 
+def joint_swing(ctx, notes):
+    """J1's motor pulls to and fro at its full current while EXEC holds it (2 Hz, as the arm's J1 did after a hard Stop):
+    J1:JOINT_SWING stops the robot within 1.5 s, still homed; cleared and enabled, it holds again."""
+    r = ctx.robot()
+    try:
+        ctx.ready(r, home=True)
+        r.enter_exec_mode(wait=True)
+        time.sleep(0.5)
+        mark = ctx.activity_mark()
+        t0 = time.monotonic()
+        ctx.sim(cmd="physics", node=0, kind="buzz", ma=float(_cfg()["motor_Ilim"][0]), hz=2.0, ms=3000)
+        got = _wait(lambda: ctx.has(mark, "JOINT_SWING", 1), 2.5)
+        after = time.monotonic() - t0
+        _wait(lambda: r.status().get("err") == 1, 1.5)
+        st = r.status()
+        ctx.sim(cmd="physics", node=0, kind="clear")
+        st2 = ctx.ready(r)
+        notes.append(f"J1:JOINT_SWING {'latched' if got else 'NOT latched'} after {after:.1f} s; err={st.get('err')} "
+                     f"mode={st.get('mode')} homed={st.get('homed')}; cleared and enabled: err={st2.get('err')}")
+        return (bool(got) and after < 1.5 and st.get("err") == 1 and st.get("mode") == "ACTIVE_ERROR"
+                and st.get("homed") is True and st2.get("err") == 0)
+    finally:
+        ctx.sim(cmd="physics", node=0, kind="clear")
+        r.disconnect()
+
+
 def _known_arm(ctx):
     """True when the simulated arm table holds a KNOWN arm (robotics/homing_arms.py: learned after 3 homings)."""
     try:
@@ -838,6 +865,6 @@ def gripper_swap(ctx, notes):
 
 
 SCENARIOS = {f.__name__: f for f in (node_lost, drive_fault, drive_flags, reply_loss, drive_reboot, hand_push,
-                                     push_through, runaway, tracking_lag, hold_buzz, homing_false_stall, executor_lost,
-                                     estop, rti_lost, motors_off_with_error, gripper_hold,
+                                     push_through, runaway, tracking_lag, hold_buzz, joint_swing, homing_false_stall,
+                                     executor_lost, estop, rti_lost, motors_off_with_error, gripper_hold,
                                      stop_after_executor_restart, gripper_swap)}

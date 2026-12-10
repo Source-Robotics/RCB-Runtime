@@ -85,6 +85,17 @@ WHAT IT CHECKS (per-joint keys are "J1:KEY".."J6:KEY", the joint's 1-based numbe
                   a hold often KICKS for 0.25-0.5 s as it engages (up to ~290 mA measured) and then settles, and a
                   buzz can die out by itself (one did after ~0.8 s) — 1.5 s shipped.
                   Clears once the level is under half the threshold or the joint moves; RTI.log gets the peak.
+  JOINT_SWING     (2026-12-08, user: "it would continue to shake") a joint commanded to stand still that swings without
+                  end: its motor pushes at SWING_FRACTION of its current limit one way, then the other way, then back
+                  (SWING_REVERSALS), each push within SWING_WINDOW_S of the one before. How it starts: a Stop harder
+                  than the joint can brake, or a knock, throws it far off; the drive pulls it back at full current, its
+                  speed loop's integral winds up meanwhile (it has no anti-windup), the joint overshoots, and so on.
+                  J1 with 0.5 kg swung +-5-7 deg, twice a second, until it was held by hand. The error's hold (every
+                  joint at speed 0, no position loop) ends it: in the simulation at rest 0.2-1.0 s after the trip.
+                  EXEC / JOG / RTI / SOFT_RTI, per joint, only where the mode commands its speed (not a stream of
+                  torques); a commanded movement starts the count afresh. The limit is the one the drive holds now
+                  (motor_config cfg_Ilim). On every recording kept of the arm, 525 joint records, it trips only on real
+                  run-aways; nothing else reaches even one reversal at half the current. Mode off | warn | stop.
   SELF_COLLISION  (2026-10-06) two links within the self-collision MONITOR margin on the measured pose — not computed
                   here: the collision WORKER process (self_collision_worker.py, utility/self_collision.py: the convex
                   pieces through coal, ~100 Hz on another core) writes rti['sc_hit'] / the pair / the gap, and this
@@ -167,6 +178,12 @@ SC_ESCAPE_TOL_M = 0.002         # escape rule: a pair in contact at the start of
 SC_PAIRS = 49                   # rti['sc_pair_gaps'] = 7 x 7 frames, index a * 7 + b
 HOLD_OSC_EMA_S = 0.1            # s: the averaging of the high-passed current's square (the level's time constant)
 HOLD_OSC_MUTE_TAIL_S = 0.3      # s: after a q tune, its joint's check stays off this much longer (mute_hold_osc)
+JOINT_SWING = "JOINT_SWING"
+JOINT_SWING_WARNING = "JOINT_SWING_WARNING"
+SWING_FRACTION = 0.8            # of the joint's current limit: pushing at full current (the real swings: 85-100 %)
+SWING_REVERSALS = 2             # full current one way, the other way, and back
+SWING_WINDOW_S = 2.0            # s: the next push within this long of the last one (a +-7 deg swing pushes every 0.25 s)
+SWING_MIN_MA = 200.0            # mA: no push under this counts (a joint freed for hand turning has the limit 0)
 CONTACT_WARNING = "CONTACT_WARNING"
 COLLISION = "COLLISION"
 COLLISION_WARNING = "COLLISION_WARNING"
@@ -175,7 +192,7 @@ COMMAND_JUMP_WARNING = "COMMAND_JUMP_WARNING"
 COLLISION_BASELINE_TAU_S = 0.1  # s: at rest the baseline follows the external torque estimate with this time constant
 OBSERVER_SETTLE_S = 0.1         # s: no collision check this long after the observer (re)starts (5 of its time constants)
 MONITOR_KEYS = frozenset({OUT_OF_RANGE, BEYOND_ENDSTOP, OVERSPEED, TRACKING, TCP_OVERSPEED, ZONE_VIOLATION,
-                          HARD_LIMIT, JOINT_WALL, SELF_COLLISION, COLLISION, COMMAND_JUMP})
+                          HARD_LIMIT, JOINT_WALL, SELF_COLLISION, COLLISION, COMMAND_JUMP, JOINT_SWING})
 
 EXEMPT_MODES = frozenset({RobotMode.HOMING, RobotMode.FLASHING, RobotMode.BOOTING, RobotMode.SAFETY_STOP})
 TRACKING_MODES = frozenset({RobotMode.EXEC})
@@ -220,7 +237,7 @@ class SafetyMonitor:
                  tcp_pose=None, zones=(), tool_spheres=(), haptic=None, joint_walls=None,
                  i_meas=None, v_cmd=None, hold_osc_ma=None, sc=None, sc_policy=None,
                  t_ext=None, contact_nm=None, collision_nm=None, ext_observer=None,
-                 acc_ceiling=None, cmd_valid=None):
+                 acc_ceiling=None, cmd_valid=None, i_limit=None):
         n = int(joint_num)
         self.n = n
         # Fixed VIEWS of the live shared-memory arrays: reading them allocates nothing.
@@ -385,6 +402,21 @@ class SafetyMonitor:
         self._ho_mute_j, self._ho_mute_left = -1, 0                            # a q tune's joint, ticks left (C19)
         self._ho_dt = float(dt)
         self._k_how = [joint_key(i, HOLD_OSCILLATION_WARNING) for i in range(n)]
+        # JOINT_SWING: a fixed view of the current limits the drives hold now (mA). Without it, the currents or the
+        # commanded values (a test's own monitor) the check is off.
+        self._il = i_limit
+        self.swing_mode = (check_mode(policy.get("joint_swing", "off")) if i_limit is not None and i_meas is not None
+                           and v_cmd is not None and cmd_valid is not None else "off")
+        self.check_swing = self.swing_mode != "off"
+        self._sw_n = sustain_ticks(SWING_WINDOW_S, dt)
+        self._sw_step = self._ho_still * float(dt)                # a command that steps further in a tick: it moves
+        self._sw_thr, self._sw_abs, self._sw_qc = z(np.float64), z(np.float64), z(np.float64)
+        self._sw_full = z(bool)                                   # at full current this tick
+        self._sw_side, self._sw_rev, self._sw_age = z(np.int64), z(np.int64), z(np.int64)
+        #   per joint: which way it last pushed (+1 / -1, 0 = not counted), the reversals since, the ticks since that push
+        self._sw_counting = False                                 # some joint is counted
+        self._k_sw = [joint_key(i, JOINT_SWING) for i in range(n)]
+        self._k_sww = [joint_key(i, JOINT_SWING_WARNING) for i in range(n)]
         # CONTACT_WARNING / COLLISION(_WARNING): a fixed view of the external torque estimate (tcp['torque_external'],
         # joints only), the per-joint thresholds (robot XML, Nm; 0 / NaN = that threshold unchecked) and the observer
         # (its `running` / `resets`: no check while it starts again). The commanded speeds (v_cmd) say "moving".
@@ -562,7 +594,7 @@ class SafetyMonitor:
             f"{self.speed_mode_passive}), "
             f"tracking {self.tracking_mode if self.check_tracking else 'off'}, "
             f"TCP speed {self.tcp_mode if self.check_tcp else 'off'}, command check {self.command_mode} (x "
-            f"{self._cc_margin:g} the ceilings), hold oscillation {self._hold_osc_text()}, "
+            f"{self._cc_margin:g} the ceilings), hold oscillation {self._hold_osc_text()}, joint swing {self.swing_mode}, "
             f"self-collision {self.sc_mode if self.check_self_collision else 'off'} (from the worker), "
             f"collision {self._collision_text()}, "
             f"zones {self.check_zones} ({len(self._zones)} enabled, "
@@ -603,6 +635,9 @@ class SafetyMonitor:
         self._ho_live[:] = False
         self._ho_any = False
         self._ho_fresh = True
+        self._sw_side[:] = 0
+        self._sw_rev[:] = 0
+        self._sw_counting = False
         self._sc_c, self._sc_armed, self._sc_live, self._sc_stale = 0, True, False, False
         self._sc_rebase = True
         self._collision_reset()
@@ -728,6 +763,11 @@ class SafetyMonitor:
                                                         "tracking error", self._trk)
         if self.check_hold_osc:
             self._hold_osc_step()
+        if self.check_swing:
+            if mode in COMMAND_MODES:
+                fired = self._swing_step(fired)
+            elif self._sw_counting:
+                self._swing_idle()
         if self.check_self_collision:
             self._sc_heartbeat(passive)                      # every mode (review D13, 2026-11-20)
             if passive:
@@ -950,6 +990,83 @@ class SafetyMonitor:
             self._hold_osc_fire(fire)
         if self._ho_any:
             self._hold_osc_track(still)
+
+    def _swing_step(self, fired):
+        """JOINT_SWING, one tick in COMMAND_MODES, allocation-free. The common tick — no joint near its current limit, none
+        counted — ends after four array operations."""
+        thr, a = self._sw_thr, self._sw_abs
+        np.multiply(self._il, SWING_FRACTION, out=thr)
+        np.maximum(thr, SWING_MIN_MA, out=thr)
+        np.abs(self._i, out=a)
+        np.greater_equal(a, thr, out=self._sw_full)
+        if not self._sw_counting:
+            if not self._sw_full.any():
+                return fired
+            np.copyto(self._sw_qc, self._qc)                 # a count may start: the command is compared from here
+        return self._swing_count(fired)
+
+    def _swing_count(self, fired):
+        """Follow every joint that pushes at full current while commanded still, or did within SWING_WINDOW_S. Fires on the
+        tick of the last reversal; the count then stands until the joint moves, calms down or the mode ends."""
+        pos_valid, judged = self._valid[0] >= 0.5, self._valid[1] >= 0.5     # no commanded speed (torques): not judged
+        counting = False
+        for i in range(self.n):
+            moved = (not judged or abs(self._vc[i]) >= self._ho_still
+                     or (pos_valid and abs(self._qc[i] - self._sw_qc[i]) > self._sw_step))
+            side = self._sw_side[i]
+            if side != 0:
+                self._sw_age[i] += 1
+                if moved or self._sw_age[i] > self._sw_n:
+                    self._swing_end(i)
+                    side = 0
+            if self._sw_full[i] and not moved:
+                now = 1 if self._i[i] > 0.0 else -1
+                if side == 0:
+                    self._sw_side[i] = now
+                elif now != side:
+                    self._sw_side[i] = now
+                    self._sw_rev[i] += 1
+                    if self._sw_rev[i] == SWING_REVERSALS:
+                        fired = self._swing_fire(i, fired)
+                self._sw_age[i] = 0
+                side = now
+            if side != 0:
+                counting = True
+        np.copyto(self._sw_qc, self._qc)
+        self._sw_counting = counting
+        return fired
+
+    def _swing_fire(self, i, fired):
+        """Cold: joint i swings — the latched error (stop: the error pass disables the robot and holds every joint at
+        speed 0, which ends the swing) or a live warning (warn)."""
+        detail = (f"commanded to stand still at {np.degrees(self._qc[i]):.2f} deg, its motor pushed at full current one way, "
+                  f"the other way and back ({self._i[i]:.0f} mA of {self._il[i]:.0f}); now at {np.degrees(self._q[i]):.2f} deg")
+        if self.swing_mode == "warn":
+            key = self._k_sww[i]
+            self.warnings.add(key)
+            self.details[key] = detail
+            logger.warning(f"J{i + 1} swings (warn): {detail} — no stop (warn mode)")
+            return fired
+        key = self._k_sw[i]
+        self.details[key] = detail
+        logger.error(f"J{i + 1} {JOINT_SWING}: {detail} — every joint to a zero-speed hold")
+        fired = fired if fired is not None else []
+        fired.append(key)
+        return fired
+
+    def _swing_end(self, i):
+        """Joint i is not counted any more: it was commanded to move, calmed down, or the mode ended. A live warning ends."""
+        self._sw_side[i] = 0
+        self._sw_rev[i] = 0
+        if self._k_sww[i] in self.warnings:
+            self.warnings.discard(self._k_sww[i])
+            logger.info(f"J{i + 1} no longer swings")
+
+    def _swing_idle(self):
+        """Out of COMMAND_MODES: nothing to judge, start afresh next time."""
+        for i in range(self.n):
+            self._swing_end(i)
+        self._sw_counting = False
 
     def mute_hold_osc(self, joint, seconds):
         """A tune on the q axis is a torque at its pitch: the playing joint's motor current swings on purpose (review

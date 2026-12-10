@@ -34,11 +34,12 @@ Controlled pause / stop (2026-10-13, user's choice: as industrial arms commonly 
 begin_stop() are called from RTI.py's command dispatch ("exec_pause" / "exec_resume"; a set_mode:IDLE while EXEC plays —
 the client's stop() and enter_idle_mode() — calls begin_stop()), the same single-threaded pattern as
 JogHandler.set_jog — no locking.
-  - pause() brakes the arm ALONG THE PLANNED PATH at the joints' hardware ceilings — robot XML
-    <joint_acceleration_limit>, the limits hard RTI's controlled stops use — and holds it there; exec_paused once it
-    is at rest. Never above <joint_jerk_limit> * dt / 2 either: then stepping in one tick from EXEC's acceleration
-    (when it is no higher) to full braking, and back, keeps within the jerk ceiling. PAR6: J * dt / 2 = A at 250 Hz,
-    so it brakes at the full ceiling; a robot XML on the parser's 50 x fallback would brake at a tenth of it.
+  - pause() brakes the arm ALONG THE PLANNED PATH at the joints' stop accelerations — robot XML
+    <exec_limits><stop_acceleration> (2026-12-08; without it the hardware ceiling <joint_acceleration_limit>) — and
+    holds it there; exec_paused once it is at rest. PAR6's J1 has its own: braked at its ceiling with 0.5 kg it slid
+    7 deg past, and its drive then swung it without end. Never above <joint_jerk_limit> * dt / 2 either: then stepping
+    in one tick from EXEC's acceleration (when it is no higher) to full braking, and back, keeps within the jerk
+    ceiling. PAR6: J * dt / 2 = the ceiling at 250 Hz, so it never binds; on the parser's 50 x fallback it would.
   - resume() speeds it back up along the same path at EXEC's own acceleration (<exec_limits>) and continues from
     exactly where it stopped.
   - A STOP (exec_stop:<epoch> — the client's stop(), 2026-10-14, user: "stays in EXEC, holding") brakes the same way,
@@ -144,10 +145,11 @@ class ExecHandler:
             stop_jerk,
             resume_accel,
             jump_speed=None):
-        """stop_accel / stop_jerk: the robot XML's hardware ceilings (rad/s^2, rad/s^3 per joint) a pause or a stop
-        brakes at; resume_accel: EXEC's own acceleration (<exec_limits>), at which a resume speeds back up;
-        jump_speed: the joints' speed limits (rad/s, <joint_velocity_limit>) the continuity check at a swap measures a
-        batch's start against (None: no check — a test harness)."""
+        """stop_accel / stop_jerk: what a pause or a stop brakes at, per joint: the robot XML's stop accelerations
+        (<exec_limits><stop_acceleration>, rad/s^2) and jerk ceilings (rad/s^3); resume_accel: EXEC's own acceleration
+        (<exec_limits>), at which a resume speeds back up; jump_speed: the joints' speed limits (rad/s,
+        <joint_velocity_limit>) the continuity check at a swap measures a batch's start against (None: no check — a
+        test harness)."""
         self.joint_num = joint_num
         self._shared_data = shared_data
 
@@ -601,7 +603,7 @@ class ExecHandler:
         return self._tick_ok, self._hold(ctx)
 
     def _set_bands(self, dt):
-        """The per-tick velocity change allowed: braking at the ceiling, but never above jerk * dt / 2 (module
+        """The per-tick velocity change allowed: braking at the stop acceleration, but never above jerk * dt / 2 (module
         docstring: the one-tick step to full braking then keeps within the jerk ceiling); speeding up at EXEC's."""
         np.multiply(self._stop_jerk, 0.5 * dt, out=self._stop_band)
         np.minimum(self._stop_band, self._stop_accel, out=self._stop_band)

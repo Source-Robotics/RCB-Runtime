@@ -1449,10 +1449,11 @@ def main():
             'motor_signs':     motor_signs,
         },
         shared_data=shared_data,
-        # EXEC's controlled pause / stop (motion/exec_handler.py, 2026-10-13): brake along the planned path at the
-        # hardware ceilings (the limits hard RTI's controlled stops use), speed back up at EXEC's own acceleration.
+        # EXEC's controlled pause / stop (motion/exec_handler.py, 2026-10-13): brake along the planned path at the joints'
+        # stop accelerations (<exec_limits><stop_acceleration>, 2026-12-08; without it the hardware ceiling), speed back
+        # up at EXEC's own acceleration.
         exec_limits={
-            'stop_accel':   cfg['joint_acceleration_limit'],
+            'stop_accel':   cfg['exec_stop_acceleration_limit'],
             'stop_jerk':    cfg['joint_jerk_limit'],
             'resume_accel': cfg['exec_acceleration_limit'],
             # the continuity check at a batch swap (2026-11-19, review S9): a batch may start one tick's travel away
@@ -1601,6 +1602,8 @@ def main():
         contact_nm=cfg['contact_torque_nm'], collision_nm=cfg['collision_torque_nm'], ext_observer=ext_observer,
         # the command check (2026-10-27): the acceleration ceilings, and which commanded values the mode computed
         acc_ceiling=cfg['joint_acceleration_limit'], cmd_valid=shared_data.rti['command_valid'],
+        # a joint swinging at full current (2026-12-08): against the current limit its drive holds now
+        i_limit=shared_data.motor_config['cfg_Ilim'][:joint_num],
     )
     sound.on_q_tune = safety_monitor.mute_hold_osc     # a q tune is no buzzing joint (review C19, 2026-11-22)
     # The supervisor's hang check (review I4, 2026-11-22; supervisor/hang_check.py): rti['process_hung'] [0] how many,

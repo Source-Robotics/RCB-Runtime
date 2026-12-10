@@ -104,7 +104,10 @@ def joints_only_problem(number: int, value: float) -> str | None:
 
 # 61, the electrical offset, and 94: firmware 111 (2026-12-07; 110 ignores the write). 61 is how an assembled arm's
 # commutation angle is corrected: the drive refuses a step over 30 deg electrical, silently — hence the read-back.
-DRIVE_EDITABLE = (76, 77, 49, 50, 51, 64, 74, 75, 94, 58, 61, 90, 91, 2, 3, 4, 5, 19, 81, 37, 38, 53, 46)
+# 96 (the overcurrent error) and 101 (the speed limit in torque and PD modes), also firmware 111: writable since 2026-12-08 (the
+# user: "we should be able to change them"; tried on J6). A drive that 96 trips is in error and no longer holds its joint: on a
+# joint that carries the arm (PAR6's J2 / J3) the arm then sinks. 94 and 96 are never stored by a save; 101 is.
+DRIVE_EDITABLE = (76, 77, 49, 50, 51, 64, 74, 75, 94, 96, 101, 58, 61, 90, 91, 2, 3, 4, 5, 19, 81, 37, 38, 53, 46)
 # Writing one of these makes the MOTOR TURN BY ITSELF (43 the anti-cogging run, 52 the encoder table, 97 the whole
 # calibration, 98 the offset check: up to several motor turns). Never in DRIVE_EDITABLE: on an arm they hit something.
 NEVER_WRITTEN = frozenset({43, 52, 97, 98})

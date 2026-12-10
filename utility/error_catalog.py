@@ -156,6 +156,18 @@ CATALOG = {
                                _HARD + " Meanwhile the joint holds where it is measured, and RTI keeps running.",
                                "Send RTI.log and the support bundle to the developers. Clear errors, then enable "
                                "the robot."),
+    "JOINT_SWING": _e(1210, "Joint swinging at full current",
+                      "The joint was commanded to stand still, but it swung to and fro: its motor pushed at full current "
+                      "one way, the other way and back. A hard stop or a knock can start this, most easily with a heavy "
+                      "payload.",
+                      _HARD + " Every joint then holds at zero speed, which ends the swing.",
+                      "Check that nothing hit the arm and that the payload is declared. Clear errors, then enable the "
+                      "robot. If it comes back, move slower or lower the joint's <stop_acceleration>."),
+    "JOINT_SWING_WARNING": _e(1211, "Joint swinging at full current",
+                              "The joint was commanded to stand still, but it swung to and fro: its motor pushed at full "
+                              "current one way, the other way and back. The check runs in warn-only mode.", _WARN,
+                              "Press the E-stop if it goes on: a swing like this does not end by itself. Set the check "
+                              "to stop."),
     "ZONE_VIOLATION": _e(1301, "Safety zone violated",
                          "The tool or a tool sphere left an allowed zone or entered a forbidden zone of the active "
                          "cell. The message names the zone.",

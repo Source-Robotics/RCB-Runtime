@@ -502,6 +502,9 @@ _SAFETY_MONITOR_FALLBACK = {
     "hold_oscillation_hz":         25.0,
     "hold_oscillation_sustain_s":  1.5,
     "hold_still_dps":              0.5,
+    # A joint swinging at full current while commanded still (2026-12-08): off | warn | stop. Shipped stop (user: "never
+    # shakes like that uncontrolably"): the error's zero-speed hold is what ends the swing.
+    "joint_swing":                 "stop",
     # Collision detection (2026-10-16): the external torque estimate (momentum observer) minus the baseline taken at rest
     # before each move, against the robot XML's per-joint <contact_torque_nm> / <collision_torque_nm>; EXEC / JOG / RTI /
     # SOFT_RTI only. Shipped warn (user: warn-only first, then the normal safety stop); a PC program can switch it.

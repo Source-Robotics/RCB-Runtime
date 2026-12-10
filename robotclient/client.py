@@ -2875,8 +2875,8 @@ class RobotClient:
     def stop(self, wait: bool | None = None) -> None:
         """Stop the robot's motion and cancel every queued move.
 
-        In EXEC mode the arm brakes along its planned path at the joints'
-        acceleration limits (at most about 0.15 s from full speed) and holds
+        In EXEC mode the arm brakes along its planned path at the joints' stop
+        accelerations (on a PAR6 at most about 0.5 s from full speed) and holds
         there, still in EXEC mode. Every client's queued moves are cancelled:
         those commands fail with `STOPPED`, and the gripper's jaws stop where
         they are. The robot accepts new moves at once,
@@ -3505,7 +3505,7 @@ class RobotClient:
         """Switch to IDLE mode.
 
         From EXEC mode the arm first brakes along its planned path to rest, at the
-        joints' acceleration limits (at most about 0.15 s from full speed), then
+        joints' stop accelerations (on a PAR6 at most about 0.5 s from full speed), then
         the robot switches. A program still queued is cancelled: its commands fail
         with `ABORTED`, and the robot refuses new moves with `MOTION_ABORTED` until
         `clear_errors()`. To cancel a program and stay in EXEC mode, use `stop()`.
@@ -4127,8 +4127,8 @@ class RobotClient:
         Defaults:
             From the robot's configuration file (`robots/<robot>.xml`), read each
             time the robot software starts. PAR6's J1, for example: KPP 116.4, KPV
-            0.135, KIV 0.000208, KPIQ 1.5, KIIQ 0.1, KP 0.12, KD 0.002, Ilim
-            2400 mA, vel_lim 88000 ticks/s, vlim 20000 mV, speed_est 30 Hz,
+            0.10, KIV 0.000154, KPIQ 1.5, KIIQ 0.1, KP 0.12, KD 0.002, Ilim
+            2400 mA, vel_lim 66000 ticks/s, vlim 20000 mV, speed_est 30 Hz,
             speed_est_kind 2. A joint whose
             configuration sets no speed estimate (or no kind) keeps the drive's
             own until `speed_est` (or `speed_est_kind`) is given; a drive starts
@@ -6837,15 +6837,17 @@ class RobotClient:
         its motor model (R, L), its control loops' bandwidths, the gripper
         drive's speed estimate and its kind (a joint's are sent by the robot),
         the commutation delay, the position input filter, the integral deadband,
-        the Id setpoint, the electrical offset and how long the setpoint runs on
-        between commands (both from drive firmware 111), Rstint, the thermistor,
-        the watchdog fallback, the heartbeat, the sound limit, and the
-        anti-cogging, encoder-table and switching-zero switches
+        the Id setpoint, the electrical offset, how long the setpoint runs on
+        between commands, the overcurrent error and the speed limit in torque
+        and PD modes (these four from drive firmware 111), Rstint, the
+        thermistor, the watchdog fallback, the heartbeat, the sound limit,
+        and the anti-cogging, encoder-table and switching-zero switches
         (`get_drive_parameters()` lists their numbers).
         The value goes into the drive's working memory and is read back at once;
         it is lost at the drive's next power-off unless `save_drive_config()`
-        stores it. Only with the arm disabled. The gains, limits and joints'
-        speed estimates (and their kinds) the robot sends are set with
+        stores it (a drive never stores the setpoint's run-on time or the
+        overcurrent error). Only with the arm disabled. The gains, limits and
+        joints' speed estimates (and their kinds) the robot sends are set with
         `set_pid_gains()` and `save_drive_parameter_to_xml()` instead.
 
         Args:

@@ -5,15 +5,16 @@ switched to IDLE at speed — freedrive with gravity compensation, so the arm CO
 
 One EXEC joint move, J1 and J5 together on a straight joint-space line (J5 a fifth of J1's travel; the default profile
 keeps a multi-joint move exactly on that line), then the EVENT once J1 is half way, near its top speed:
-  pause   brake ALONG THE PATH at the joints' hardware ceilings (the robot XML's <joint_acceleration_limit>), hold,
+  pause   brake ALONG THE PATH at the joints' stop accelerations (the robot XML's <exec_limits><stop_acceleration>, or
+          without it the ceiling <joint_acceleration_limit>), hold,
           resume after --hold s from the same point at EXEC's acceleration, finish on the target
   stop    brake the same way, the rest of the move dropped (STOPPED), then HOLD there, still in EXEC (2026-10-14,
           user: as industrial arms end a stop; on 2026-10-13 a stop went to IDLE and J1 moved 0.9 deg once let go)
   idle    enter_idle_mode() mid-move: brake the same way, IDLE once the arm is at rest; what it does once let go
           (freedrive) is reported with the drive's state at that moment — not judged
 Measured from the robot's own per-tick telemetry (the `tracking` recipe): the first braking tick (J1's commanded
-deceleration past half its ceiling — the plan's own is at most EXEC's, 0.3 of it on PAR6), the commanded deceleration's
-peak (<= the ceiling: the handler bounds it exactly), the ticks and the travel to rest (vs v / A and v^2 / 2A), every
+deceleration past half its stop acceleration — at --speed 0.6 the plan's own is 0.36 of EXEC's, under that; above 0.75 it
+is not), the commanded deceleration's peak (<= the stop acceleration: the handler bounds it exactly), the ticks and the travel to rest (vs v / A and v^2 / 2A), every
 commanded point on the start -> target line, the hold (pause) and the finish on the target, (stop) no IDLE and the
 measured arm settling on the stop point, (idle) IDLE only with the arm at rest.
 
@@ -40,7 +41,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 J1, J5 = 0, 4
 DT = 0.004
 J5_RATIO = 0.2                  # J5's travel / J1's
-BRAKE_FRAC = 0.5                # J1's commanded deceleration past this x its ceiling = braking (not the plan's own)
+BRAKE_FRAC = 0.5                # J1's commanded deceleration past this x its stop acceleration = braking (not the plan's own)
 REST_DPS = 1.0                  # deg/s: at rest (measured)
 LINE_TOL_DEG = 0.003            # the telemetry's 5 decimals (0.0006 deg) on two joints, plus margin
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,7 +59,7 @@ def check(name, ok, detail=""):
 # ------------------------------------------------------------------------------------------------ the analysis
 def analyse(case, d, q0, target, a_lim):
     """d: to_arrays() of the telemetry over one case (rad, rad/s, rad/s^2); q0 / target the move's ends (rad); a_lim the
-    ceilings (rad/s^2). Returns a dict of what was measured, or {"ok": False, "why": ...}."""
+    joints' stop accelerations (rad/s^2). Returns a dict of what was measured, or {"ok": False, "why": ...}."""
     pc, p, sc, s, ac, mode = d["j_pc"], d["j_p"], d["j_sc"], d["j_s"], d["j_ac"], d["mode"]
     n = len(pc)
     if n < 10:
@@ -366,7 +367,7 @@ def main():
     sysc = xp.load_system_config(str(SYSTEM_XML), str(ROBOTS_DIR))
     cfg = xp.load_full_robot_config(str(sysc["robot_xml_path"]), grippers_dir=GRIPPERS_DIR,
                                     active_gripper=sysc["active_gripper"])
-    a_lim = np.asarray(cfg["joint_acceleration_limit"], float)
+    a_lim = np.asarray(cfg["exec_stop_acceleration_limit"], float)
     lo = np.degrees(np.asarray(cfg["software_joint_limit_negative"], float))
     hi = np.degrees(np.asarray(cfg["software_joint_limit_positive"], float))
     robot = RobotClient(sync=False)
@@ -395,7 +396,7 @@ def main():
     robot.set_recipe("tracking")
     stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
     print(f"73: J1 {q0_deg[J1]:.1f} -> {target_deg[J1]:.1f} deg, J5 {q0_deg[J5]:.1f} -> {target_deg[J5]:.1f} deg at "
-          f"speed {args.speed}; ceilings J1 {a_lim[J1]:.1f}, J5 {a_lim[J5]:.1f} rad/s^2")
+          f"speed {args.speed}; stop accelerations J1 {a_lim[J1]:.1f}, J5 {a_lim[J5]:.1f} rad/s^2")
     try:
         if st.get("mode") != "EXEC":
             robot.enter_exec_mode(wait=True)

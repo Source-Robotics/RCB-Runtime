@@ -59,10 +59,10 @@
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.28</kt> <!-- Torque constant in Nm/A -->
             <Ilim>2400</Ilim>  <!-- 2026-10-09: was 1800 (user's new tune) --> <!-- Current limit in mA -->
-            <voltage_limit>20000</voltage_limit>  <!-- 2026-12-02: was 6000. On the arm (no payload): full speed 266 deg/s with 12.7 V at the peak; 6 V capped it at ~150 deg/s --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
-            <Velocity_limit>88000</Velocity_limit>  <!-- 2026-10-09: was 80000 (user's new tune) --> <!-- (Motor) Velocity limit in ticks/s -->
-            <joint_velocity_limit>4.8</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
-            <joint_acceleration_limit>32.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. **LIBERAL TEST VALUE 2026-08-06 — was 9.6.** Raised from the velocity/0.5s convention to velocity/0.15s (~3.3x) to open up headroom for finding the real numbers; the physically correct value is (available torque / effective inertia), is pose-dependent, and is still NOT MEASURED. SHARED FIELD: command_executor.py (every EXEC move) and robotics/jog.py (every jog) read this too, so raising it made those ~3.3x punchier as well — it is not RTI-only. Revert with robots/PAR6.xml.conservative-backup. -->
+            <voltage_limit>20000</voltage_limit>  <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 20000 again; 180 deg/s takes ~9 V. 22000 from 2026-12-05 for the exploration (J1's 309 deg/s run peaked at 86 % of 20 V). 2026-12-02: was 6000. On the arm (no payload): full speed 266 deg/s with 12.7 V at the peak; 6 V capped it at ~150 deg/s --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <Velocity_limit>66000</Velocity_limit>  <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 25 % above joint_velocity_limit (180 deg/s = 52 429 ticks/s): room for the position loop to catch up at full speed, and the drive's own last cap (it clips the speed asked for in speed and position mode; no error). Was 132000 (the 12-05 exploration), 88000 (2026-10-09), 80000 --> <!-- (Motor) Velocity limit in ticks/s -->
+            <joint_velocity_limit>3.1416</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 180 deg/s, the top speed confirmed with 0.5 kg; EXEC and RTI the same, the jog's 100 %. Was 7.19 (the 12-05 exploration), 4.8 (80k motor ticks/s) -->
+            <joint_acceleration_limit>10.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2: the ceiling of EXEC (moves and Stop), RTI and the jog. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 10 = J1's Stop braking (<exec_limits><stop_acceleration>; its moves 8), confirmed with 0.5 kg. Was 32.0 (a LIBERAL TEST VALUE from 2026-08-06, raised to explore RTI), 9.6 before. -->
             <joint_jerk_limit>16000.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. **LIBERAL TEST VALUE 2026-08-06 — was 480.0.** Raised from 50x acceleration to 500x. READ THIS: jerk only binds while it is below acceleration_limit/dt, which is 8000.0 rad/s^3 here at 250 Hz — 16000.0 is ABOVE that, so THE JERK LIMIT NO LONGER BINDS AT ALL and acceleration can step to full scale in a single 4 ms tick. That is deliberate: jerk was the sole cause of the RTI tracking lag (0.5-3 deg on smooth streams). It also means jerk limiting is effectively OFF, so gearbox-friendly torque ramping is no longer enforced here. Read by RTI and by EXEC's controlled pause / stop (its braking jerk, RTI.py exec_limits stop_jerk); nothing else in EXEC or JOG reads it. Revert with robots/PAR6.xml.conservative-backup. -->
             <torque_rate_limit>364.0</torque_rate_limit> <!-- (Joint) Max rate of change of commanded torque in Nm/s. **LIBERAL TEST VALUE 2026-08-06 — was 36.4.** Raised 10x (11.5x -> 115x peak joint torque). Still far below the electrical ceiling (V/L * kt * gear ~ 3500 Nm/s here), so this remains a motion-smoothness limit rather than a driver limit. RTI-only field. Revert with robots/PAR6.xml.conservative-backup. -->
 
@@ -80,36 +80,37 @@
                  Omit a block, or any field in it, and that mode falls back to the ceiling —
                  so a robot XML written before this still loads and behaves as it always did.
             ============================================================ -->
-            <!-- Queued motion (command_executor / trajectory planner). PRE-LIBERAL
-                 VALUES: acceleration is velocity/0.5s, exactly what EXEC used before
-                 2026-08-06, so pick-and-place behaves as it always has while RTI is tuned.
-                 velocity + acceleration only — the planner reads nothing else. -->
+            <!-- Queued motion (command_executor / trajectory planner, RTI's ExecHandler). The limits confirmed with
+                 0.5 kg (2026-12-08 / 12-10, TODO/top_speed_accel_plan.md): velocity, acceleration and jerk (the jerk
+                 binds with profile='ruckig' only); stop_acceleration = how hard a Stop / a Pause brakes the joint
+                 (never softer than its moves: the loader raises it). Until 2026-12-08: acceleration = velocity/0.5s. -->
             <exec_limits>
-                <velocity>4.8</velocity>
-                <acceleration>9.6</acceleration>
-                <jerk>28.8</jerk> <!-- Jerk in rad/s^3. Was DERIVED in code as RUCKIG_JERK_FACTOR(3.0) x the
-                     acceleration limit (motion/planner_pipeline.py) — a limit computed from
-                     another limit in consumer code, the exact pattern CLAUDE.md forbids and
-                     the same shape as the old MAX_VEL/ACCEL_TIME bug. Stated here instead.
-                     This value IS 3.0 x the exec acceleration above, so the switch was
-                     behaviour-neutral; it is now a number you can edit rather than one you
-                     have to recompute. Only profile='ruckig' bounds jerk at all — trapezoid
-                     and toppra STEP acceleration, quintic/s_curve have a fixed shape. -->
+                <velocity>3.1416</velocity> <!-- 2026-12-08, the user: 180 deg/s with 0.5 kg (was 4.8) -->
+                <acceleration>8</acceleration> <!-- 2026-12-08, the user, with 0.5 kg (was 9.6) -->
+                <stop_acceleration>10</stop_acceleration> <!-- rad/s^2: how hard a Stop / a Pause brakes J1 (2026-12-08). With 0.5 kg J1 can
+                     brake ~20: at 32 (its ceiling then) it slid 7 deg past and its drive then swung it without end. From 180 deg/s:
+                     0.31 s, 28 deg. Errors and the E-stop stay instant. -->
+                <jerk>32</jerk> <!-- Jerk in rad/s^3. 2026-12-08, the user, with 0.5 kg (was 28.8 = 3 x the old 9.6).
+                     Stated here, never derived in code (it once was RUCKIG_JERK_FACTOR 3.0 x the acceleration in
+                     motion/planner_pipeline.py: a limit computed from another limit in consumer code, the pattern
+                     CLAUDE.md forbids). Only profile='ruckig' bounds jerk at all — trapezoid and toppra STEP
+                     acceleration, quintic/s_curve have a fixed shape. -->
             </exec_limits>
-            <!-- Streamed external control (RTI / UDP). Currently the full ceiling:
-                 RTI is the mode being tuned, and its limiter is what the liberal values were
-                 raised for. Lower these rather than the ceiling if RTI alone needs softening. -->
+            <!-- Streamed external control (RTI / SOFT_RTI). 2026-12-10 (the user, stage 4): speed and acceleration =
+                 the ceiling (= EXEC's top speed; the acceleration = the Stop's braking, the most the joint is asked
+                 for). The jerk stays the liberal ceiling: it shapes RTI's limiter (a lower one lags a smooth stream);
+                 it is not a test result. Lower these rather than the ceiling if RTI alone needs softening. -->
             <rti_limits>
-                <velocity>4.8</velocity>
-                <acceleration>32.0</acceleration>
+                <velocity>3.1416</velocity> <!-- 2026-12-10: was 4.8 -->
+                <acceleration>10.0</acceleration> <!-- 2026-12-10: was 32.0 -->
                 <jerk>16000.0</jerk>
                 <torque_rate>364.0</torque_rate>
             </rti_limits>
             <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
             <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 5, KPV 0.015, KIV 0.0015, KIIQ 0.9, KPIQ 7 -->
             <KPP>116.4</KPP> <!-- 2026-12-04: was 88. With the faster speed loop below: position steps stay well damped up to KPP 177; in motion 116 tracks ~25 % better than 88 (rms 0.005 deg at 30 / 50 %); 154 a little better again but more current noise and more 250 Hz current at speed (TODO/loop_tuning_reevaluation_2026-12-02.md) -->
-            <KPV>0.135</KPV> <!-- 2026-12-04: was 0.078. The 30 Hz estimate below lifts J1's edge from 0.119 to 0.207 (5 % and 25 %; quiet to 0.207 stretched out): 0.135 = 0.65 x. Tracking ~40 % better, at the stretched pose settled at once (was 0.4-0.7 s); at 75-90 % ~3-4 x the 250 Hz setpoint current (98-124 mA) -->
-            <KIV>0.000208</KIV> <!-- 2026-12-04: was 0.00012; raised with KPV (the corner kept) -->
+            <KPV>0.10</KPV> <!-- 2026-12-08: was 0.135; with 0.5 kg at 200 deg/s the speed loop fed J1's ~315 Hz ringing: 252 -> 84 mA. Not final: J1's swing after a hard stop (TODO/top_speed_accel_plan.md) --> <!-- 2026-12-04: was 0.078. The 30 Hz estimate below lifts J1's edge from 0.119 to 0.207 (5 % and 25 %; quiet to 0.207 stretched out): 0.135 = 0.65 x. Tracking ~40 % better, at the stretched pose settled at once (was 0.4-0.7 s); at 75-90 % ~3-4 x the 250 Hz setpoint current (98-124 mA) -->
+            <KIV>0.000154</KIV> <!-- 2026-12-08: was 0.000208 (lowered with KPV) --> <!-- 2026-12-04: was 0.00012; raised with KPV (the corner kept) -->
             <!-- 2026-12-04: the current loop KEPT at 76 Hz (the user). A faster one lowers J1's edge (60 Hz estimate: 76 Hz 1.52 x, 100 Hz 1.15 x, 120 Hz at the edge, 150+ Hz oscillates) and gives no faster response: J1's speed loop is set by the arm's inertia on the belt -->
             <KIIQ>0.1</KIIQ> <!-- Ki value for Current loop of cascade PID controller -->
             <KPIQ>1.5</KPIQ> <!-- Kp value for Current loop of cascade PID controller -->
@@ -170,34 +171,35 @@
             <kt>0.31</kt>
             <Ilim>2800</Ilim>  <!-- 2026-10-09: was 2500 (user's new tune) --> <!-- Current limit in mA -->
             <voltage_limit>22000</voltage_limit>  <!-- 2026-12-02: was 6000. On the arm (no payload): 50 % and 75 % of its speed limit clean, never at the limit (9.9 V at the peak); a full-speed run is still to do --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
-            <Velocity_limit>80000</Velocity_limit>
-            <joint_velocity_limit>1.2</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-11-19 (review K3, user): was 1.5 — the drive's Velocity_limit 80000 ticks/s caps J2 at 1.23 rad/s (14-bit, 25:1), so above ~82 % it fell behind; this is what J2 always really reached -->
-            <joint_acceleration_limit>10.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 3.0. See joint 0. Shared with EXEC and JOG. -->
+            <Velocity_limit>128000</Velocity_limit> <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): ~25 % above joint_velocity_limit (90 deg/s = 102 413 ticks/s); see joint 0. Was 132000 (the 12-05 exploration), 80000 -->
+            <joint_velocity_limit>1.571</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-12-10 (the user, stage 4): 90 deg/s, confirmed with 0.5 kg; see joint 0. Was 1.84 (the 12-05 exploration), 1.2 (78k motor ticks/s). 2026-11-19 (review K3, user): was 1.5 — the drive's Velocity_limit 80000 ticks/s caps J2 at 1.23 rad/s (14-bit, 25:1), so above ~82 % it fell behind; this is what J2 always really reached -->
+            <joint_acceleration_limit>6.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2; see joint 0. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 6 = its moves and its Stop, confirmed with 0.5 kg. Was 10.0 (a LIBERAL TEST VALUE from 2026-08-06), 3.0 before. -->
             <joint_jerk_limit>5000.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. LIBERAL TEST VALUE 2026-08-06 — was 150.0. 500x accel; above accel/dt (2500.0) so it does not bind at 250 Hz. See joint 0. -->
             <torque_rate_limit>2005.0</torque_rate_limit> <!-- (Joint) Max commanded-torque slew in Nm/s. LIBERAL TEST VALUE 2026-08-06 — was 200.5. 10x. See joint 0. -->
 
-            <!-- Queued motion — pre-liberal; see joint 0. -->
+            <!-- Queued motion — see joint 0. -->
             <exec_limits>
-                <velocity>1.2</velocity> <!-- 2026-11-19: was 1.5 (K3, see joint_velocity_limit) -->
-                <acceleration>3.0</acceleration>
-                <jerk>9.0</jerk> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <velocity>1.571</velocity> <!-- 2026-12-08, the user: 90 deg/s with 0.5 kg (was 1.2) --> <!-- 2026-11-19: was 1.5 (K3, see joint_velocity_limit) -->
+                <acceleration>6</acceleration> <!-- 2026-12-08, the user, with 0.5 kg (was 3.0) -->
+                <jerk>40</jerk> <!-- 2026-12-08, the user, with 0.5 kg (was 9.0) --> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <stop_acceleration>6</stop_acceleration> <!-- 2026-12-10 (the user): a Stop / a Pause brakes as hard as J2's moves (see joint 0); not yet tested as a Stop. From 90 deg/s: 0.26 s, 12 deg. Was the ceiling, 10 -->
             </exec_limits>
-            <!-- Streamed external control — full ceiling; see joint 0. -->
+            <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
-                <velocity>1.2</velocity> <!-- 2026-11-19: was 1.5 (K3, see joint_velocity_limit) -->
-                <acceleration>10.0</acceleration>
+                <velocity>1.571</velocity> <!-- 2026-12-10: was 1.2 (2026-11-19: was 1.5, K3) -->
+                <acceleration>6.0</acceleration> <!-- 2026-12-10: was 10.0 -->
                 <jerk>5000.0</jerk>
                 <torque_rate>2005.0</torque_rate>
             </rti_limits>
             <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
             <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 3, KPV 0.01, KIV 0.001, KIIQ 0.5, KPIQ 2 -->
             <KPP>100</KPP> <!-- 2026-12-05: kept. Position steps stay within 4 % overshoot up to KPP 200, but 130 / 150 / 200 add current noise in motion (+25 / 40 / 90 % at 50 %) and track no better (TODO/loop_tuning_reevaluation_2026-12-02.md) -->
-            <KPV>0.025</KPV> <!-- 2026-12-05: kept. With the 150 Hz current loop and the 40 Hz estimate below, J2's edge in motion is at 0.050 at standby (0.5 x) and 0.058 at other poses; 0.030 / 0.035 tracked no better and added current noise -->
-            <KIV>0.00066</KIV> <!-- 2026-12-05: was 0.00044. A stronger integral DAMPS J2's speed steps: raw overshoot 7-12 % median, 13-16 % max at 5 % / 25 % of its speed (0.00044: 10-19 / 22-29 %; 0.00022: 28-31 / 39-65 %; 0.00088 / 0.0011: the up steps overshoot again); it stops moves closer and runs 75 / 90 % of its speed limit as 0.00044 -->
+            <KPV>0.018</KPV> <!-- 2026-12-08: was 0.025; with 0.5 kg stretched out it fed a ~260 Hz resonance (the motor's ripple meets it at ~19 deg/s, lifting): 107-120 mA -> 58 --> <!-- 2026-12-05: kept. With the 150 Hz current loop and the 40 Hz estimate below, J2's edge in motion is at 0.050 at standby (0.5 x) and 0.058 at other poses; 0.030 / 0.035 tracked no better and added current noise -->
+            <KIV>0.00048</KIV> <!-- 2026-12-08: was 0.00066 (lowered with KPV) --> <!-- 2026-12-05: was 0.00044. A stronger integral DAMPS J2's speed steps: raw overshoot 7-12 % median, 13-16 % max at 5 % / 25 % of its speed (0.00044: 10-19 / 22-29 %; 0.00022: 28-31 / 39-65 %; 0.00088 / 0.0011: the up steps overshoot again); it stops moves closer and runs 75 / 90 % of its speed limit as 0.00044 -->
             <!-- 2026-12-05: the current loop at 150 Hz (was KPIQ 1.45 / KIIQ 0.12 = 74 Hz; the user's choice; J3's motor and gains). Against 74 Hz: the speed loop rises 3-5 x faster (1-5 ms at 25 %); the same tracking; ~1.5 x the current noise in moves and ~1.7 x the 250 Hz current at speed; the edge on the 60 Hz estimate 3.06 x -> 2.31 x KPV 0.025 (100 Hz 2.66 x, 200 Hz 2.01 x) -->
-            <KIIQ>0.24127</KIIQ>
-            <KPIQ>2.94979</KPIQ>
-            <speed_estimate_hz>40</speed_estimate_hz> <!-- 2026-12-05: was 60. With the 150 Hz current loop: the guard's buzz at KPV 0.058 becomes a soft ring, ~20 % less current noise in moves and ~10 % less 250 Hz current at speed; the same tracking. 30: one more step of margin but less damped speed steps -->
+            <KIIQ>0.32169</KIIQ> <!-- 2026-12-08: was 0.24127 (current loop 150 -> 200 Hz) -->
+            <KPIQ>3.93305</KPIQ> <!-- 2026-12-08: was 2.94979 (current loop 150 -> 200 Hz): the lowering wobble at 100 deg/s 9.8 -> 3.2 deg/s -->
+            <speed_estimate_hz>100</speed_estimate_hz> <!-- 2026-12-08: was 40 (a 44-56 Hz wobble at 80-100 deg/s with the weight) --> <!-- 2026-12-05: was 60. With the 150 Hz current loop: the guard's buzz at KPV 0.058 becomes a soft ring, ~20 % less current noise in moves and ~10 % less 250 Hz current at speed; the same tracking. 30: one more step of margin but less damped speed steps -->
             <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly -->
             <KP>0.12</KP> 
             <KD>0.002</KD> 
@@ -249,34 +251,35 @@
             <kt>0.3</kt>
             <Ilim>2800</Ilim>  <!-- 2026-10-09: was 2500 (user's new tune) -->
             <voltage_limit>22000</voltage_limit>  <!-- 2026-12-02: was 6000. On the arm (no payload): full speed 95 deg/s with 10.6 V at the peak; 6 V could not lift it at 50 % --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
-            <Velocity_limit>80000</Velocity_limit>
-            <joint_velocity_limit>1.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
-            <joint_acceleration_limit>11.3</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 3.4. See joint 0. Shared with EXEC and JOG. -->
+            <Velocity_limit>103000</Velocity_limit> <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): ~25 % above joint_velocity_limit (100 deg/s = 82 360 ticks/s); see joint 0. Was 132000 (the 12-05 exploration), 80000 -->
+            <joint_velocity_limit>1.745</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-12-10 (the user, stage 4): 100 deg/s, confirmed with 0.5 kg; see joint 0. Was 2.54 (the 12-05 exploration), 1.7 (80k motor ticks/s) -->
+            <joint_acceleration_limit>8.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2; see joint 0. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 8 = its moves and its Stop, confirmed with 0.5 kg. Was 11.3 (a LIBERAL TEST VALUE from 2026-08-06), 3.4 before. -->
             <joint_jerk_limit>5650.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. LIBERAL TEST VALUE 2026-08-06 — was 170.0. 500x accel; above accel/dt (2825.0) so it does not bind at 250 Hz. See joint 0. -->
             <torque_rate_limit>1483.0</torque_rate_limit> <!-- (Joint) Max commanded-torque slew in Nm/s. LIBERAL TEST VALUE 2026-08-06 — was 148.3. 10x. See joint 0. -->
 
-            <!-- Queued motion — pre-liberal; see joint 0. -->
+            <!-- Queued motion — see joint 0. -->
             <exec_limits>
-                <velocity>1.7</velocity>
-                <acceleration>3.4</acceleration>
-                <jerk>10.2</jerk> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <velocity>1.745</velocity> <!-- 2026-12-08, the user: 100 deg/s with 0.5 kg (was 1.7) -->
+                <acceleration>8</acceleration> <!-- 2026-12-08, the user, with 0.5 kg (was 3.4) -->
+                <jerk>60</jerk> <!-- 2026-12-08, with 0.5 kg (was 10.2) --> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <stop_acceleration>8</stop_acceleration> <!-- 2026-12-10 (the user): a Stop / a Pause brakes as hard as J3's moves (see joint 0); not yet tested as a Stop. From 100 deg/s: 0.22 s, 11 deg. Was the ceiling, 11.3 -->
             </exec_limits>
-            <!-- Streamed external control — full ceiling; see joint 0. -->
+            <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
-                <velocity>1.7</velocity>
-                <acceleration>11.3</acceleration>
+                <velocity>1.745</velocity> <!-- 2026-12-10: was 1.7 -->
+                <acceleration>8.0</acceleration> <!-- 2026-12-10: was 11.3 -->
                 <jerk>5650.0</jerk>
                 <torque_rate>1483.0</torque_rate>
             </rti_limits>
             <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
             <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 5, KPV 0.015, KIV 0.0015, KIIQ 0.9, KPIQ 7 -->
             <KPP>113</KPP> <!-- 2026-12-04: kept. Position steps stay within 10 % overshoot up to KPP 200, but 150 / 200 add current noise in motion and 200 doubled the peak error of a 50 % move (TODO/loop_tuning_reevaluation_2026-12-02.md) -->
-            <KPV>0.025</KPV> <!-- 2026-12-04: kept. With the 150 Hz current loop and the 40 Hz estimate below, J3's edge in motion is at 0.050 (0.5 x); 0.028-0.030 tracked no better and overshot more in slow speed steps -->
-            <KIV>0.00044</KIV> <!-- 2026-12-04: kept (0.00022 / 0.00066 were no better in the speed steps; J3 carries gravity) -->
+            <KPV>0.020</KPV> <!-- 2026-12-08: was 0.025; with 0.5 kg at 100 deg/s (200 Hz current loops, the 140 Hz estimate): KPV 0.035 buzzes near 250 Hz, less brings back ~80 Hz shaking in lowering --> <!-- 2026-12-04: kept. With the 150 Hz current loop and the 40 Hz estimate below, J3's edge in motion is at 0.050 (0.5 x); 0.028-0.030 tracked no better and overshot more in slow speed steps -->
+            <KIV>0.00035</KIV> <!-- 2026-12-08: was 0.00044 (lowered with KPV) --> <!-- 2026-12-04: kept (0.00022 / 0.00066 were no better in the speed steps; J3 carries gravity) -->
             <!-- 2026-12-04: the current loop at 150 Hz (was KPIQ 1.45 / KIIQ 0.12 = 74 Hz; the user's choice). A faster current loop lowers J3's edge in motion (on the 60 Hz estimate: 74 Hz 2.31 x, 100 Hz 2.01 x, 150 Hz 1.75 x KPV 0.025); 200 Hz ran as well as 150 for ~20 % more current noise, 250 Hz was worse in motion -->
-            <KIIQ>0.24127</KIIQ>
-            <KPIQ>2.94979</KPIQ>
-            <speed_estimate_hz>40</speed_estimate_hz> <!-- 2026-12-04: was 60. With the 150 Hz current loop: the edge 1.75 x -> 2.01 x, ~10 % less 250 Hz current and ~25 % less speed ripple at speed, calmer slow speed steps, the same tracking. 30: slow speed steps worse; the plain PLL at 100 Hz: the motion guard stopped a 75 % jog (a buzz while braking) -->
+            <KIIQ>0.32169</KIIQ> <!-- 2026-12-08: was 0.24127 (current loop 150 -> 200 Hz) -->
+            <KPIQ>3.93305</KPIQ> <!-- 2026-12-08: was 2.94979 (current loop 150 -> 200 Hz): J3's ~80 Hz shaking in lowering -->
+            <speed_estimate_hz>140</speed_estimate_hz> <!-- 2026-12-08: was 40; a faster estimate damps J3's ~80 Hz shaking in lowering at speed --> <!-- 2026-12-04: was 60. With the 150 Hz current loop: the edge 1.75 x -> 2.01 x, ~10 % less 250 Hz current and ~25 % less speed ripple at speed, calmer slow speed steps, the same tracking. 30: slow speed steps worse; the plain PLL at 100 Hz: the motion guard stopped a 75 % jog (a buzz while braking) -->
             <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly -->
             <KP>0.12</KP>
             <KD>0.002</KD>
@@ -327,24 +330,25 @@
             <name>joint4</name>
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.183</kt>
-            <Ilim>2100</Ilim> 
+            <Ilim>2500</Ilim> <!-- 2026-12-08 (the user; final 2026-12-10): was 2100. With 0.5 kg J4 ran out of current in its worst pose (TODO/top_speed_accel_plan.md) -->
             <voltage_limit>20000</voltage_limit>  <!-- 2026-12-02: 6000 -> 20000 with KIV 0.00015 (below): J4's position-mode jog at 75 % and 97 % of its speed limit clean at 20 V (TODO/loop_tuning_reevaluation_2026-12-02.md) --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
-            <Velocity_limit>80000</Velocity_limit>
-            <joint_velocity_limit>7.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
-            <joint_acceleration_limit>51.3</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 15.4. See joint 0. Shared with EXEC and JOG. -->
+            <Velocity_limit>100000</Velocity_limit> <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): ~25 % above joint_velocity_limit (441 deg/s = 80 314 ticks/s); see joint 0. Was 187000 (the 12-05 exploration), 80000 -->
+            <joint_velocity_limit>7.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-12-10 (the user, stage 4): 441 deg/s, confirmed with 0.5 kg; see joint 0. Was 16.3 (the 12-05 exploration), 7.7 with the drive's cap at it (100 % clipped) -->
+            <joint_acceleration_limit>20.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2; see joint 0. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 20 = its moves and its Stop, confirmed with 0.5 kg. Was 51.3 (a LIBERAL TEST VALUE from 2026-08-06), 15.4 before. -->
             <joint_jerk_limit>25650.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. LIBERAL TEST VALUE 2026-08-06 — was 770.0. 500x accel; above accel/dt (12825.0) so it does not bind at 250 Hz. See joint 0. -->
             <torque_rate_limit>173.0</torque_rate_limit> <!-- (Joint) Max commanded-torque slew in Nm/s. LIBERAL TEST VALUE 2026-08-06 — was 17.3. 10x. See joint 0. -->
 
-            <!-- Queued motion — pre-liberal; see joint 0. -->
+            <!-- Queued motion — see joint 0. -->
             <exec_limits>
                 <velocity>7.7</velocity>
-                <acceleration>15.4</acceleration>
-                <jerk>46.2</jerk> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <acceleration>20.0</acceleration> <!-- 2026-12-08, the user's choice: was 15.4. With 0.5 kg at J5 -40, up from level: 10 to 30 tested, at 20 the current peaks at 74 % of 2500 mA; at J5 -75 (the most gravity) 15.4 ran out of current (TODO/top_speed_accel_plan.md) -->
+                <jerk>200.0</jerk> <!-- 2026-12-08, the user's choice: was 46.2. 200 and 400 tested with 0.5 kg at 20 rad/s^2 --> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <stop_acceleration>20</stop_acceleration> <!-- 2026-12-10 (the user): a Stop / a Pause brakes as hard as J4's moves (see joint 0); not yet tested as a Stop. From 441 deg/s: 0.39 s, 85 deg. Was the ceiling, 51.3 (never tried with the weight) -->
             </exec_limits>
-            <!-- Streamed external control — full ceiling; see joint 0. -->
+            <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
                 <velocity>7.7</velocity>
-                <acceleration>51.3</acceleration>
+                <acceleration>20.0</acceleration> <!-- 2026-12-10: was 51.3 -->
                 <jerk>25650.0</jerk>
                 <torque_rate>173.0</torque_rate>
             </rti_limits>
@@ -357,8 +361,8 @@
             <!-- 2026-12-03: the current loop at 150 Hz (from J4's R 1.1 ohm / L 2.6 mH, as J5's; was KPIQ 1.2 / KIIQ 0.1 = 71 Hz). Against 71 Hz with the same speed gains: the speed steps overshoot less (5 % speed 2 vs 11 %, 25 % 7 vs 17 %), position steps and the settle at rest the same; the slow-speed edge KPV 0.122 -> 0.080 (KPV 0.04 = 0.5 x), the 250-300 Hz current at 75 % ~3 x (up to 67 mA, steady, no growth with KPV x 1.15) -->
             <KIIQ>0.16588</KIIQ>
             <KPIQ>2.5343</KPIQ>
-            <speed_estimate_hz>60</speed_estimate_hz> <!-- the drive's default; 40 went with the 500 Hz loop (above) -->
-            <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly -->
+            <speed_estimate_hz>100</speed_estimate_hz> <!-- 2026-12-08: was 60 on the direct PLL: with 0.5 kg J4 buzzed at 261 Hz (its rotor mode, in the speed loop: the drive's own 1250 Hz record), J4 > +48 deg lifting from 34 deg/s; with the plain PLL at 100 Hz, as J5's, 169 -> 3 mA rms and clean to 295 deg/s (TODO/top_speed_accel_plan.md) -->
+            <speed_estimate_kind>1</speed_estimate_kind> <!-- 2026-12-08: the plain PLL, was the direct one (2): see above -->
             <KP>0.12</KP>
             <KD>0.002</KD>
             <!-- Limits: see J1 (2026-11-29). Before: hard -154.81 / 151.38, soft -149.81 / 146.38 deg. -->
@@ -406,37 +410,38 @@
             <name>joint5</name>
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.183</kt>
-            <Ilim>2100</Ilim> 
+            <Ilim>2500</Ilim> <!-- 2026-12-08 (the user; final 2026-12-10): was 2100, raised with J4's; J5's lifts with 0.5 kg at 15 rad/s^2 took up to 93 % of it (TODO/top_speed_accel_plan.md) -->
             <voltage_limit>20000</voltage_limit>  <!-- 2026-12-03: 6000 -> 20000 with the gains below: J5's position-mode jog at 60 / 75 / 90 % of its speed limit clean at 20 V (TODO/loop_tuning_reevaluation_2026-12-02.md) --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
-            <Velocity_limit>80000</Velocity_limit>
-            <joint_velocity_limit>7.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
-            <joint_acceleration_limit>51.3</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 15.4. See joint 0. Shared with EXEC and JOG. -->
+            <Velocity_limit>100000</Velocity_limit> <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): ~25 % above joint_velocity_limit (441 deg/s = 80 314 ticks/s); see joint 0. Was 187000 (the 12-05 exploration), 80000 -->
+            <joint_velocity_limit>7.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-12-10 (the user, stage 4): 441 deg/s, confirmed with 0.5 kg; see joint 0. Was 16.3 (the 12-05 exploration), 7.7 with the drive's cap at it (100 % clipped) -->
+            <joint_acceleration_limit>15.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2; see joint 0. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 15 = its moves and its Stop, confirmed with 0.5 kg. Was 51.3 (a LIBERAL TEST VALUE from 2026-08-06), 15.4 before. -->
             <joint_jerk_limit>25650.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. LIBERAL TEST VALUE 2026-08-06 — was 770.0. 500x accel; above accel/dt (12825.0) so it does not bind at 250 Hz. See joint 0. -->
             <torque_rate_limit>173.0</torque_rate_limit> <!-- (Joint) Max commanded-torque slew in Nm/s. LIBERAL TEST VALUE 2026-08-06 — was 17.3. 10x. See joint 0. -->
 
-            <!-- Queued motion — pre-liberal; see joint 0. -->
+            <!-- Queued motion — see joint 0. -->
             <exec_limits>
                 <velocity>7.7</velocity>
-                <acceleration>15.4</acceleration>
-                <jerk>46.2</jerk> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <acceleration>15.0</acceleration> <!-- 2026-12-08, the user's choice: was 15.4. With 0.5 kg, lifting from J5 17 (the most gravity): 10 and 15 passed (84 / 93 % of the current), 20 ran out of current -->
+                <jerk>150.0</jerk> <!-- 2026-12-08, the user's choice: was 46.2. Tested with 0.5 kg at 15 rad/s^2 --> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <stop_acceleration>15</stop_acceleration> <!-- 2026-12-10 (the user): a Stop / a Pause brakes as hard as J5's moves (see joint 0); not yet tested as a Stop. From 441 deg/s: 0.51 s, 113 deg. Was the ceiling, 51.3 (never tried with the weight) -->
             </exec_limits>
-            <!-- Streamed external control — full ceiling; see joint 0. -->
+            <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
                 <velocity>7.7</velocity>
-                <acceleration>51.3</acceleration>
+                <acceleration>15.0</acceleration> <!-- 2026-12-10: was 51.3 -->
                 <jerk>25650.0</jerk>
                 <torque_rate>173.0</torque_rate>
             </rti_limits>
             <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
             <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 5, KPV 0.015, KIV 0.0005, KIIQ 1, KPIQ 7 -->
-            <KPP>59</KPP> <!-- 2026-12-03: was 94. With the slower speed loop (KPV 0.028) 94 overshoots ~18 % on 0.5 deg steps; 59: 10 % (47: 6 %; tools/loop_steps.py position sweep). 59 for the settle at rest: an up move ends ~0.03 deg short (the gravity-model error + friction, left to the slow speed integral) and is within 2 ticks in 0.37-0.52 s (47: 0.67 s; the old 94 / 0.04 / 0.0005: at once). Kept with the plain PLL + KPV 0.04 (2026-12-03, 2nd): 2 % on 0.5 deg steps (47: 1 %, 73: 3 %), settled at once -->
-            <KPV>0.04</KPV> <!-- 2026-12-03 (2nd): 0.04 again, WITH the plain PLL at 100 Hz (below). The first 2026-12-03 tune was 0.028 on the direct PLL: at 0.04 a 75 % jog (331 deg/s) buzzed at ~300 Hz (the rotor mode, ~272 Hz) and the motion guard stopped it (edge in motion ~0.035-0.04, 0.046 at slow speed with the 150 Hz current loop below). The plain PLL keeps the speed loop off that mode: no edge up to 0.0745 at slow speed -->
-            <KIV>0.00015</KIV> <!-- 2026-12-03: was 0.0005 (integral corner 12 Hz): the speed loop's damping fell at speed, as on J4. 0.00015 keeps the corner at 3.7 Hz with KPV 0.04 (0.000105 with the first tune's 0.028) -->
+            <KPP>35</KPP> <!-- 2026-12-08: was 59. J5's gains with 0.5 kg (KPP 35, KPV 0.05, KIV 0.00008, the estimate at 50 Hz): on the old ones it buzzed at ~190 Hz with the weight. Not tuned without it yet (TODO/top_speed_accel_plan.md) --> <!-- 2026-12-03: was 94. With the slower speed loop (KPV 0.028) 94 overshoots ~18 % on 0.5 deg steps; 59: 10 % (47: 6 %; tools/loop_steps.py position sweep). 59 for the settle at rest: an up move ends ~0.03 deg short (the gravity-model error + friction, left to the slow speed integral) and is within 2 ticks in 0.37-0.52 s (47: 0.67 s; the old 94 / 0.04 / 0.0005: at once). Kept with the plain PLL + KPV 0.04 (2026-12-03, 2nd): 2 % on 0.5 deg steps (47: 1 %, 73: 3 %), settled at once -->
+            <KPV>0.05</KPV> <!-- 2026-12-08: was 0.04 (see KPP) --> <!-- 2026-12-03 (2nd): 0.04 again, WITH the plain PLL at 100 Hz (below). The first 2026-12-03 tune was 0.028 on the direct PLL: at 0.04 a 75 % jog (331 deg/s) buzzed at ~300 Hz (the rotor mode, ~272 Hz) and the motion guard stopped it (edge in motion ~0.035-0.04, 0.046 at slow speed with the 150 Hz current loop below). The plain PLL keeps the speed loop off that mode: no edge up to 0.0745 at slow speed -->
+            <KIV>0.00008</KIV> <!-- 2026-12-08: was 0.00015 (see KPP) --> <!-- 2026-12-03: was 0.0005 (integral corner 12 Hz): the speed loop's damping fell at speed, as on J4. 0.00015 keeps the corner at 3.7 Hz with KPV 0.04 (0.000105 with the first tune's 0.028) -->
             <!-- 2026-12-01: TRIED the current loop at 500 Hz (KIIQ 0.55292, KPIQ 8.44772, from Grey Carbon's stored R and L) with a 40 Hz speed estimate: 12-21 % better tracking in short moves, but in the speed tests (jogs at 110-154 deg/s) the speed OSCILLATED ~5 Hz and the guard stopped J4 from 132 deg/s and J5 at 110 deg/s; this tune wobbles less (TODO/gains_tuning_plan.md T3). Back to it (the user) until the speed loops are tuned across the whole speed range (T4); then the faster current loop again. 500 Hz with a 60 Hz estimate OSCILLATES at rest. -->
             <!-- 2026-12-03: the current loop at 150 Hz (from J5's R 1.1 ohm / L 2.6 mH; was KPIQ 1.2 / KIIQ 0.1 = 71 Hz). Against 71 Hz with the same speed gains: the 300 Hz bump where a 75 % jog starts braking is gone and the position steps overshoot 2-3 % less; the 250 Hz setpoint line in the current 2 x at slow speed (11 vs 5 mA), 1.7 x at 75 %. It lowers the slow-speed edge (KPV 0.070 -> 0.046). 250 Hz: worse (the guard stopped a 75 % jog) -->
             <KIIQ>0.16588</KIIQ>
             <KPIQ>2.5343</KPIQ>
-            <speed_estimate_hz>100</speed_estimate_hz> <!-- 2026-12-03: was 60 (the drive's default; 40 went with the 500 Hz loop above). 100 with the plain PLL (below): 60 on it lags more than the speed loop takes, 150 is no better and noisier -->
+            <speed_estimate_hz>50</speed_estimate_hz> <!-- 2026-12-08: was 100 (see KPP) --> <!-- 2026-12-03: was 60 (the drive's default; 40 went with the 500 Hz loop above). 100 with the plain PLL (below): 60 on it lags more than the speed loop takes, 150 is no better and noisier -->
             <speed_estimate_kind>1</speed_estimate_kind> <!-- 2026-12-03: the PLL (its integrator), was the direct PLL. At J5's rotor mode (~272 Hz) it passes 0.11 of the speed where the direct PLL at 60 Hz passes 0.41: the speed loop no longer buzzes there, so KPV goes back to 0.04 (above); the cost is ~3.2 ms of lag at 100 Hz. Against the direct PLL (60 / 40 Hz) at KPV 0.04: no edge up to KPV 0.0745 at slow speed (direct 60: 0.046, buzzing), a clean 75 % jog even at KPV 0.046 (83 mA; direct 40: 158 mA) and a clean 90 %, speed steps 16 % (5 %) / 3 % (25 %) at ~20 Hz, position steps 1 / 2 / 3 % at KPP 47 / 59 / 73, settled at once (J4 keeps the direct PLL: there the plain one cost damping at slow speed and gained nothing) -->
             <KP>0.12</KP>
             <KD>0.002</KD>
@@ -491,22 +496,23 @@
             <kt>0.151</kt>
             <Ilim>1200</Ilim> 
             <voltage_limit>18000</voltage_limit>  <!-- 2026-12-02: was 6000. On the arm (no payload): full speed 173 deg/s, never at the limit --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
-            <Velocity_limit>80000</Velocity_limit>
-            <joint_velocity_limit>3.1</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
-            <joint_acceleration_limit>20.7</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 6.2. See joint 0. Shared with EXEC and JOG. -->
-            <joint_jerk_limit>10350.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. LIBERAL TEST VALUE 2026-08-06 — was 310.0. 500x accel; above accel/dt (5175.0) so it does not bind at 250 Hz. See joint 0. -->
+            <Velocity_limit>128000</Velocity_limit> <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): ~25 % above joint_velocity_limit (225 deg/s = 102 400 ticks/s); see joint 0. Was 209000 (the 12-05 exploration), 80000 -->
+            <joint_velocity_limit>3.927</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-12-10 (the user, stage 4): 225 deg/s (2026-12-09: the empty arm rings at 264); see joint 0. Was 7.29 (the 12-05 exploration), 3.1 (81k motor ticks/s) -->
+            <joint_acceleration_limit>45.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2; see joint 0. 2026-12-08 (the user, with 0.5 kg): 45 = its moves and (2026-12-10) its Stop. Was 20.7 (a LIBERAL TEST VALUE from 2026-08-06), 6.2 before. -->
+            <joint_jerk_limit>22500.0</joint_jerk_limit> <!-- 2026-12-08: was 10350 = 500 x the old 20.7; 500 x the 45 above, else a Stop could brake J6 at only 20.7, less than its own moves --> <!-- (Joint) Jerk limit in rad/s^3. LIBERAL TEST VALUE 2026-08-06 — was 310.0. 500x accel; above accel/dt (5175.0) so it does not bind at 250 Hz. See joint 0. -->
             <torque_rate_limit>198.0</torque_rate_limit> <!-- (Joint) Max commanded-torque slew in Nm/s. LIBERAL TEST VALUE 2026-08-06 — was 19.8. 10x. See joint 0. -->
 
-            <!-- Queued motion — pre-liberal; see joint 0. -->
+            <!-- Queued motion — see joint 0. -->
             <exec_limits>
-                <velocity>3.1</velocity>
-                <acceleration>6.2</acceleration>
-                <jerk>18.6</jerk> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <velocity>3.927</velocity> <!-- 2026-12-09, the user: 225 deg/s. Was 4.61 (264 deg/s, 2026-12-08, decided with 0.5 kg): the EMPTY arm rings up at 264 in the - direction (8 per motor turn, ~59 Hz; guard stop), clean at 198 / 225 / 243 on the second arm (TODO/top_speed_accel_plan.md). Before 12-08: 3.1 -->
+                <acceleration>45.0</acceleration> <!-- 2026-12-08 (the user, with 0.5 kg): was 6.2 -->
+                <jerk>450.0</jerk> <!-- 2026-12-08 (the user, with 0.5 kg): was 18.6 --> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <stop_acceleration>45</stop_acceleration> <!-- 2026-12-10 (the user): as hard as J6's moves (see joint 0). Tested as a Stop with 0.5 kg (2026-12-08): from 264 deg/s 0.12 deg past, settled in 0.13 s. From 225 deg/s: 0.09 s, 10 deg -->
             </exec_limits>
-            <!-- Streamed external control — full ceiling; see joint 0. -->
+            <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
-                <velocity>3.1</velocity>
-                <acceleration>20.7</acceleration>
+                <velocity>3.927</velocity> <!-- 2026-12-10: was 3.1 -->
+                <acceleration>45.0</acceleration> <!-- 2026-12-10: was 20.7 -->
                 <jerk>10350.0</jerk>
                 <torque_rate>198.0</torque_rate>
             </rti_limits>
@@ -518,7 +524,7 @@
             <!-- 2026-12-03: the current loop at 100 Hz (was KPIQ 2.2 / KIIQ 0.3 = 73 Hz). J6's ring frequency rises with the current loop (227 Hz at 73, ~263 at 150, 266-287 at 250, 312 at 500), and RTI's 4 ms setpoints put a 250 Hz line in the current: 150 Hz was the worst (its peak on that line: 3 x the hum at rest, 2 x the line at speed), 250 Hz lowers the edge to KPV 0.024 with 3-4 x the line at speed, 500 Hz to 0.021 with up to 15 x the line (1.67 A swings, contact / collision warnings). 100 Hz: edge 0.037 (73 Hz: 0.032), tracking a little better, ~1.3 x the line at speed. A faster loop needs the setpoint staircase filtered first (stage 3 of the plan) -->
             <KIIQ>0.37196</KIIQ>
             <KPIQ>3.01749</KPIQ>
-            <speed_estimate_hz>40</speed_estimate_hz> <!-- 2026-12-03: was 60 (the drive's default, sent explicitly since T8). On the tune above 40 tracks as 60 does and is 15-35 % quieter (the hum at slow speed 4.5 vs 7.2 mA, at 90 % 55-89 vs 66-103 mA); no edge up to KPV 0.0365. 80: the motion guard stopped it -->
+            <speed_estimate_hz>60</speed_estimate_hz> <!-- 2026-12-08: 60 again: with 0.5 kg it cuts J6's 40-75 Hz ring at 242 deg/s from 7.7 to 4.5 deg/s (264 deg/s needs it). --> <!-- before that 40: 2026-12-03: was 60 (the drive's default, sent explicitly since T8). On the tune above 40 tracks as 60 does and is 15-35 % quieter (the hum at slow speed 4.5 vs 7.2 mA, at 90 % 55-89 vs 66-103 mA); no edge up to KPV 0.0365. 80: the motion guard stopped it -->
             <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly. Kept 2026-12-03: the plain PLL at 100 Hz (J5's) was noisier on J6 -->
             <KP>0.012</KP> 
             <KD>0.002</KD> 
@@ -603,7 +609,10 @@
         <!-- The heaviest part a program may declare with set_payload (kg) — robotclient / dashboard "Payload".
              0.75 kg: the user's working limit for PAR6 (2026-10-04, "for now"); a claim above it is refused
              (PAYLOAD_LIMIT). Missing in a robot XML -> 1.0. -->
-        <max_payload_kg>0.4</max_payload_kg> <!-- 0.75 until 2026-10-18; lowered by the user "until more testing": api_tests/78
+        <max_payload_kg>0.4</max_payload_kg> <!-- 2026-12-10 (the user): 0.4 until J5's motor-angle fix (drive firmware 112): with
+             0.5 kg J5 broke loose on both arms (TODO/top_speed_accel_plan.md, 2026-12-09). The speed and acceleration limits
+             above were confirmed WITH 0.5 kg (0.5 here from 2026-12-06 for that stage), so they hold at 0.4.
+             0.75 until 2026-10-18; lowered by the user "until more testing": api_tests/78
              hung 0.5 kg at the TCP — J4 / J5 vibrated, stick-slipped and needed support with it held sideways (~0.70 Nm
              at a ~14 cm lever + the gripper's ~0.25 of their ~1.5 Nm); 150 g was fine. -->
     </safety>

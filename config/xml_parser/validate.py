@@ -85,6 +85,7 @@ def _check_positive(cfg: dict, issues: list[str]) -> None:
 # derived), and every clamp against NaN passes: the arm would run unlimited. Zero / negative were never checked either.
 _MOTION_LIMIT_FIELDS = ("joint_velocity_limit", "joint_acceleration_limit", "joint_jerk_limit", "torque_rate_limit",
                         "exec_velocity_limit", "exec_acceleration_limit", "exec_jerk_limit",
+                        "exec_stop_acceleration_limit",
                         "rti_velocity_limit", "rti_acceleration_limit", "rti_jerk_limit", "rti_torque_rate_limit",
                         "motor_velocity_limit")
 

@@ -303,6 +303,11 @@
         <hold_oscillation_hz>25</hold_oscillation_hz>
         <hold_oscillation_sustain_s>1.5</hold_oscillation_sustain_s>
         <hold_still_dps>0.5</hold_still_dps>
+        <!-- JOINT_SWING (2026-12-08): a joint commanded to stand still that swings without end — its motor pushes at 80 %
+             or more of its current limit one way, the other way and back, each push within 2 s of the last. A Stop
+             harder than the joint can brake, or a hard knock, can start it; it does not end by itself (J1 with 0.5 kg).
+             off | warn | stop. stop: the error's hold (every joint at speed 0) ends the swing. EXEC, JOG, RTI, SOFT_RTI. -->
+        <joint_swing>stop</joint_swing>
         <!-- CONTACT_WARNING / COLLISION (2026-10-16): the external joint torque the momentum observer estimates, minus a
              baseline taken AT REST before each move, against the robot XML's per-joint <contact_torque_nm> (a live
              warning) and <collision_torque_nm> (this mode: off | warn | stop — stop = the normal safety stop: a latched
