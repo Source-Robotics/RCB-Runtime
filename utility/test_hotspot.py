@@ -120,5 +120,20 @@ class HotspotTest(unittest.TestCase):
             self.assertTrue(wait_for(lambda: hotspot.status().get("state") == "failed"))
 
 
+class PanelGettersTest(unittest.TestCase):
+    def test_no_getter_hides_an_imported_module(self):
+        """supervisor/data_sources.py once had a hotspot() getter next to `from utility import hotspot`: the
+        panel then stopped at import on a box with the helper (2026-12-10). Read as text: importing it needs the
+        robot's packages."""
+        import ast
+        path = os.path.join(os.path.dirname(__file__), "..", "supervisor", "data_sources.py")
+        tree = ast.parse(open(path, encoding="utf-8").read())
+        imported = {(a.asname or a.name).split(".")[0] for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))
+                    for a in n.names}
+        defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+        self.assertEqual(imported & defined, set())
+        self.assertIn("hotspot", defined)
+
+
 if __name__ == "__main__":
     unittest.main()
