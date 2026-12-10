@@ -1700,6 +1700,14 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
         except Exception:
             logger.exception("update card unavailable")
 
+        # Save this box's own files (calibration, settings, programs) to the computer, and put a save back after a new
+        # card (gui_box_save.py, updater/rcb_update.py save / restore, 2026-12-10). In a try.
+        try:
+            from gui_box_save import add_box_save_card
+            add_box_save_card(shared_data)
+        except Exception:
+            logger.exception("save / restore card unavailable")
+
         # The login password: factory or not, and its change (gui_password.py, 2026-12-09). In a try.
         try:
             from gui_password import add_password_card

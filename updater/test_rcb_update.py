@@ -300,6 +300,145 @@ class WholeCycle(unittest.TestCase):
                                   "--any-machine"]), 0)
         self.assertEqual(json.loads((self.store / "state.json").read_text())["pending"]["base"], "1.1.0-" + "b" * 12)
 
+    def _venv_for(self, store: Path, files: dict):
+        venv = store / "venvs" / f"cp311-{sha(files['requirements.txt'])[:16]}"
+        (venv / "bin").mkdir(parents=True, exist_ok=True)
+        (venv / ".rcb-ok").write_text("test\n")
+
+    def test_save_and_restore(self):
+        """A box saved, a new card flashed with a NEWER release, the save put back (2026-12-10)."""
+        ru._spawn_watch = lambda p, out: None
+        ru.SAVE_MAX_FILE, old_max = 4000, ru.SAVE_MAX_FILE
+        self.addCleanup(setattr, ru, "SAVE_MAX_FILE", old_max)
+        # Box A: installed from the image with 1.1.0, then used: tuned, calibrated, programmed.
+        a, store_a = self.tmp / "a" / "Desktop" / "RCB-Runtime", self.tmp / "store-a"
+        self._venv_for(store_a, self.v2)
+        b2 = make_bundle(self.tmp / "b2", "1.1.0", "b" * 40, self.v2, self.key)
+        self.assertEqual(ru.main(["--store", str(store_a), "first-install", str(b2), "--repo", str(a)]), 0)
+        mastering = '{"version": 1, "arms": {"PAR6-AAAA": {"name": "grey", "joints": {"J1": {}, "J2": {}}}}}\n'
+        arms = '{"version": 1, "arms": [{"uid": "PAR6-AAAA", "name": "grey", "homings": 3}]}\n'
+        write(a, {"robots/PAR6.xml": XML_BASE.replace(b"0.10", b"0.135").replace(b"0.20", b"0.25"),
+                  "robots/calib.json": '{"cal": 1}\n', "tools/tool.py": "mine\n",
+                  "temp_data/mastering.json": mastering, "temp_data/homing_arms.json": arms,
+                  "programs/p.json": '{"blocks": 1}\n', "programs/evil.py": "import os\n", "notes.txt": "mine\n",
+                  "release/keys/evil.pem": "not a key\n", "logs/RTI.log": "x\n", "temp_data/joblib_data.pkl": "p",
+                  "temp_data/restart_request": "1 SERVICE x\n", "temp_data/big.bin": "z" * 5000})
+        out = io.StringIO()
+        import contextlib
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ru.main(["--store", str(store_a), "--json", "save", "--repo", str(a)]), 0)
+        res = json.loads(out.getvalue().strip().splitlines()[-1])
+        saved = Path(res["data"]["path"])
+        self.assertTrue(saved.is_file() and saved.name.startswith("rcb-box_"), saved)
+        with tarfile.open(saved) as tf:
+            meta = json.loads(tf.extractfile("save.json").read())
+            self.assertIn("README.txt", tf.getnames())
+        files = meta["files"]
+        self.assertEqual(files["robots/PAR6.xml"]["kind"], "changed")
+        self.assertEqual(files["temp_data/mastering.json"]["kind"], "own")
+        self.assertIn("programs/evil.py", files, "a save keeps everything of the box's own, code too")
+        skipped = dict(meta["skipped"])
+        self.assertEqual(skipped["logs/RTI.log"], "a log")
+        self.assertIn("pickle", skipped["temp_data/joblib_data.pkl"])
+        self.assertIn("marker", skipped["temp_data/restart_request"])
+        self.assertIn("larger than", skipped["temp_data/big.bin"])
+        self.assertNotIn("updater/rcb_update.py", skipped, "a large release file that is untouched is not listed")
+        self.assertEqual([x["uid"] for x in meta["arms"]], ["PAR6-AAAA"])
+        self.assertIn("PAR6-AAAA 'grey'", res["data"]["summary"])
+
+        # Box B: a new card with a NEWER release (the default for joint 1 changed), used a little since.
+        bx, store_b = self.tmp / "b" / "Desktop" / "RCB-Runtime", self.tmp / "store-b"
+        v3 = release_files("1.2.0", XML_BASE.replace(b"0.20", b"0.30"), tool_py="print(3)\n",
+                           extra={"release/keys/maintainer.pem": (self.keys / "maintainer.pem").read_bytes()})
+        self._venv_for(store_b, v3)
+        b3 = make_bundle(self.tmp / "b3", "1.2.0", "c" * 40, v3, self.key)
+        self.assertEqual(ru.main(["--store", str(store_b), "first-install", str(b3), "--repo", str(bx)]), 0)
+        write(bx, {"temp_data/mastering.json": '{"version": 1, "arms": {}}\n', "logs/RTI.log": "b\n"})
+
+        def run_b(*args):
+            return ru.main(["--store", str(store_b), *args, "--repo", str(bx)])
+        self.assertEqual(ru.main(["--store", str(self.store), "restore", str(saved), "--repo", str(self.box)]), 2,
+                         "a git checkout is not restored onto")
+        self.assertEqual(run_b("restore", str(saved)), 0)
+        self.assertEqual((bx / "temp_data" / "mastering.json").read_text(), '{"version": 1, "arms": {}}\n',
+                         "getting a restore ready changes nothing in use")
+        self.assertEqual(json.loads((store_b / "state.json").read_text())["restore"]["host"], meta["host"])
+        b4 = make_bundle(self.tmp / "b4", "1.3.0", "d" * 40, release_files("1.3.0", XML_BASE), self.key)
+        self.assertEqual(run_b("prepare", str(b4), "--any-machine"), 2, "no update while a restore is prepared")
+
+        self.assertEqual(run_b("at-start"), 0)
+        xml = (bx / "robots" / "PAR6.xml").read_bytes()
+        self.assertIn(b"<KPV>0.135</KPV>", xml)                # the save's own value
+        self.assertIn(b"<KPV>0.30</KPV>", xml)                 # the newer release's default, never changed on box A
+        self.assertEqual((bx / "robots" / "calib.json").read_text(), '{"cal": 1}\n')
+        self.assertEqual((bx / "tools" / "tool.py").read_text(), "print(3)\n", "code: the installed release's")
+        self.assertEqual((bx / "temp_data" / "mastering.json").read_text(), mastering)
+        self.assertEqual((bx / "temp_data" / "homing_arms.json").read_text(), arms)
+        self.assertEqual((bx / "programs" / "p.json").read_text(), '{"blocks": 1}\n')
+        for never in ("programs/evil.py", "notes.txt", "release/keys/evil.pem", "temp_data/joblib_data.pkl"):
+            self.assertFalse((bx / never).exists(), f"{never} must not be put back")
+        self.assertEqual((bx / "logs" / "RTI.log").read_text(), "b\n", "what the save does not have stays")
+        self.assertTrue((bx / ".venv").is_symlink())
+        backup = bx.with_name("RCB-Runtime_BACKUP")
+        self.assertEqual((backup / "temp_data" / "mastering.json").read_text(), '{"version": 1, "arms": {}}\n')
+        rdir = [d for d in (store_b / "updates").iterdir() if "_restore_" in d.name]
+        self.assertEqual(len(rdir), 1)
+        self.assertEqual((rdir[0] / "before" / "temp_data" / "mastering.json").read_text(),
+                         '{"version": 1, "arms": {}}\n')
+        report = (rdir[0] / "report.txt").read_text()
+        self.assertIn("robot / joints / joint[id=0] / KPV: 0.135", report)
+        self.assertIn("programs/evil.py: code, a key or a Python pickle", report)
+        self.assertIn("notes.txt: outside the runtime's data folders", report)
+        st = json.loads((store_b / "state.json").read_text())
+        self.assertEqual((st["trial"]["kind"], st["previous_kind"], st["restore"]), ("restore", "restore", None))
+        self.assertFalse((store_b / "restore").exists())
+
+        # Go back undoes the restore.
+        st["trial"] = None
+        (store_b / "state.json").write_text(json.dumps(st))
+        self.assertEqual(run_b("rollback"), 0)
+        self.assertEqual(run_b("at-start"), 0)
+        self.assertEqual((bx / "temp_data" / "mastering.json").read_text(), '{"version": 1, "arms": {}}\n')
+        self.assertIn("ROLLED BACK", (rdir[0] / "report.txt").read_text())
+        st = json.loads((store_b / "state.json").read_text())
+        self.assertEqual((st["installed"], st["previous_kind"]), ("1.2.0-" + "c" * 12, None))
+
+        # Cancel forgets a prepared restore.
+        self.assertEqual(run_b("restore", str(saved)), 0)
+        self.assertEqual(run_b("cancel"), 0)
+        self.assertIsNone(json.loads((store_b / "state.json").read_text())["restore"])
+        self.assertFalse((store_b / "restore").exists())
+
+    def test_bad_saves_are_refused(self):
+        good_meta = {"format": 1, "kind": ru.SAVE_KIND, "files": {"temp_data/m.json": {"kind": "own", "sha256": sha("{}"),
+                                                                                      "size": 2}}}
+
+        def make(name, members):
+            path = self.tmp / name
+            with tarfile.open(path, "w:gz") as tf:
+                for m_name, blob, typ in members:
+                    info = tarfile.TarInfo(m_name)
+                    if typ == "link":
+                        info.type, info.linkname = tarfile.SYMTYPE, "/etc/passwd"
+                    else:
+                        info.size = len(blob)
+                    tf.addfile(info, io.BytesIO(blob) if typ != "link" else None)
+            return path
+        ok = make("ok.tar.gz", [("save.json", json.dumps(good_meta).encode(), "f"), ("box/temp_data/m.json", b"{}", "f")])
+        self.assertEqual(ru.unpack_save(ok, self.tmp / "u0")["kind"], ru.SAVE_KIND)
+        cases = {
+            "damaged": [("save.json", json.dumps(good_meta).encode(), "f"), ("box/temp_data/m.json", b"{x}", "f")],
+            "a link": [("save.json", json.dumps(good_meta).encode(), "f"), ("box/temp_data/m.json", b"", "link")],
+            "outside": [("save.json", json.dumps(good_meta).encode(), "f"), ("box/../../evil", b"{}", "f")],
+            "kind": [("save.json", json.dumps(dict(good_meta, kind="x")).encode(), "f")],
+        }
+        for i, (why, members) in enumerate(cases.items()):
+            with self.assertRaises(ru.UpdateError, msg=why):
+                ru.unpack_save(make(f"bad{i}.tar.gz", members), self.tmp / f"u{i + 1}")
+        (self.tmp / "plain.tar.gz").write_bytes(b"not a tar")
+        with self.assertRaises(ru.UpdateError):
+            ru.unpack_save(self.tmp / "plain.tar.gz", self.tmp / "u9")
+
     def test_rti_log_check(self):
         log = self.tmp / "RTI.log"
         log.write_text("INFO     | 2026-12-09T16:21:04.888842Z |         0 | config        | XML validation: OK — all\n")

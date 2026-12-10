@@ -78,16 +78,49 @@ def status_text(d: dict) -> str:
                  else "a git checkout" if d.get("git_checkout") else "not installed by the updater")
     if d.get("pending"):
         parts.append(f"update {d['pending'].get('version')} prepared: Restart to apply")
+    if d.get("restore"):
+        parts.append(f"a restore of {d['restore'].get('host')}'s save prepared: Restart to apply")
     if d.get("trial"):
-        parts.append("the last update is being checked (its first start)")
+        parts.append("the restored box is being checked (its first start)" if d["trial"].get("kind") == "restore"
+                     else "the last update is being checked (its first start)")
     if d.get("rollback"):
         parts.append(f"going back at the next start: {d['rollback']}")
     return " — ".join(parts)
 
 
-def add_update_card(shared_data):
+def ask_restart(shared_data, title: str, text: str, then=None, who: str = "dashboard (Update card)"):
+    """The confirmation, then the whole service's restart (refused while the arm is ENABLED). `then`: an async step
+    run first (its result must be ok)."""
     from gui_runtime_restart import refusal
 
+    why = refusal(shared_data)
+    if why:
+        ui.notify(f"Not now: {why}.", type="warning", timeout=10000)
+        return
+    with ui.dialog() as dlg, ui.card():
+        ui.label(title).classes("text-base font-semibold")
+        ui.label(text).classes("text-sm max-w-xl")
+
+        async def go():
+            dlg.close()
+            if then is not None:
+                res = await then()
+                if not res.get("ok"):
+                    return
+            why_now = refusal(shared_data)
+            if why_now:
+                ui.notify(f"Not now: {why_now}.", type="warning", timeout=10000)
+                return
+            rr.request(who, target=rr.SERVICE)
+            ui.notify("The runtime restarts now. The page reconnects in about a minute; home the arm afterwards.",
+                      type="info", timeout=20000)
+        with ui.row():
+            ui.button("Restart now", on_click=go).props("color=primary")
+            ui.button("Not now", on_click=dlg.close).props("flat")
+    dlg.open()
+
+
+def add_update_card(shared_data):
     busy = {"on": False}
     last = {"status": {}}
 
@@ -163,7 +196,9 @@ def add_update_card(shared_data):
         if pend:
             ready_title.set_text(f"Ready: {pend.get('version')} ({pend.get('ref')}, {str(pend.get('commit'))[:12]})"
                                  f" — prepared {pend.get('prepared')}")
-        back_btn.set_visibility(bool(d.get("previous_folder")) and not pend)
+        back_btn.set_visibility(bool(d.get("previous_folder")) and not pend and not d.get("restore"))
+        back_btn.set_text("Undo the restore…" if d.get("previous_kind") == "restore"
+                          else "Go back to the version from before…")
         history.clear()
         with history:
             for u in d.get("updates") or []:
@@ -233,45 +268,28 @@ def add_update_card(shared_data):
     async def cancel():
         await run_updater(["cancel"], on_msg)
 
-    def ask_restart(title: str, text: str, then=None):
-        why = refusal(shared_data)
-        if why:
-            ui.notify(f"Not now: {why}.", type="warning", timeout=10000)
-            return
-        with ui.dialog() as dlg, ui.card():
-            ui.label(title).classes("text-base font-semibold")
-            ui.label(text).classes("text-sm max-w-xl")
-
-            async def go():
-                dlg.close()
-                if then is not None:
-                    res = await then()
-                    if not res.get("ok"):
-                        return
-                why_now = refusal(shared_data)
-                if why_now:
-                    ui.notify(f"Not now: {why_now}.", type="warning", timeout=10000)
-                    return
-                rr.request("dashboard (Update card)", target=rr.SERVICE)
-                ui.notify("The runtime restarts now. The page reconnects in about a minute; home the arm afterwards.",
-                          type="info", timeout=20000)
-            with ui.row():
-                ui.button("Restart now", on_click=go).props("color=primary")
-                ui.button("Not now", on_click=dlg.close).props("flat")
-        dlg.open()
+    def go_back():
+        if last["status"].get("previous_kind") == "restore":
+            title, text = ("Undo the restore?",
+                           "Every runtime process stops (the arm goes LIMP: parked or supported; homing is cleared) "
+                           "and the runtime folder as it was before the restore is put back. The folder with the save "
+                           "put back stays in RCB-Runtime_FAILED.")
+        else:
+            title, text = ("Go back to the version from before the last update?",
+                           "Every runtime process stops (the arm goes LIMP: parked or supported; homing is cleared) "
+                           "and the runtime folder from before the last update is put back. What the newer version "
+                           "wrote stays in RCB-Runtime_FAILED.")
+        ask_restart(shared_data, title, text,
+                    then=lambda: run_updater(["rollback", "--reason", "asked from the dashboard"], on_msg))
 
     check_btn.on_click(lambda: guarded(check_online))
     cancel_btn.on_click(lambda: guarded(cancel))
     apply_btn.on_click(lambda: ask_restart(
-        "Install the update now?",
+        shared_data, "Install the update now?",
         "Every runtime process stops (the arm goes LIMP: it must be parked or supported; homing is cleared), the "
         "update is installed and the runtime starts again. If it does not start properly it goes back to this "
         "version by itself. The files from before stay on the box with a report."))
-    back_btn.on_click(lambda: ask_restart(
-        "Go back to the version from before the last update?",
-        "Every runtime process stops (the arm goes LIMP: parked or supported; homing is cleared) and the runtime "
-        "folder from before the last update is put back. What the newer version wrote stays in RCB-Runtime_FAILED.",
-        then=lambda: run_updater(["rollback", "--reason", "asked from the dashboard"], on_msg)))
+    back_btn.on_click(go_back)
     ready.set_visibility(False)
     back_btn.set_visibility(False)
     log.set_visibility(False)                            # shown once the updater says something

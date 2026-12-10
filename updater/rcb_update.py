@@ -23,11 +23,24 @@ The steps, and who runs them:
                    configuration ("XML validation: OK" in logs/RTI.log) within WATCH_S. If not, it asks for a rollback
                    and a restart of the service (never while the arm is enabled: the supervisor refuses that).
 
+Saving and restoring a box (2026-12-10, the user: "lets do it"; a new card means a new image, which erases the box):
+
+  save             one file (.tar.gz) with what belongs to this box and not to the release: every file the release
+                   does not have (calibration, programs, measurements; not logs, caches or files over SAVE_MAX_FILE)
+                   and every release file the box changed, with the release's untouched copy next to it.
+  restore SAVE     checks a save and shows what putting it back would do. At the next start (at-start) the runtime
+                   folder is copied, the save's files are put into the copy (settings merged onto the INSTALLED
+                   release's files, as an update does), the folders are swapped and the watcher checks the start, as
+                   for an update: a failed start goes back by itself, and Go back undoes the restore. Only the
+                   runtime's data folders (RESTORE_DIRS) are written, never code, pickles or keys: the dashboard has no
+                   login, and anyone on the network can upload a file.
+
 Other commands: verify, status, cancel, rollback, check-online, download. Run with --help.
 
 The store (STORE, default ~/.local/share/rcb-runtime): releases/<id>/ (each release's untouched files: the BASE the
 next update compares the box's files with), venvs/<key>/, bin/ (the updater copy autorun.sh runs), updates/<time>.../
-(per update: before/, after/, report.txt, report.json), incoming/ (downloaded bundles), state.json, updater.log.
+(per update or restore: before/, after/, report.txt, report.json), incoming/ (downloaded bundles), saves/ (the last
+SAVE_KEEP saves), restore/ (a save ready to be put back), state.json, updater.log.
 
 Standard library only (Python 3.11.4 or newer: tarfile's "data" filter). Messages for the dashboard: --json prints one
 JSON object per line: {"type": "log"|"progress"|"result", ...}, the same shape as the firmware flasher's.
@@ -74,6 +87,20 @@ SMALL_FILE = 4 << 20          # box-only files up to this size are copied; large
 IMPORT_CHECK = ("import numpy, scipy, ruckig, toppra, pinocchio, roboticstoolbox, zmq, can, nicegui, psutil, serial; "
                 "print('the runtime packages import')")
 HOOK_MARK = "rcb_update.py"   # an autorun.sh with this in it runs the updater's at-start
+# Saves (cmd_save / cmd_restore)
+SAVE_KIND = "rcb-box-save"
+SAVE_MAX_FILE = 50 << 20      # a box file larger than this is left out of a save, and listed (captures, big measurements)
+SAVE_KEEP = 3                 # saves kept on the box in the store's saves/
+RESTORE_MAX_UNPACKED = 4 << 30
+# What a restore may write: the runtime's data folders (project_paths: temp_data/, config/, robots/, grippers/,
+# data_recipe/; blockly/programs.py: programs/). A save holds more (notes, a developer's scripts): listed, not put back.
+RESTORE_DIRS = {"temp_data", "programs", "config", "robots", "grippers", "data_recipe"}
+# Never put back, wherever they are: Python would run them (a module next to the runtime's code shadows a package;
+# unpickling runs code), or they decide what the box trusts. Code files of the release are never put back either.
+NEVER_RESTORED = {".py", ".pyc", ".pyo", ".pyd", ".so", ".pth", ".sh", ".bash", ".pkl", ".pickle", ".joblib", ".egg",
+                  ".whl", ".zip", ".pem", ".key", ".pub", ".service", ".rules", ".in"}
+MARKERS = {"restart_request", "planned_restart", ".flash_performed", ".gitkeep", ".rcb-pending.json"}
+CACHE_DIRS = {".pytest_cache", ".ruff_cache", ".mypy_cache", ".cache", "node_modules"}
 
 
 class UpdateError(Exception):
@@ -569,6 +596,278 @@ def description_version(folder: Path) -> str | None:
         return None
 
 
+# ------------------------------------------------------------------------------------------------- saves
+def _save_skip(rel: str, size: int) -> str | None:
+    """Why a box file stays out of a save (None: it goes in)."""
+    parts = rel.split("/")
+    name = parts[-1]
+    if parts[0] == "logs":
+        return "a log"
+    if any(x in CACHE_DIRS for x in parts[:-1]):
+        return "a cache"
+    if rel.startswith("temp_data/sim/"):
+        return "the simulator's scratch files"
+    if rel.startswith("temp_data/firmware/"):
+        return "drive firmware (downloaded again when needed)"
+    if name in MARKERS or name.startswith(".lgd-") or name.endswith((".tmp", ".part", ".lock", ".pid", ".rcb-tmp")):
+        return "a marker of the running runtime"
+    if Path(name).suffix.lower() in (".pkl", ".pickle", ".joblib"):
+        return "a cache (a Python pickle)"
+    if size > SAVE_MAX_FILE:
+        return f"larger than {SAVE_MAX_FILE >> 20} MB ({size / 1e6:.0f} MB)"
+    return None
+
+
+def _not_restored(rel: str, entry: dict, release_files: dict) -> str | None:
+    """Why a file of a save is not put back (None: it is)."""
+    parts = rel.split("/")
+    if parts[0] not in RESTORE_DIRS or len(parts) < 2:
+        return "outside the runtime's data folders (copy it by hand if you want it)"
+    if Path(rel).suffix.lower() in NEVER_RESTORED:
+        return "code, a key or a Python pickle: never put back by a restore"
+    why = _save_skip(rel, 0)
+    if why:
+        return why
+    if entry.get("kind") == "changed":
+        if rel not in release_files:
+            return "a file of the release that the installed release no longer has"
+        if _kind(rel) == "code":
+            return "code of the release: the installed release's copy stays"
+    elif rel in release_files:
+        return "the installed release has a file of this name now: the release's stays"
+    return None
+
+
+def _arms(repo: Path) -> list[dict]:
+    """The arms this runtime folder knows (the arm table; the mastering store's arms too)."""
+    arms = {}
+    try:
+        table = json.loads((repo / "temp_data" / "homing_arms.json").read_text(encoding="utf-8"))
+        for a in table.get("arms") or []:
+            if a.get("uid"):
+                arms[a["uid"]] = {"uid": a["uid"], "name": a.get("name") or "", "homings": a.get("homings", 0)}
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        store = json.loads((repo / "temp_data" / "mastering.json").read_text(encoding="utf-8"))
+        for uid, a in (store.get("arms") or {}).items():
+            entry = arms.setdefault(uid, {"uid": uid, "name": a.get("name") or "", "homings": 0})
+            entry["mastered"] = sorted((a.get("joints") or {}).keys())
+    except (OSError, ValueError, AttributeError):
+        pass
+    return sorted(arms.values(), key=lambda a: a["uid"])
+
+
+def _arms_text(arms: list[dict]) -> str:
+    if not arms:
+        return "none (no arm was homed or mastered)"
+    return ", ".join(f"{a['uid']}" + (f" '{a['name']}'" if a.get("name") else "")
+                     + (f", mastering of {len(a['mastered'])} joint(s)" if a.get("mastered") else "") for a in arms)
+
+
+def _by_folder(rels) -> str:
+    counts: dict[str, int] = {}
+    for rel in rels:
+        top = rel.split("/")[0] + ("/" if "/" in rel else "")
+        counts[top] = counts.get(top, 0) + 1
+    return ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+
+
+def _rows(rows: list, limit: int = 40) -> list[str]:
+    shown = [f"  {r}" for r in rows[:limit]]
+    if len(rows) > limit:
+        shown.append(f"  ... and {len(rows) - limit} more")
+    return shown
+
+
+def save_text(meta: dict) -> str:
+    """The save's README.txt and the dashboard's summary of it."""
+    files, rt = meta["files"], meta.get("runtime") or {}
+    changed = sorted(r for r, e in files.items() if e["kind"] == "changed")
+    own = sorted(r for r, e in files.items() if e["kind"] == "own")
+    size = sum(e["size"] for e in files.values())
+    lines = [f"Save of the robot box {meta.get('host')}, {meta.get('saved_at')}",
+             f"Runtime {rt.get('version')} ({rt.get('id')})",
+             f"Arms: {_arms_text(meta.get('arms') or [])}",
+             "",
+             "To put it back: the dashboard, System Info, 'Save / restore this box', restore a save. A restore puts",
+             f"back the files under {', '.join(sorted(d + '/' for d in RESTORE_DIRS))}; settings files are merged onto",
+             "the release installed then (the box's own values kept, the release's new ones taken). Code is never put",
+             "back. box/ holds the box's files, base/ the release's untouched copy of each release file the box",
+             "changed.",
+             "",
+             f"Files: {len(files)}, {size / 1e6:.1f} MB",
+             f"Release files this box changed ({len(changed)}):"]
+    lines += _rows(changed) or ["  none"]
+    key = [r for r in own if r.split("/")[-1] in ("mastering.json", "homing_arms.json", "stop_survey.json",
+                                                  "supervisor_settings.json")]
+    lines.append(f"This box's own files ({len(own)}): {_by_folder(own) or 'none'}")
+    lines += _rows(key)
+    skipped = meta.get("skipped") or []
+    if skipped:
+        reasons: dict[str, int] = {}
+        for _, why in skipped:
+            reasons[why] = reasons.get(why, 0) + 1
+        lines.append(f"Left out ({len(skipped)}): " + "; ".join(f"{why}: {n}" for why, n in sorted(reasons.items())))
+        lines += _rows([f"{r}: {why}" for r, why in skipped if not why.startswith(("a log", "a cache", "a marker"))])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _tar_add(tf: tarfile.TarFile, name: str, data: bytes, mtime: float | None = None):
+    info = tarfile.TarInfo(name)
+    info.size, info.mode, info.mtime = len(data), 0o644, int(mtime or time.time())
+    tf.addfile(info, io.BytesIO(data))
+
+
+def _safe_rel(rel: str) -> bool:
+    parts = Path(rel).parts
+    return bool(rel) and not rel.startswith(("/", "\\")) and ".." not in parts and ":" not in rel
+
+
+def unpack_save(path: Path, dest: Path) -> dict:
+    """Checks a save and unpacks it into dest (made here). Returns its save.json. Refused: anything but files and
+    folders, a name outside the save's three places, a file whose SHA-256 is not the one the save names."""
+    try:
+        tf = tarfile.open(path, "r:gz")
+    except (tarfile.TarError, OSError, EOFError) as e:
+        raise UpdateError(f"{path.name} is not a box save (.tar.gz): {e}") from None
+    with tf:
+        try:
+            members = tf.getmembers()
+        except (tarfile.TarError, OSError, EOFError) as e:
+            raise UpdateError(f"{path.name} is damaged: {e}") from None
+        total = 0
+        for m in members:
+            if not (m.isfile() or m.isdir()):
+                raise UpdateError(f"{path.name} holds a link or a special file ({m.name}): not a box save")
+            if not _safe_rel(m.name) or not (m.name in ("save.json", "README.txt", "box", "base")
+                                             or m.name.startswith(("box/", "base/"))):
+                raise UpdateError(f"{path.name} holds {m.name!r}: not a box save")
+            total += m.size
+        if "save.json" not in {m.name for m in members}:
+            raise UpdateError(f"{path.name} has no save.json: not a box save")
+        if total > RESTORE_MAX_UNPACKED:
+            raise UpdateError(f"{path.name} unpacks to {total / 1e9:.1f} GB: too large for a box save")
+        dest.mkdir(parents=True)
+        if shutil.disk_usage(dest).free < total + (1 << 30):
+            raise UpdateError(f"not enough room on the card to unpack {path.name} ({total / 1e6:.0f} MB)")
+        tf.extractall(dest, filter="data")
+    try:
+        meta = json.loads((dest / "save.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise UpdateError(f"{path.name}: its save.json cannot be read: {e}") from None
+    if meta.get("kind") != SAVE_KIND or meta.get("format") != 1 or not isinstance(meta.get("files"), dict):
+        raise UpdateError(f"{path.name} is not a box save this updater knows (kind {meta.get('kind')!r}, "
+                          f"format {meta.get('format')!r})")
+    for rel, e in meta["files"].items():
+        if not _safe_rel(rel) or e.get("kind") not in ("own", "changed"):
+            raise UpdateError(f"{path.name}: a bad entry in save.json ({rel!r})")
+        f = dest / "box" / rel
+        if not f.is_file() or sha256_file(f) != e.get("sha256"):
+            raise UpdateError(f"{path.name} is damaged: box/{rel} is missing or not the file the save names")
+        if e["kind"] == "changed":
+            b = dest / "base" / rel
+            if not b.is_file() or sha256_file(b) != e.get("base_sha256"):
+                raise UpdateError(f"{path.name} is damaged: base/{rel} is missing or not the file the save names")
+    return meta
+
+
+def restore_into(save_dir: Path, files: dict, release_root: Path, release_files: dict, target: Path,
+                 update_dir: Path | None, dry_run: bool) -> dict:
+    """Puts a save's files (save_dir, unpacked) into a runtime folder (target). release_root / release_files: the
+    INSTALLED release's untouched files and their SHA-256. A settings file the save changed is merged onto the
+    installed release's copy when the save was made on another release (as an update merges); the box's other files
+    are put back as they are. A file on the target that the save does not have stays. Every file replaced is copied
+    to update_dir/before/ first. With dry_run nothing is written."""
+    rep = {"merged": [], "release_files": [], "own": [], "same": 0, "not_restored": [], "merge_failed": [],
+           "failed": []}
+    for rel, entry in sorted(files.items()):
+        why = _not_restored(rel, entry, release_files)
+        if why:
+            rep["not_restored"].append((rel, why))
+            continue
+        src, dst = save_dir / "box" / rel, target / rel
+        if dst.is_dir() and not dst.is_symlink():
+            rep["not_restored"].append((rel, "this box has a folder of that name"))
+            continue
+        data, merge_text, merge_error = None, None, None
+        if entry["kind"] == "changed" and _kind(rel) == "settings" and release_files[rel] != entry["base_sha256"]:
+            try:
+                data, report = settings_merge.merge((save_dir / "base" / rel).read_bytes(), src.read_bytes(),
+                                                    (release_root / rel).read_bytes())
+                merge_text = settings_merge.report_text(report)
+            except (settings_merge.MergeError, OSError) as e:
+                merge_error = str(e)                         # the save's whole file: it worked on its release
+        want = hashlib.sha256(data).hexdigest() if data is not None else entry["sha256"]
+        if dst.is_file() and not dst.is_symlink() and sha256_file(dst) == want:
+            rep["same"] += 1
+            continue
+        if merge_text is not None:
+            rep["merged"].append((rel, merge_text))
+        elif merge_error is not None:
+            rep["merge_failed"].append((rel, merge_error))
+        else:
+            rep["release_files" if entry["kind"] == "changed" else "own"].append(rel)
+        if dry_run:
+            continue
+        try:
+            if update_dir is not None and (dst.is_file() or dst.is_symlink()):
+                _copy(dst, update_dir / "before" / rel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(dst.name + ".rcb-tmp")
+            if data is not None:
+                tmp.write_bytes(data)
+            else:
+                shutil.copyfile(src, tmp)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dst)
+            if update_dir is not None and data is not None:
+                _copy(dst, update_dir / "after" / rel)
+        except OSError as e:
+            rep["failed"].append((rel, str(e)))
+    return rep
+
+
+def restore_text(rep: dict, meta: dict, head: list[str]) -> str:
+    rt = meta.get("runtime") or {}
+    lines = list(head) + [f"The save: {meta.get('host')}, {meta.get('saved_at')}, runtime {rt.get('version')} "
+                          f"({rt.get('id')})",
+                          f"Arms in the save: {_arms_text(meta.get('arms') or [])}", ""]
+    for rel, text in rep["merged"]:
+        lines.append(f"Settings file {rel}: the save's own values put onto the installed release's file")
+        lines.extend("  " + ln if ln else "" for ln in text.rstrip().splitlines())
+        lines.append("")
+    for title, rows in (
+            ("Release files the save had changed: the save's copy", rep["release_files"]),
+            ("Settings files that could not be merged: the save's whole file", [f"{r}: {w}" for r, w in rep["merge_failed"]]),
+            (f"The save's own files ({_by_folder(rep['own'])})", rep["own"]),
+            ("NOT put back", [f"{r}: {w}" for r, w in rep["not_restored"]]),
+            ("FAILED", [f"{r}: {w}" for r, w in rep["failed"]])):
+        if rows:
+            lines.append(f"{title}: {len(rows)}")
+            lines += _rows(rows)
+            lines.append("")
+    lines.append(f"Files that are already as in the save: {rep['same']}")
+    lines.append("Files this box has and the save does not have stay as they are.")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _copy_runtime(src: Path, dst: Path):
+    """A copy of a runtime folder to put a save into: small files copied, large ones hard-linked (logs), the folder
+    tree kept (empty folders too), .venv the same link."""
+    for d, dirs, _ in os.walk(src):
+        dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
+        (dst / Path(d).relative_to(src)).mkdir(parents=True, exist_ok=True)
+    for rel, path in walk_files(src).items():
+        _copy(path, dst / rel, link_big=True)
+    if (src / ".venv").is_symlink():
+        os.symlink(os.readlink(src / ".venv"), dst / ".venv")
+
+
+def _host() -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname()) or "box"
+
+
 # ------------------------------------------------------------------------------------------------- commands
 def cmd_verify(args, p: Paths, out: Out) -> int:
     info = verify_bundle(Path(args.bundle), Path(args.keys) if args.keys else p.repo / "release" / "keys")
@@ -589,8 +888,10 @@ def cmd_prepare(args, p: Paths, out: Out) -> int:
         if st.get("trial"):
             raise UpdateError("the last update is still being checked (its first start); try again in a few minutes")
         if p.pending.exists() and not args.replace:
-            raise UpdateError(f"an update is prepared already ({st.get('pending', {}).get('version', '?')}): "
+            raise UpdateError(f"an update is prepared already ({(st.get('pending') or {}).get('version', '?')}): "
                               f"cancel it first")
+        if st.get("restore"):
+            raise UpdateError("a restore of a saved box is prepared: restart to apply it, or cancel it, first")
         if platform.machine() not in ("aarch64", "arm64") and not args.any_machine:
             raise UpdateError(f"this box is {platform.machine()}; the bundles are for aarch64")
         if not service_runs(p.autorun) and not args.any_machine:
@@ -702,6 +1003,133 @@ def cmd_first_install(args, p: Paths, out: Out) -> int:
     return 0
 
 
+def cmd_save(args, p: Paths, out: Out) -> int:
+    """A save of this box (see the module's text). Made while the runtime runs: a file written at that very moment
+    may be saved half written (the runtime writes its XML files and the calibration files whole, by replacing them)."""
+    with Lock(p):
+        st = load_state(p)
+        if st.get("pending") or st.get("restore"):
+            raise UpdateError("an update or a restore is prepared: restart to apply it (or cancel it) first, so the "
+                              "save is of the box as it runs")
+        base_id, base_root, manifest = base_for_install(p, st, out)
+        base_files = manifest["files"]
+        host, stamp = _host(), _stamp()
+        out.progress("save", f"the files of {p.repo} against the release {base_id}")
+        saves = p.store / "saves"
+        saves.mkdir(parents=True, exist_ok=True)
+        name = f"rcb-box_{host}_{stamp}.tar.gz"
+        tmp = saves / (name + ".part")
+        files, skipped = {}, []
+        try:
+            with tarfile.open(tmp, "w:gz", compresslevel=6) as tf:
+                for rel, path in walk_files(p.repo).items():
+                    if path.is_symlink():
+                        continue
+                    try:
+                        size = path.stat().st_size
+                    except OSError:
+                        continue
+                    changed = rel in base_files
+                    if changed and sha256_file(path) == base_files[rel]:
+                        continue                             # the release's file, untouched
+                    why = _save_skip(rel, size)
+                    if why:
+                        skipped.append((rel, why))
+                        continue
+                    try:
+                        data = path.read_bytes()
+                    except OSError as e:
+                        skipped.append((rel, f"cannot be read: {e}"))
+                        continue
+                    digest = hashlib.sha256(data).hexdigest()
+                    if changed and digest == base_files[rel]:
+                        continue
+                    entry = {"kind": "changed" if changed else "own", "sha256": digest, "size": len(data)}
+                    _tar_add(tf, f"box/{rel}", data, path.stat().st_mtime)
+                    if changed:
+                        base = (base_root / rel).read_bytes()
+                        entry["base_sha256"] = hashlib.sha256(base).hexdigest()
+                        _tar_add(tf, f"base/{rel}", base)
+                    files[rel] = entry
+                version = (p.repo / "VERSION").read_text().strip() if (p.repo / "VERSION").exists() else None
+                meta = {"format": 1, "kind": SAVE_KIND, "saved_at": _now_iso(), "host": socket.gethostname(),
+                        "runtime": {"id": base_id, "version": version or manifest.get("version"),
+                                    "commit": manifest.get("commit")},
+                        "arms": _arms(p.repo), "files": files, "skipped": skipped}
+                text = save_text(meta)
+                _tar_add(tf, "README.txt", text.encode())
+                _tar_add(tf, "save.json", (json.dumps(meta, indent=1, sort_keys=True) + "\n").encode())
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        target = saves / name
+        os.replace(tmp, target)
+        for old in sorted(saves.glob("rcb-box_*.tar.gz"), key=lambda f: f.stat().st_mtime)[:-SAVE_KEEP]:
+            old.unlink(missing_ok=True)
+        size = target.stat().st_size
+    if not out.as_json:
+        print(text, flush=True)
+    out.result(True, f"saved {len(files)} files of {host} ({size / 1e6:.1f} MB): {target}",
+               {"path": str(target), "name": name, "size": size, "files": len(files), "skipped": len(skipped),
+                "summary": text})
+    return 0
+
+
+def cmd_restore(args, p: Paths, out: Out) -> int:
+    """Gets a save ready to be put back at the next start, and shows what that will do. Nothing in use changes."""
+    save = Path(args.save)
+    with Lock(p):
+        st = load_state(p)
+        if st.get("trial"):
+            raise UpdateError("the last update is still being checked (its first start); try again in a few minutes")
+        if st.get("rollback"):
+            raise UpdateError("going back to the version from before is asked for: restart first")
+        if st.get("pending") or p.pending.exists():
+            raise UpdateError("an update is prepared: restart to apply it, or cancel it, first")
+        if st.get("restore") and not args.replace:
+            raise UpdateError("a restore is prepared already: cancel it first")
+        if (p.repo / ".git").exists():
+            raise UpdateError("this runtime is a git checkout (a development box): a restore is for a box whose "
+                              "runtime the updater installed (the image, or an update)")
+        inst = st.get("installed")
+        if not inst or not (p.releases / inst / ".rcb-ok").exists():
+            raise UpdateError("the updater did not install this runtime: there is no release to put a save onto")
+        manifest = json.loads((p.releases / inst / "manifest.json").read_text(encoding="utf-8"))
+        out.progress("check", save.name)
+        tmp = p.store / "restore.tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            meta = unpack_save(save, tmp)
+            rep = restore_into(tmp, meta["files"], p.releases / inst / "runtime", manifest["files"], p.repo, None,
+                               dry_run=True)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        here = _arms(p.repo)
+        text = restore_text(rep, meta, [
+            f"PREVIEW (the files as they are now; the restore itself runs at the next start): the save of "
+            f"{meta.get('host')} onto {_host()}, release {inst}",
+            f"Arms this box knows now: {_arms_text(here)}"])
+        shutil.rmtree(p.store / "restore", ignore_errors=True)
+        os.replace(tmp, p.store / "restore")
+        (p.store / "restore" / "PREVIEW.txt").write_text(text, encoding="utf-8")     # for the dashboard, later
+        rt = meta.get("runtime") or {}
+        st["restore"] = {"host": meta.get("host"), "saved_at": meta.get("saved_at"), "version": rt.get("version"),
+                         "release": rt.get("id"), "file": save.name, "prepared": _now_iso(),
+                         "puts_back": len(rep["merged"]) + len(rep["release_files"]) + len(rep["own"]),
+                         "not_restored": len(rep["not_restored"])}
+        save_state(p, st)
+    if not out.as_json:
+        print(text, flush=True)
+    newer = version_tuple(rt.get("version")) > version_tuple(manifest.get("version"))
+    out.result(True, f"the save of {meta.get('host')} ({meta.get('saved_at')}) is ready: it is put back at the next "
+                     f"start of the runtime (Restart to apply)"
+               + (f". It was made on a NEWER runtime ({rt.get('version')}): updating this box first is better"
+                  if newer else ""),
+               {"preview": text, "restore": st["restore"]})
+    return 0
+
+
 def cmd_at_start(args, p: Paths, out: Out) -> int:
     """Run by autorun.sh before the runtime starts. Never fails the start: on any error the folder in place runs."""
     if not p.state_file.exists():
@@ -717,6 +1145,13 @@ def cmd_at_start(args, p: Paths, out: Out) -> int:
             if pend and not p.pending.is_dir():
                 out.log(f"the prepared update {pend.get('id')} has no {p.pending.name}: forgotten")
                 st["pending"] = None
+                save_state(p, st)
+            rest = st.get("restore")
+            if rest and (p.store / "restore" / "save.json").is_file():
+                return _restore_now(p, st, rest, out)
+            if rest:
+                out.log(f"the prepared restore of {rest.get('host')}'s save has no files in the store: forgotten")
+                st["restore"] = None
                 save_state(p, st)
             trial = st.get("trial")
             if trial:
@@ -772,9 +1207,63 @@ def _apply_now(p: Paths, st: dict, pend: dict, out: Out) -> int:
         return 0
     st.update(installed=pend["id"], previous=base_id, previous_folder=str(keep), pending=None,
               trial={"started": time.time(), "update_dir": str(update_dir), "starts": 1},
+              previous_kind="update", previous_update_dir=str(update_dir),
               last_rollback=None, last_failure=None)    # older news: the dashboard stops showing them
     save_state(p, st)
     out.log(f"installed {pend['id']}; the watcher checks its start")
+    _spawn_watch(p, out)
+    return 0
+
+
+def _restore_now(p: Paths, st: dict, rest: dict, out: Out) -> int:
+    """A prepared restore, before the runtime starts: the runtime folder copied, the save put into the copy, the
+    folders swapped (the one from before becomes _BACKUP: Go back undoes the restore), the start checked."""
+    src = p.store / "restore"
+    inst = st.get("installed")
+    update_dir = p.updates / f"{_stamp()}_restore_{re.sub(r'[^A-Za-z0-9._-]', '-', str(rest.get('host') or 'box'))}"
+    try:
+        meta = json.loads((src / "save.json").read_text(encoding="utf-8"))
+        manifest = json.loads((p.releases / inst / "manifest.json").read_text(encoding="utf-8"))
+        if (p.repo / ".git").exists():
+            raise UpdateError("the runtime is a git checkout now")
+        update_dir.mkdir(parents=True)
+        out.log(f"putting back the save of {rest.get('host')} ({rest.get('saved_at')}); the files it replaces are kept "
+                f"in {update_dir}")
+        shutil.rmtree(p.pending, ignore_errors=True)
+        _copy_runtime(p.repo, p.pending)
+        rep = restore_into(src, meta["files"], p.releases / inst / "runtime", manifest["files"], p.pending, update_dir,
+                           dry_run=False)
+        text = restore_text(rep, meta, [f"Restore of a save onto {_host()} (release {inst}), {_now_iso()}",
+                                        f"The runtime folder from before the restore: {p.backup.name} (next to the "
+                                        f"runtime folder); the files the restore replaced are also in before/"])
+        (update_dir / "report.txt").write_text(text, encoding="utf-8")
+        (update_dir / "report.json").write_text(json.dumps(
+            {"from": inst, "to": inst, "at": _now_iso(), "status": f"restored the save of {rest.get('host')} "
+             f"({rest.get('saved_at')}), being checked", "restore": rest,
+             "report": {k: v for k, v in rep.items()}}, indent=1, default=str) + "\n", encoding="utf-8")
+        if p.backup.exists():
+            shutil.rmtree(p.backup)
+        os.replace(p.repo, p.backup)
+        os.replace(p.pending, p.repo)
+    except Exception as e:  # noqa: BLE001
+        out.log(f"the save of {rest.get('host')} could not be put back, the runtime in place starts: {e}")
+        if not p.repo.exists() and p.backup.exists():
+            os.replace(p.backup, p.repo)                       # never leave the box without a runtime folder
+        shutil.rmtree(p.pending, ignore_errors=True)
+        st["restore"] = None
+        st["last_failure"] = {"id": f"restore of {rest.get('host')}'s save", "at": _now_iso(), "error": str(e)}
+        save_state(p, st)
+        try:
+            (update_dir / "report.txt").write_text(f"NOT restored: {e}\n", encoding="utf-8")
+        except OSError:
+            pass
+        return 0
+    shutil.rmtree(src, ignore_errors=True)
+    st.update(previous=inst, previous_folder=str(p.backup), restore=None,
+              trial={"started": time.time(), "update_dir": str(update_dir), "starts": 1, "kind": "restore"},
+              previous_kind="restore", previous_update_dir=str(update_dir), last_rollback=None, last_failure=None)
+    save_state(p, st)
+    out.log(f"restored the save of {rest.get('host')}; the watcher checks the start")
     _spawn_watch(p, out)
     return 0
 
@@ -813,15 +1302,23 @@ def _rollback_now(p: Paths, st: dict, out: Out) -> int:
     shutil.rmtree(p.failed, ignore_errors=True)
     os.replace(p.repo, p.failed)
     os.replace(prev, p.repo)
-    out.log(f"ROLLED BACK to {st.get('previous')}: {reason}. The version that was installed is in {p.failed.name}.")
-    note = (f"\nROLLED BACK at {_now_iso()}: {reason}\nThe runtime from before ({st.get('previous')}) is in place "
-            f"again; the one that was installed is in {p.failed.name}, with what it wrote while it ran.\n")
-    # The update's own folder: the trial's while the first start is checked, else the last one to this release
-    # (a "Go back" after the check passed).
-    update_dir = trial.get("update_dir") or _last_update_to(p, st.get("installed"))
+    if st.get("previous_kind") == "restore":
+        out.log(f"ROLLED BACK the restore: {reason}. The runtime folder with the save put back is in {p.failed.name}.")
+        note = (f"\nROLLED BACK at {_now_iso()}: {reason}\nThe runtime folder from before the restore is in place "
+                f"again; the one with the save put back is in {p.failed.name}, with what it wrote while it ran.\n")
+    else:
+        out.log(f"ROLLED BACK to {st.get('previous')}: {reason}. The version that was installed is in "
+                f"{p.failed.name}.")
+        note = (f"\nROLLED BACK at {_now_iso()}: {reason}\nThe runtime from before ({st.get('previous')}) is in place "
+                f"again; the one that was installed is in {p.failed.name}, with what it wrote while it ran.\n")
+    # The update's own folder: the trial's while the first start is checked, else the last update or restore (a
+    # "Go back" after the check passed).
+    update_dir = (trial.get("update_dir") or st.get("previous_update_dir")
+                  or _last_update_to(p, st.get("installed")))
     if update_dir:
         _note({"update_dir": str(update_dir)}, note)
     st.update(installed=st.get("previous"), previous=None, previous_folder=None, trial=None, rollback=None,
+              previous_kind=None, previous_update_dir=None,
               last_rollback={"at": _now_iso(), "reason": reason, "failed": str(p.failed)})
     save_state(p, st)
     return 0
@@ -944,7 +1441,8 @@ def cmd_watch(args, p: Paths, out: Out) -> int:
             st["last_good"] = {"id": st.get("installed"), "at": _now_iso()}
             save_state(p, st)
             _note(trial, f"\nCHECKED at {_now_iso()}: the dashboard answers and RTI accepted its configuration.\n")
-            out.log(f"update {st.get('installed')} started well")
+            out.log(("the restored box" if trial.get("kind") == "restore" else f"update {st.get('installed')}")
+                    + " started well")
             try:
                 with Lock(p):
                     prune_store(p, load_state(p), out)
@@ -999,24 +1497,38 @@ def cmd_status(args, p: Paths, out: Out) -> int:
                     status = (d / "report.txt").read_text(encoding="utf-8").splitlines()[0][:80]
             updates.append({"name": d.name, "path": str(d), "status": status})
     version = (p.repo / "VERSION").read_text().strip() if (p.repo / "VERSION").exists() else None
+    saves = []
+    if (p.store / "saves").is_dir():
+        for f in sorted((p.store / "saves").glob("rcb-box_*.tar.gz"), key=lambda f: f.stat().st_mtime, reverse=True):
+            saves.append({"name": f.name, "path": str(f), "size": f.stat().st_size})
     data = {"version": version, "installed": st.get("installed"), "previous": st.get("previous"),
-            "previous_folder": st.get("previous_folder"), "pending": st.get("pending"), "trial": st.get("trial"),
+            "previous_folder": st.get("previous_folder"), "previous_kind": st.get("previous_kind"),
+            "pending": st.get("pending"), "restore": st.get("restore"), "trial": st.get("trial"),
             "rollback": st.get("rollback"), "last_rollback": st.get("last_rollback"),
             "last_failure": st.get("last_failure"), "git_checkout": (p.repo / ".git").exists(),
-            "store": str(p.store), "updates": updates}
+            "store": str(p.store), "updates": updates, "saves": saves}
     out.result(True, f"runtime {version}, installed {st.get('installed') or '(not by the updater)'}"
-                     + (f", update {st['pending']['version']} prepared" if st.get("pending") else ""), data)
+                     + (f", update {st['pending']['version']} prepared" if st.get("pending") else "")
+                     + (f", restore of {st['restore'].get('host')}'s save prepared" if st.get("restore") else ""),
+               data)
     return 0
 
 
 def cmd_cancel(args, p: Paths, out: Out) -> int:
+    """Forgets what is prepared: an update, or a restore (only one of them can be)."""
     with Lock(p):
         st = load_state(p)
         shutil.rmtree(p.pending, ignore_errors=True)
         was = (st.get("pending") or {}).get("version")
+        rest = st.get("restore")
+        shutil.rmtree(p.store / "restore", ignore_errors=True)
         st["pending"] = None
+        st["restore"] = None
         save_state(p, st)
-    out.result(True, f"the prepared update {was or ''} is cancelled".replace("  ", " "))
+    if rest:
+        out.result(True, f"the prepared restore of {rest.get('host')}'s save is cancelled")
+    else:
+        out.result(True, f"the prepared update {was or ''} is cancelled".replace("  ", " "))
     return 0
 
 
@@ -1026,9 +1538,15 @@ def cmd_rollback(args, p: Paths, out: Out) -> int:
         prev = st.get("previous_folder")
         if not prev or not Path(prev).is_dir():
             raise UpdateError("there is no runtime from before an update to go back to")
+        if st.get("pending") or st.get("restore"):
+            raise UpdateError("an update or a restore is prepared: cancel it first")
         st["rollback"] = args.reason or "asked from the dashboard"
         save_state(p, st)
-    out.result(True, f"going back to {st.get('previous')} at the next start of the runtime (Restart to apply)")
+    if st.get("previous_kind") == "restore":
+        out.result(True, "going back to the box as it was before the restore, at the next start of the runtime "
+                         "(Restart to apply)")
+    else:
+        out.result(True, f"going back to {st.get('previous')} at the next start of the runtime (Restart to apply)")
     return 0
 
 
@@ -1126,7 +1644,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("watch", cmd_watch, "(at-start) check the first start of an update")
     sp.add_argument("--timeout", type=float, default=WATCH_S)
     add("status", cmd_status, "what is installed, prepared, and the last updates")
-    add("cancel", cmd_cancel, "forget a prepared update")
+    add("cancel", cmd_cancel, "forget a prepared update or restore")
+    add("save", cmd_save, "save this box's own files (calibration, settings, programs) into one file")
+    sp = add("restore", cmd_restore, "get a save ready to be put back at the next start")
+    sp.add_argument("save")
+    sp.add_argument("--replace", action="store_true", help="replace a restore that is prepared already")
     sp = add("rollback", cmd_rollback, "go back to the runtime from before the last update, at the next start")
     sp.add_argument("--reason")
     sp = add("check-online", cmd_check_online, "the releases on GitHub (no account needed)")
