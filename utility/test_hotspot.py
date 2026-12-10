@@ -119,6 +119,19 @@ class HotspotTest(unittest.TestCase):
             hotspot.set_on(True)
             self.assertTrue(wait_for(lambda: hotspot.status().get("state") == "failed"))
 
+    def test_new_password_only_with_a_helper_that_knows_it(self):
+        """The first hotspot image's helper has no newpass: the dashboard shows no button for it (2026-12-10)."""
+        self.assertFalse(hotspot.can_new_password())
+        with open(self.helper, "a") as f:
+            f.write('case "$1" in\n    newpass)\n        ;;\nesac\n')
+        self.assertTrue(hotspot.can_new_password())
+        fake = FakeHelper("on")
+        with mock.patch.object(hotspot.subprocess, "run", fake):
+            st = hotspot.new_password()
+        self.assertEqual(fake.calls[-1], [hotspot.SUDO, "-n", self.helper, "newpass"])
+        self.assertEqual(st["state"], "on")
+        self.assertEqual(hotspot._cache["status"]["password"], "abcdefgh2345")    # the panel sees the new one
+
 
 class PanelGettersTest(unittest.TestCase):
     def test_no_getter_hides_an_imported_module(self):
@@ -133,6 +146,7 @@ class PanelGettersTest(unittest.TestCase):
         defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
         self.assertEqual(imported & defined, set())
         self.assertIn("hotspot", defined)
+        self.assertIn("ethernet_mode", defined)
 
 
 if __name__ == "__main__":

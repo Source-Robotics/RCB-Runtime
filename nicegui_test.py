@@ -1715,6 +1715,15 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
         except Exception:
             logger.exception("password card unavailable")
 
+        # The network: the Ethernet address (automatic or a fixed one, tried 2 minutes before it is kept) and the
+        # box's own Wi-Fi hotspot (gui_network_card.py, utility/ethernet.py, utility/hotspot.py, 2026-12-10). In a try.
+        try:
+            from gui_network_card import add_network_card
+            add_network_card(is_visible=lambda: ('_active_tab_name' in globals()
+                                                 and _active_tab_name(tabs.value) == 'System Info'))
+        except Exception:
+            logger.exception("network card unavailable")
+
         # Sound through the motors: the four sounds on / off, the playing drive, Identify (gui_sound_card.py,
         # utility/sound.py, 2026-11-17). Built in a try: a failure must not break the page.
         try:

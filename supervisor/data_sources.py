@@ -19,6 +19,7 @@ from data import shared_data
 from data.shared_memory_index import ESTOP_1
 from utility.system_temperature import get_raspberry_pi_temperature
 from utility import hotspot as hotspot_mod      # not "hotspot": that is the getter below
+from utility import ethernet as ethernet_mod    # (the same rule: no getter may be named like a module)
 from supervisor import state
 
 _ip = {"v": "—", "t": 0.0}
@@ -78,6 +79,22 @@ def hotspot():
 
 def hotspot_set(on):
     hotspot_mod.set_on(bool(on))
+
+
+# --- the Ethernet address, automatic or fixed (utility/ethernet.py: reads files, changes in the background) ---
+def ethernet_available():
+    return _safe(ethernet_mod.available, False)
+
+
+def ethernet_mode():
+    """'auto', 'fixed', 'trying' (a change from the dashboard, not kept yet) or '...'."""
+    return _safe(ethernet_mod.panel_mode)
+
+
+def ethernet_auto():
+    ethernet_mod.panel_auto()
+
+
 def mem_pct():  return _safe(lambda: f"{psutil.virtual_memory().percent:.0f}%")
 def load1():    return _safe(lambda: f"{os.getloadavg()[0]:.2f}")
 

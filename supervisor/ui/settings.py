@@ -77,6 +77,11 @@ _HOTSPOT_TEXT = {"on": "ON", "off": "OFF", "starting": "...", "stopping": "...",
 if data.hotspot_available():
     switch("Wi-Fi hotspot", lambda: data.hotspot().get("state") in ("on", "starting"), data.hotspot_set,
            lambda: _HOTSPOT_TEXT.get(data.hotspot().get("state"), "..."))
+# The way back from a fixed Ethernet address set in the dashboard (2026-12-10), for when the box cannot be reached on
+# its network any more: automatic again (the router's address, else 169.254.x.x), at once and kept. Info > Network
+# shows which one is set.
+if data.ethernet_available():
+    action("Ethernet to auto", data.ethernet_auto, confirm=True)
 number("Contrast",   "contrast",   0,   255, step=16,  fmt="{:.0f}")
 number("Blink rate",  "blink_time", 0.1, 5.0, step=0.1, fmt="{:.1f}s")
 # confirmed since 2026-11-18 (review G2: one hold restarted RTI — the drives let go; it is refused while ENABLED)

@@ -1,4 +1,4 @@
-"""The box's own Wi-Fi hotspot, for the front panel (2026-12-10).
+"""The box's own Wi-Fi hotspot, for the front panel and the dashboard's Network card (gui_network_card.py) (2026-12-10).
 
 The user (2026-12-10): "could we have an option where pi servers as wifi hotspot ... and then we can connect to it and
 have gui that way? ... enable / disable that with the buttons on the control box". A phone or a laptop joins the box's
@@ -99,7 +99,7 @@ def is_on() -> bool:
     return status().get("state") in ("on", "starting")
 
 
-def set_on(on: bool) -> None:
+def set_on(on: bool, who: str = "the front panel") -> None:
     """Switch it in the background; status() shows the state asked for until the helper answers."""
     if not available():
         return
@@ -113,8 +113,30 @@ def set_on(on: bool) -> None:
         if st.get("state") == "failed":
             logger.warning("Wi-Fi hotspot %s failed: %s", "on" if on else "off", st.get("error", "?"))
         else:
-            logger.info("Wi-Fi hotspot switched %s from the front panel", "on" if on else "off")
+            logger.info("Wi-Fi hotspot switched %s from %s", "on" if on else "off", who)
         with _lock:
             _cache["status"], _cache["t"], _cache["busy"] = st, time.monotonic(), None
 
     threading.Thread(target=work, name="hotspot-switch", daemon=True).start()
+
+
+def can_new_password() -> bool:
+    """The helper knows `newpass` (a card image from 2026-12-10 on; the first hotspot image did not)."""
+    try:
+        with open(HELPER, encoding="utf-8", errors="replace") as f:
+            return "newpass)" in f.read()
+    except OSError:
+        return False
+
+
+def new_password(who: str = "the dashboard") -> dict:
+    """A new password, made by the helper (the dashboard's "New password", 2026-12-10). Blocks ~0.5 s when the
+    hotspot is on (hostapd restarts with it): call it off the page's thread. Whoever had joined has to join again."""
+    st = _run("newpass")
+    if st.get("state") == "failed":
+        logger.warning("Wi-Fi hotspot: no new password: %s", st.get("error", "?"))
+    else:
+        logger.info("Wi-Fi hotspot: a new password, from %s", who)
+    with _lock:
+        _cache["status"], _cache["t"] = st, time.monotonic()
+    return st

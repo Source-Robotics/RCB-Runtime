@@ -50,11 +50,14 @@ def _page_network(s):
     s.body(0, "IP", data.ip())
     s.body(1, "Host", data.hostname())
     s.body(2, "Port", str(SERVER_PORT))
+    if data.ethernet_available():
+        # automatic or fixed (the dashboard's Network card; Settings > "Ethernet to auto" goes back), 2026-12-10
+        s.body(3, "Eth", data.ethernet_mode())
 
 
 def _page_wifi(s):
-    """The box's own Wi-Fi hotspot (2026-12-10): what a phone needs to join it and open the dashboard. The password
-    shows here only, so only someone at the box can read it. Switched in Settings > Wi-Fi hotspot."""
+    """The box's own Wi-Fi hotspot (2026-12-10): what a phone needs to join it and open the dashboard. Switched in
+    Settings > Wi-Fi hotspot, or in the dashboard's Network card (which also shows the password and makes a new one)."""
     st = data.hotspot()
     state_ = st.get("state")
     if state_ == "on":
