@@ -18,6 +18,7 @@ import psutil
 from data import shared_data
 from data.shared_memory_index import ESTOP_1
 from utility.system_temperature import get_raspberry_pi_temperature
+from utility import hotspot
 from supervisor import state
 
 _ip = {"v": "—", "t": 0.0}
@@ -63,6 +64,20 @@ def force_confirm():
 
 
 def hostname(): return _safe(socket.gethostname)
+
+
+# --- the box's own Wi-Fi hotspot (utility/hotspot.py: cached, never blocks the panel) ---
+def hotspot_available():
+    return _safe(hotspot.available, False)
+
+
+def hotspot():
+    """{state, ssid, password, address, clients, error}; {} when it cannot be read."""
+    return _safe(hotspot.status, {})
+
+
+def hotspot_set(on):
+    hotspot.set_on(bool(on))
 def mem_pct():  return _safe(lambda: f"{psutil.virtual_memory().percent:.0f}%")
 def load1():    return _safe(lambda: f"{os.getloadavg()[0]:.2f}")
 

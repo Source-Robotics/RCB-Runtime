@@ -52,6 +52,32 @@ def _page_network(s):
     s.body(2, "Port", str(SERVER_PORT))
 
 
+def _page_wifi(s):
+    """The box's own Wi-Fi hotspot (2026-12-10): what a phone needs to join it and open the dashboard. The password
+    shows here only, so only someone at the box can read it. Switched in Settings > Wi-Fi hotspot."""
+    st = data.hotspot()
+    state_ = st.get("state")
+    if state_ == "on":
+        s.body(0, "Name", st.get("ssid", "—"))
+        s.body(1, "Pass", st.get("password", "—"))
+        s.body(2, "Open", f"{st.get('address', '—')}:{SERVER_PORT}")
+        if "clients" in st:
+            s.body(3, "Joined", st["clients"])
+    elif state_ in ("starting", "stopping"):
+        s.body(0, "Hotspot", "...")
+    elif state_ == "failed":
+        s.body(0, "Hotspot", "ERROR")
+        s.body(1, str(st.get("error", ""))[:22])
+    else:
+        s.body(0, "Hotspot", "OFF")
+        s.body(1, "Turn on: Settings,")
+        s.body(2, "Wi-Fi hotspot")
+
+
+if data.hotspot_available():
+    info_page("Wi-Fi")(_page_wifi)
+
+
 @info_page("System")
 def _page_system(s):
     s.body(0, "Temp", data.temp())

@@ -14,6 +14,7 @@ Description:
 """
 
 from supervisor import state
+from supervisor import data_sources as data
 
 SETTINGS = []   # list of item dicts, in display order
 
@@ -49,8 +50,17 @@ def action(label, run, confirm=False):
     })
 
 
+def switch(label, get, set_, value):
+    """An on/off item that is not one of state.settings: get() / set_(bool) do the work, value() is its text."""
+    SETTINGS.append({
+        "label": label, "type": "toggle", "get": get, "set": set_, "value": value,
+    })
+
+
 def value_str(item):
     """Right-hand text for an item in the list."""
+    if "value" in item:
+        return item["value"]()
     if item["type"] == "toggle":
         return "ON" if item["get"]() else "OFF"
     if item["type"] == "number":
@@ -61,6 +71,12 @@ def value_str(item):
 # ==========================================================================
 # The settings (edit this list to add/remove/reorder)
 # ==========================================================================
+# The box's own Wi-Fi network (2026-12-10): a phone or a laptop joins it and opens the dashboard; the Info page
+# "Wi-Fi" shows its name, password and address. Only on a box that has the system's helper (the card image).
+_HOTSPOT_TEXT = {"on": "ON", "off": "OFF", "starting": "...", "stopping": "...", "failed": "ERR"}
+if data.hotspot_available():
+    switch("Wi-Fi hotspot", lambda: data.hotspot().get("state") in ("on", "starting"), data.hotspot_set,
+           lambda: _HOTSPOT_TEXT.get(data.hotspot().get("state"), "..."))
 number("Contrast",   "contrast",   0,   255, step=16,  fmt="{:.0f}")
 number("Blink rate",  "blink_time", 0.1, 5.0, step=0.1, fmt="{:.1f}s")
 # confirmed since 2026-11-18 (review G2: one hold restarted RTI — the drives let go; it is refused while ENABLED)
