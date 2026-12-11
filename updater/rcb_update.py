@@ -11,7 +11,7 @@ The steps, and who runs them:
   prepare BUNDLE   the dashboard's Update card (or a person over SSH), while the runtime runs. Checks the bundle's
                    signature against the keys of the INSTALLED runtime (release/keys/*.pem), unpacks it into the store,
                    makes its Python environment from the bundle's wheels (or reuses one made for the same
-                   requirements.txt), copies the new runtime to <runtime>_PENDING, and shows what the update will do to
+                   packages), copies the new runtime to <runtime>_PENDING, and shows what the update will do to
                    the box's files (a dry run of the step below). Nothing in use is changed, except the start script
                    next to the runtime folder (autorun.sh), which gets the hook below.
   at-start         autorun.sh, at every start of the robot's service, BEFORE the runtime starts (so no file is being
@@ -311,15 +311,24 @@ def extract_release(path: Path, info: dict, p: Paths, out: Out) -> Path:
 
 
 def venv_key(manifest: dict) -> str:
-    return f"{manifest.get('python', 'cp311')}-{manifest['requirements_sha256'][:16]}"
+    """The name of the Python environment a release needs: its Python and the exact list of its wheels (every package
+    at its version). Until 2026-12-11 it was requirements.txt's hash, which pins only the packages the runtime names:
+    two bundles with the same requirements.txt could carry different versions of what those pull in, and a box kept
+    the old ones. A manifest without wheels (the tests' bundles) still names it by requirements.txt."""
+    wheels = manifest.get("wheels")
+    if wheels:
+        digest = hashlib.sha256("\n".join(sorted(wheels)).encode()).hexdigest()
+    else:
+        digest = manifest["requirements_sha256"]
+    return f"{manifest.get('python', 'cp311')}-{digest[:16]}"
 
 
 def build_venv(rel: Path, manifest: dict, p: Paths, out: Out, runner=subprocess.run) -> str:
-    """The Python environment for this release's requirements.txt, made once per requirements file."""
+    """The Python environment for this release's packages, made once per set of packages (venv_key)."""
     key = venv_key(manifest)
     target = p.venvs / key
     if (target / ".rcb-ok").exists():
-        out.log(f"Python environment {key} exists already (same requirements.txt): reused")
+        out.log(f"Python environment {key} exists already (the same packages): reused")
         return key
     wheels = rel / "wheels"
     if not wheels.is_dir():
@@ -329,6 +338,9 @@ def build_venv(rel: Path, manifest: dict, p: Paths, out: Out, runner=subprocess.
     p.venvs.mkdir(parents=True, exist_ok=True)
     pip = [str(target / "bin" / "python"), "-m", "pip", "install", "--no-cache-dir", "--no-index",
            "--disable-pip-version-check", "--find-links", str(wheels)]
+    lock = rel / "runtime" / "requirements-lock.txt"          # bundles since 2026-12-11: the exact versions
+    if lock.is_file():
+        pip += ["-c", str(lock)]
     steps = [([py, "-m", "venv", str(target)], "make it"),
              (pip + ["--upgrade", "pip", "wheel"], "pip"),
              (pip + ["-r", str(rel / "runtime" / "requirements.txt")], "the runtime's packages (a few minutes)"),

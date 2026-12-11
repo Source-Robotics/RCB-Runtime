@@ -448,5 +448,49 @@ class WholeCycle(unittest.TestCase):
         self.assertFalse(ru.rti_config_ok_since(log, t + 60))
 
 
+class PythonPackages(unittest.TestCase):
+    """2026-12-11: an environment is named by the bundle's wheels, not by requirements.txt alone, and is made with the
+    bundle's requirements-lock.txt as a constraint. (No symlinks or openssl: runs on any machine.)"""
+
+    def test_named_by_the_wheels(self):
+        base = {"python": "cp311", "requirements_sha256": "a" * 64}
+        one = dict(base, wheels=["numpy-2.3.5-cp311-cp311-linux_aarch64.whl", "pip-26.3.1-py3-none-any.whl"])
+        same = dict(base, wheels=list(reversed(one["wheels"])))
+        other = dict(base, wheels=["numpy-2.3.6-cp311-cp311-linux_aarch64.whl", "pip-26.3.1-py3-none-any.whl"])
+        self.assertEqual(ru.venv_key(one), ru.venv_key(same), "the list's order does not matter")
+        self.assertNotEqual(ru.venv_key(one), ru.venv_key(other), "same requirements.txt, other packages: its own")
+        self.assertEqual(ru.venv_key(dict(base, wheels=[])), "cp311-" + "a" * 16, "no wheels: by requirements.txt")
+
+    def test_made_with_the_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            for lock in (False, True):
+                rel = tmp / f"rel-{lock}"
+                (rel / "wheels").mkdir(parents=True)
+                (rel / "runtime").mkdir()
+                (rel / "runtime" / "requirements.txt").write_text("numpy==2.3.5\n")
+                if lock:
+                    (rel / "runtime" / "requirements-lock.txt").write_text("numpy==2.3.5\npip==26.3.1\n")
+                manifest = {"python": "cp311", "requirements_sha256": "b" * 64, "version": "1",
+                            "wheels": [f"numpy-2.3.5-{lock}.whl"]}
+                calls = []
+
+                def runner(cmd, **kw):
+                    calls.append(cmd)
+                    if cmd[1:3] == ["-m", "venv"]:
+                        Path(cmd[3]).mkdir(parents=True)            # what python -m venv makes
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                p = ru.Paths(tmp / "box" / "RCB-Runtime", store=tmp / "store")
+                key = ru.build_venv(rel, manifest, p, ru.Out(True), runner=runner)
+                self.assertTrue((p.venvs / key / ".rcb-ok").exists())
+                pip_calls = [c for c in calls if "pip" in c]
+                self.assertEqual(len(pip_calls), 2)
+                for c in pip_calls:
+                    self.assertEqual("-c" in c, lock, c)
+                    if lock:
+                        self.assertEqual(c[c.index("-c") + 1], str(rel / "runtime" / "requirements-lock.txt"))
+
+
 if __name__ == "__main__":
     unittest.main()

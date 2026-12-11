@@ -2,8 +2,10 @@ name: Release bundle
 # One release bundle of the runtime (release/build_bundle.sh): the file a robot box installs, from its image build or
 # from the dashboard's Update card (updater/rcb_update.py).
 #   a tag v*                 -> built, SIGNED and published as that tag's GitHub release
-#   a push that changes release/, updater/ or this file -> built only, unsigned, kept as the run's artifact (to try it)
-#   by hand (Actions tab)    -> built only, unsigned
+#   a push that changes release/, updater/, the requirements files or this file -> built only, unsigned, kept as the
+#                               run's artifact (to try it)
+#   by hand (Actions tab)    -> built only, unsigned; "Packages to upgrade" lets those move past requirements-lock.txt,
+#                               and the artifact then holds the new lock to commit (README, "Dependency Policy")
 #
 # Signing (the user, 2026-12-09: "sign only release tags"). The private key is the secret RCB_RELEASE_SIGNING_KEY of
 # the GitHub environment "release", which only tags v* may use (its deployment rule), so a workflow changed on a branch
@@ -18,8 +20,15 @@ on:
     paths:
       - 'release/**'
       - 'updater/**'
+      - 'requirements.txt'
+      - 'requirements-lock.txt'
       - '.github/workflows/release.yml'
   workflow_dispatch:
+    inputs:
+      lock_free:
+        description: 'Packages to upgrade, separated by spaces (or "all"); empty = exactly requirements-lock.txt'
+        required: false
+        default: ''
 
 jobs:
   bundle:
@@ -38,7 +47,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y python3.11 python3.11-venv python3.11-dev build-essential
 
+      - name: The updater's tests
+        run: |
+          cd updater
+          python3 -B -m unittest -v test_rcb_update test_settings_merge
+
       - name: Build the bundle (unsigned)
+        env:
+          RCB_LOCK_FREE: ${{ inputs.lock_free }}
         run: release/build_bundle.sh out
 
       - uses: actions/upload-artifact@v4

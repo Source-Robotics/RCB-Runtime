@@ -17,7 +17,16 @@
 #                     description/par6_description/   the PAR6 description package (release/description.txt)
 #
 # Environment: PYTHON (default python3.11), RCB_SIGNING_KEY_FILE, RCB_BUNDLE_WORK (scratch folder; default a new
-# one in /tmp), RCB_BUNDLE_REF (the tag or branch to record; default: the tag at HEAD, else the branch).
+# one in /tmp), RCB_BUNDLE_REF (the tag or branch to record; default: the tag at HEAD, else the branch), RCB_LOCK_FREE.
+#
+# The Python packages (2026-12-11): requirements.txt says what the runtime needs, requirements-lock.txt pins every
+# package at its exact version, the ones requirements.txt names and all they pull in. pip is held to the lock (-c), and
+# the build STOPS when the wheels and the lock differ: a package the lock does not pin, or a pin nothing needs.
+#   RCB_LOCK_FREE=""             the default, and always for a release tag: exactly the lock.
+#   RCB_LOCK_FREE="numpy scipy"  those packages may move to the newest version that fits the rest of the lock.
+#   RCB_LOCK_FREE=all            the lock is ignored: every package the newest that fits requirements.txt.
+# Freed, the build writes the new lock from the wheels it got, into the bundle and as OUT_DIR/requirements-lock.txt:
+# try the bundle on a box, then commit that file (README, "Dependency Policy").
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -56,6 +65,12 @@ with open(path, "w") as fh:
 PY
 REQ="$STAGE/runtime/requirements.txt"
 [ -f "$REQ" ] || fail "no requirements.txt"
+LOCK="$STAGE/runtime/requirements-lock.txt"
+FREE="${RCB_LOCK_FREE:-}"
+export RCB_LOCK_FREE="$FREE"          # the manifest records it (step 6)
+if [ -n "$FREE" ] && git -C "$REPO" describe --tags --exact-match --match 'v*' HEAD > /dev/null 2>&1; then
+  fail "HEAD is a release tag: a release is built from the committed requirements-lock.txt (RCB_LOCK_FREE='$FREE')"
+fi
 
 echo "== 2. the wheels that are not on PyPI (release/extra-wheels.txt)"
 while read -r sha url; do
@@ -65,22 +80,107 @@ while read -r sha url; do
   echo "$sha  $f" | sha256sum --check --quiet - || fail "$(basename "$url"): checksum differs"
 done < "$HERE/extra-wheels.txt"
 
-echo "== 3. download or build every wheel"
+echo "== 3. download or build every wheel, held to requirements-lock.txt${FREE:+ (free to move: $FREE)}"
+CONSTRAINTS="$WORK/constraints.txt"
+"$PY" -I - "$LOCK" "$CONSTRAINTS" "$FREE" <<'PY'
+import re, sys
+lock, out, free = sys.argv[1], sys.argv[2], sys.argv[3].split()
+norm = lambda n: re.sub(r"[-_.]+", "-", n).lower()
+kept = []
+if free != ["all"]:
+    try:
+        text = open(lock, encoding="utf-8").read()
+    except FileNotFoundError:
+        sys.exit("build_bundle: no requirements-lock.txt in the runtime; make one: RCB_LOCK_FREE=all")
+    pinned = set()
+    for line in text.splitlines():
+        line = line.split("#")[0].strip()
+        if not line:
+            continue
+        m = re.fullmatch(r"([A-Za-z0-9._-]+)==([^\s;]+)", line)
+        if not m:
+            sys.exit(f"build_bundle: requirements-lock.txt: not 'name==version': {line!r}")
+        pinned.add(norm(m[1]))
+        if norm(m[1]) not in {norm(f) for f in free}:
+            kept.append(line)
+    for f in free:
+        if norm(f) not in pinned:
+            print(f"   note: {f} is not in requirements-lock.txt (a new package, or a typo?)")
+with open(out, "w", encoding="utf-8") as fh:
+    fh.write("".join(f"{line}\n" for line in kept))
+print(f"   {len(kept)} packages held at the lock's version")
+PY
 "$PY" -m venv "$WORK/venv"
-"$WORK/venv/bin/python" -m pip install -q --upgrade pip wheel
-"$WORK/venv/bin/python" -m pip wheel -q -w "$STAGE/wheels" pip wheel
-"$WORK/venv/bin/python" -m pip wheel -q \
+"$WORK/venv/bin/python" -m pip install -q --upgrade -c "$CONSTRAINTS" pip wheel
+"$WORK/venv/bin/python" -m pip wheel -q -c "$CONSTRAINTS" -w "$STAGE/wheels" pip wheel
+"$WORK/venv/bin/python" -m pip wheel -q -c "$CONSTRAINTS" \
   --build-constraint "$HERE/build-constraints.txt" \
   --find-links "$WORK/extra" \
   -r "$REQ" -w "$STAGE/wheels"
 
-echo "== 4. prove it: a fresh environment from the wheels alone (--no-index: nothing from the network)"
+echo "== 3b. the wheels against the lock"
+"$PY" -I - "$STAGE/wheels" "$LOCK" "$FREE" "$OUT" "${COMMIT:0:12}" "$CREATED" <<'PY'
+import os, re, sys
+wheels, lock, free, out, commit, created = sys.argv[1:]
+norm = lambda n: re.sub(r"[-_.]+", "-", n).lower()
+have = {}
+for f in os.listdir(wheels):
+    if f.endswith(".whl"):
+        name, version = f.split("-")[:2]          # a wheel's file name: name-version-[build-]python-abi-platform.whl
+        have[norm(name)] = version
+old = {}
+if os.path.exists(lock):
+    for line in open(lock, encoding="utf-8").read().splitlines():
+        line = line.split("#")[0].strip()
+        if "==" in line:
+            name, version = line.split("==", 1)
+            old[norm(name.strip())] = version.strip()
+if not free:
+    unpinned = sorted(f"{n}=={have[n]}" for n in have if n not in old)
+    unneeded = sorted(f"{n}=={old[n]}" for n in old if n not in have)
+    differ = sorted(f"{n}: lock {old[n]}, wheel {have[n]}" for n in have if n in old and have[n] != old[n])
+    if unpinned or unneeded or differ:
+        for what, items in (("pip took packages the lock does not pin", unpinned),
+                            ("the lock pins packages nothing needs any more", unneeded),
+                            ("a wheel differs from its pin", differ)):
+            if items:
+                print(f"build_bundle: {what}: {' '.join(items)}", file=sys.stderr)
+        sys.exit("build_bundle: requirements-lock.txt does not match requirements.txt. Build once with "
+                 "RCB_LOCK_FREE=<the packages concerned> (or all), try that bundle on a box, then commit the "
+                 "requirements-lock.txt it writes (README, \"Dependency Policy\")")
+    print(f"   {len(have)} wheels, each exactly as requirements-lock.txt pins it")
+    sys.exit(0)
+head = f"""\
+# EVERY Python package of the robot box, at its exact version. requirements.txt says what the runtime needs; this file
+# pins those AND everything they pull in, so a bundle built later holds the same packages as the one that was tested.
+# The bundle build (release/build_bundle.sh) stops when pip wants a package this file does not pin, and the box, the
+# image and scripts/install.sh install with it as a constraint (pip -c).
+#
+# Made by the bundle build, not by hand: to upgrade a package or add one, see the README, "Dependency Policy".
+# For the robot box only: Linux aarch64, Python 3.11 (pip's choices there).
+#
+# Made {created} by release/build_bundle.sh at {commit}, free to move: {free}.
+"""
+text = head + "".join(f"{n}=={have[n]}\n" for n in sorted(have))
+for path in (lock, os.path.join(out, "requirements-lock.txt")):
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+moved = [f"{n} {old[n]} -> {have[n]}" for n in sorted(have) if n in old and old[n] != have[n]]
+new = [f"{n}=={have[n]}" for n in sorted(have) if n not in old]
+gone = [f"{n}=={old[n]}" for n in sorted(old) if n not in have]
+print(f"   NEW LOCK ({len(have)} packages), in the bundle and in {out}/requirements-lock.txt: commit it once the "
+      f"bundle has proven itself on a box")
+for what, items in (("moved", moved), ("new", new), ("gone", gone)):
+    print(f"   {what}: {', '.join(items) if items else 'none'}")
+PY
+
+echo "== 4. prove it: a fresh environment from the wheels alone (--no-index: nothing from the network), as a box makes it"
 "$PY" -m venv "$WORK/verify"
-"$WORK/verify/bin/python" -m pip install -q --no-index --find-links "$STAGE/wheels" --upgrade pip wheel
-"$WORK/verify/bin/python" -m pip install -q --no-index --find-links "$STAGE/wheels" -r "$REQ"
+"$WORK/verify/bin/python" -m pip install -q --no-index --find-links "$STAGE/wheels" -c "$LOCK" --upgrade pip wheel
+"$WORK/verify/bin/python" -m pip install -q --no-index --find-links "$STAGE/wheels" -c "$LOCK" -r "$REQ"
 "$WORK/verify/bin/python" -c '
 import importlib
-for name in ("numpy", "scipy", "ruckig", "toppra", "pinocchio", "coal", "pinokin", "roboticstoolbox",
+for name in ("numpy", "scipy", "ruckig", "toppra", "pinocchio", "coal", "roboticstoolbox",
              "spatialmath", "zmq", "can", "nicegui", "psutil", "serial", "PIL"):
     importlib.import_module(name)
 print("   the main packages import")'
@@ -130,6 +230,8 @@ manifest = {
     "format": 1, "name": "rcb-runtime", "version": version, "commit": commit, "ref": ref, "created": created,
     "python": "cp311", "platform": "linux_aarch64", "pip": pip_version,
     "requirements_sha256": sha(os.path.join(rt, "requirements.txt")),
+    "lock_sha256": sha(os.path.join(rt, "requirements-lock.txt")),
+    "lock_free": os.environ.get("RCB_LOCK_FREE") or None,
     "schemas": schemas,
     "description": {"url": d_url, "commit": d_ref, "version": m.group(1) if m else None},
     "wheels": sorted(os.listdir(os.path.join(stage, "wheels"))),

@@ -1,8 +1,11 @@
 # RCB Control Runtime Python dependencies
-# Created: 2026-06-29 UTC; last reviewed: 2026-11-27 UTC (+ mcap / zstandard / lz4: the PC recorder's MCAP files,
-#   robotclient/recording — see the last section). 2026-10-06 UTC: pinokin 0.1.6 -> 0.1.8: adds CollisionChecker for
-#   the self-collision tools; nothing in the runtime imports pinokin any more — motion/cartesian_paths.py uses
-#   spatialmath.
+# Created: 2026-06-29 UTC; last reviewed: 2026-12-11 UTC.
+#
+# 2026-12-11 — pinokin removed: nothing imports it (motion/cartesian_paths.py moved to spatialmath before 2026-08-08;
+#   0.1.8, pinned 2026-10-06 for its collision checker, was never used: the self-collision check uses coal directly).
+#   It was the only package not on PyPI. numba, which came with it, is pinned on its own. And requirements-lock.txt
+#   now pins every package these pull in (126 in all): see it and the README, "Dependency Policy".
+# 2026-11-27 — + mcap / zstandard / lz4: the PC recorder's MCAP files, robotclient/recording (the last section).
 #
 # 2026-08-08 — audited every third-party import in the tree against this file. Added
 #   `pinokin` (see below): it was imported by motion/cartesian_paths.py and installed in
@@ -21,7 +24,7 @@
 #   cascade that does not converge. It is now load-bearing for safety, not a nicety.
 #
 # Pinned to the versions verified on the robot, in .venv.
-# Install with:  pip install -r requirements.txt
+# Install with:  pip install -r requirements.txt -c requirements-lock.txt   (scripts/install.sh does)
 #
 # Target: Raspberry Pi 5, Python 3.11+ (RT kernel, Ubuntu).
 # Versions are pinned (==) for reproducible installs. Bump deliberately.
@@ -48,14 +51,12 @@ xacrodoc==2.0.2
 xacro==2.1.1
 rospkg==1.6.3
 catkin-pkg==1.1.1
-pin==3.9.0                                       # Pinocchio — default FK/Jacobian backend
+pin==3.9.0                                       # Pinocchio — default FK/Jacobian backend; brings coal, the
+                                                 # self-collision check's distance queries (utility/self_collision.py)
 cmeel-urdfdom==4.0.1                             # ABI match for pin==3.9.0 (liburdfdom_sensor.so.4.0)
 cmeel-tinyxml2==10.0.0                           # ABI match for pin==3.9.0 (libtinyxml2.so.10)
-pinokin==0.1.8                                   # Pinocchio FK/IK + coal CollisionChecker (new in 0.1.8) — the
-                                                 # self-collision tools (tools/self_collision_capsules.py). Pinned
-                                                 # 2026-08-08 at 0.1.6 when motion/cartesian_paths.py imported it;
-                                                 # nothing in the runtime imports it since (spatialmath took over).
-                                                 # Wheels: github.com/Jepson2k/pinokin/releases (not on PyPI).
+numba==0.68.1                                    # speeds up tools/self_collision_capsules.py (offline; it runs
+                                                 # without numba, slowly). Came with pinokin until 2026-12-11.
 
 # ── Numerics ─────────────────────────────────────────────────────────────────
 numpy==2.3.5

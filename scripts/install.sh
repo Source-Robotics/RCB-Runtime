@@ -69,8 +69,19 @@ say "Creating virtual environment at ${VENV_DIR}"
 # shellcheck source=/dev/null
 source "${VENV_DIR}/bin/activate"
 
+# requirements-lock.txt (2026-12-11): every package at the version the robot box has, also the ones requirements.txt
+# does not name. It is pip's choice on the box (Linux aarch64, Python 3.11); another machine installs without it.
+LOCK="${ROOT_DIR}/requirements-lock.txt"
+LOCK_ARGS=()
+if [[ -f "${LOCK}" && "$(uname -m)" == "aarch64" ]] && python -c 'import sys; sys.exit(sys.version_info[:2] != (3, 11))'; then
+    LOCK_ARGS=(-c "${LOCK}")
+    say "Package versions: requirements-lock.txt (as on the robot box)"
+else
+    warn "Not Linux aarch64 with Python 3.11: requirements.txt's pins only, the other packages the newest that fit"
+fi
+
 say "Installing Python tooling"
-python -m pip install --upgrade pip wheel
+python -m pip install --upgrade ${LOCK_ARGS[@]+"${LOCK_ARGS[@]}"} pip wheel
 
 say "Removing the old robotics-toolbox fork, if this .venv has it"
 # (2026-11-15) The fork and the official package write the same roboticstoolbox/ folder: installing over the fork
@@ -82,8 +93,7 @@ RTB_REQUIREMENT="$(grep '^roboticstoolbox-python==' "${REQUIREMENTS}")"
 python -m pip install --only-binary=:all: --no-deps "${RTB_REQUIREMENT}"
 
 say "Downloading the wheels that are not on PyPI (release/extra-wheels.txt)"
-# (2026-12-09, measured on a fresh robot box) pinokin is not on PyPI: without its wheel pip stops with "No matching
-# distribution found for pinokin". Each file is checked against its pinned SHA-256.
+# None since 2026-12-11 (pinokin was the only one). Each file is checked against its pinned SHA-256.
 EXTRA_WHEELS="$(mktemp -d)"
 trap 'rm -rf "${EXTRA_WHEELS}"' EXIT
 while read -r sha url; do
@@ -100,7 +110,7 @@ done < "${ROOT_DIR}/release/extra-wheels.txt"
 say "Installing Python dependencies from requirements.txt"
 # --build-constraint: ruckig's source needs an older scikit-build-core to build (release/build-constraints.txt).
 python -m pip install --build-constraint "${ROOT_DIR}/release/build-constraints.txt" \
-    --find-links "${EXTRA_WHEELS}" -r "${REQUIREMENTS}"
+    --find-links "${EXTRA_WHEELS}" ${LOCK_ARGS[@]+"${LOCK_ARGS[@]}"} -r "${REQUIREMENTS}"
 
 say "Creating runtime directories"
 mkdir -p "${ROOT_DIR}/logs" "${ROOT_DIR}/temp_data"
