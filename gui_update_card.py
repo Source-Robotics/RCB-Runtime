@@ -123,6 +123,7 @@ def ask_restart(shared_data, title: str, text: str, then=None, who: str = "dashb
 def add_update_card(shared_data):
     busy = {"on": False}
     last = {"status": {}}
+    refused = {"bundle": None}                           # the last file refused as unsigned (the retry button)
 
     with ui.card().classes("w-full mt-2"):
         ui.label("Update").classes(HEAD)
@@ -133,6 +134,11 @@ def add_update_card(shared_data):
             ui.upload(label="…or upload a bundle (.rcb)", auto_upload=True, max_files=1,
                       on_upload=lambda e: _uploaded(e)).props("accept=.rcb flat dense").classes("w-72")
             trust = ui.checkbox("I trust this file: install it even if no key of this box signed it")
+        # Refused as unsigned (2026-12-11): the file is on the box already, so it is offered again here, trusted,
+        # instead of a second upload (a bundle is ~300 MB).
+        with ui.row().classes("items-center gap-3 w-full") as retry:
+            retry_text = ui.label("").classes("text-sm text-amber-800")
+            retry_btn = ui.button("I trust this file: install it", icon="verified_user").props("dense")
         releases = ui.column().classes("w-full gap-1")
         stage = ui.label("").classes("text-xs text-gray-600")
         log = ui.log(max_lines=300).classes("w-full h-36 text-xs font-mono")
@@ -163,7 +169,7 @@ def add_update_card(shared_data):
 
     def set_busy(on: bool):
         busy["on"] = on
-        for b in (check_btn, apply_btn, cancel_btn, back_btn):
+        for b in (check_btn, apply_btn, cancel_btn, back_btn, retry_btn):
             b.set_enabled(not on)
 
     async def guarded(coro_fn):
@@ -215,14 +221,27 @@ def add_update_card(shared_data):
         except OSError as exc:
             report_view.set_text(f"cannot read the report: {exc}")
 
-    async def prepare(bundle: str):
-        args = ["prepare", bundle] + (["--allow-unsigned"] if trust.value else [])
+    async def prepare(bundle: str, trusted: bool | None = None):
+        """trusted: None = the checkbox decides; True = the person said so for this file (the retry button)."""
+        retry.set_visibility(False)
+        allow = trust.value if trusted is None else trusted
+        args = ["prepare", bundle] + (["--allow-unsigned"] if allow else [])
         res = await run_updater(args, on_msg)
         if res.get("ok"):
+            refused["bundle"] = None
             preview.set_text((res.get("data") or {}).get("preview", ""))
             ui.notify(res.get("message", ""), type="positive", timeout=10000)
         else:
             ui.notify(res.get("message", ""), type="negative", timeout=15000)
+            if (res.get("data") or {}).get("unsigned") and not allow:
+                retry_text.set_text(f"{Path(bundle).name} is not signed by a key this box knows. Install it only if "
+                                    f"you trust where the file came from:")
+                refused["bundle"] = bundle
+                retry.set_visibility(True)
+
+    def retry_trusted():
+        if refused["bundle"]:
+            return guarded(lambda: prepare(refused["bundle"], trusted=True))
 
     async def check_online():
         res = await run_updater(["check-online"], on_msg)
@@ -284,6 +303,7 @@ def add_update_card(shared_data):
 
     check_btn.on_click(lambda: guarded(check_online))
     cancel_btn.on_click(lambda: guarded(cancel))
+    retry_btn.on_click(retry_trusted)
     apply_btn.on_click(lambda: ask_restart(
         shared_data, "Install the update now?",
         "Every runtime process stops (the arm goes LIMP: it must be parked or supported; homing is cleared), the "
@@ -291,6 +311,7 @@ def add_update_card(shared_data):
         "version by itself. The files from before stay on the box with a report."))
     back_btn.on_click(go_back)
     ready.set_visibility(False)
+    retry.set_visibility(False)                          # shown after a refusal as unsigned
     back_btn.set_visibility(False)
     log.set_visibility(False)                            # shown once the updater says something
     report_view.set_visibility(False)                    # shown with a report

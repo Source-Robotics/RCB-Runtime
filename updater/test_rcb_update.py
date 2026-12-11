@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests of rcb_update.py on folders made here (Linux: symlinks, openssl).   python3 -m unittest -v test_rcb_update
 (from this folder). No Python environment is built: the store gets a ready-made one for the bundle's requirements."""
+import contextlib
 import hashlib
 import io
 import json
@@ -173,6 +174,12 @@ class WholeCycle(unittest.TestCase):
             ru.verify_bundle(tampered, self.box / "release" / "keys")
         self.assertEqual(self.run_cmd("prepare", str(unsigned), "--repo", str(self.box), "--any-machine"), 2)
         self.assertFalse(self.box.with_name("RCB-Runtime_PENDING").exists())
+        # the dashboard learns why, to offer the same file again (2026-12-11)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.run_cmd("--json", "prepare", str(unsigned), "--repo", str(self.box), "--any-machine")
+        res = json.loads(buf.getvalue().strip().splitlines()[-1])
+        self.assertEqual((res["ok"], res["data"]), (False, {"unsigned": True, "bundle": str(unsigned)}))
 
         (self.tmp / "Desktop" / "autorun.sh").write_text("#!/bin/bash\n# edited by hand on this box\n")
         self.assertEqual(self.run_cmd("prepare", str(good), "--repo", str(self.box), "--any-machine"), 0)

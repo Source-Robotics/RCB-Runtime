@@ -104,7 +104,12 @@ CACHE_DIRS = {".pytest_cache", ".ruff_cache", ".mypy_cache", ".cache", "node_mod
 
 
 class UpdateError(Exception):
-    """The step is refused or failed; the message says why, for a person."""
+    """The step is refused or failed; the message says why, for a person. `data` goes into the --json result, for the
+    dashboard (e.g. {"unsigned": True}: it offers to install the same file again, trusted)."""
+
+    def __init__(self, message: str, data: dict | None = None):
+        super().__init__(message)
+        self.data = data or {}
 
 
 # ------------------------------------------------------------------------------------------------- output
@@ -916,7 +921,7 @@ def cmd_prepare(args, p: Paths, out: Out) -> int:
         elif not args.allow_unsigned:
             raise UpdateError("the bundle is not signed by a key this box knows (release/keys): refused. Install it "
                               "only if you trust where the file came from (--allow-unsigned / the dashboard's "
-                              "'I trust this file')")
+                              "'I trust this file')", {"unsigned": True, "bundle": str(bundle)})
         else:
             out.log("signature: " + ("none" if info["signature"] == "none" else "by an unknown key")
                     + " — installed because the person said they trust the file")
@@ -1682,7 +1687,7 @@ def main(argv=None) -> int:
     try:
         return args.fn(args, p, out)
     except UpdateError as e:
-        out.result(False, str(e))
+        out.result(False, str(e), e.data)
         return 2
 
 
