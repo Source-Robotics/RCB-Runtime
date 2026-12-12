@@ -1007,12 +1007,13 @@ def main():
 
     def _drive_checks_at_start():
         """The start's drive checks (utility/drive_checks.py, 2026-11-17, user): each drive holds the gains and limits
-        RTI sent (from the start-up read; skipped when a homing ran meanwhile — its current limit is the homing's), and
-        each is the product its XML's <driver_type> declares. Once, at DRIVE_CHECKS_TICK. A gains mismatch is a
-        warning; a product mismatch a hard error re-raised every tick (the arm cannot be enabled)."""
+        RTI sent (from the start-up read; when a homing ran meanwhile, all but the current limit — the homing sets its
+        own; 2026-12-12, before: none), and each is the product its XML's <driver_type> declares. Once, at
+        DRIVE_CHECKS_TICK. A gains mismatch is a warning; a product mismatch a hard error re-raised every tick (the arm
+        cannot be enabled)."""
         from utility.drive_checks import (BRAKE, BRAKE_ON_IDLE, GAIN_NAMES, SETPOINT_RUN_ON, SPEED_AND_CURRENT,
                                           gains_mismatches, product_mismatch, sent_values,
-                                          without_missing_in_firmware)
+                                          without_homing_limit, without_missing_in_firmware)
         from utility.drive_params import READ, SLOTS, UNKNOWN
         vals, states = shared_data.rti["drive_params"], shared_data.rti["drive_params_state"]
         nodes = [(f"J{j + 1}", j, sent_values(motor_KPP[j], motor_KPV[j], motor_KIV[j], motor_KPIQ[j], motor_KIIQ[j],
@@ -1036,7 +1037,9 @@ def main():
         unread, unnamed = [], []
         older = []                       # the drives whose firmware has no parameter 94 (before 111): not judged on it
         for label, node, sent, driver_type in nodes:
-            if read_done and not homing_ran:
+            if read_done:
+                if homing_ran:                   # Home pressed in the first 12 s: the current limit may be the homing's
+                    sent = without_homing_limit(sent)
                 asked = len(sent)
                 sent = without_missing_in_firmware(sent, [n for n in sent if int(states[node * SLOTS + n]) == UNKNOWN])
                 if len(sent) < asked:
@@ -1071,9 +1074,8 @@ def main():
             if why:
                 found.append(f"{label}:DRIVE_PRODUCT_MISMATCH")
                 log_startup.error("%s: %s — not the drive the robot XML describes: the arm cannot be enabled", label, why)
-        if not read_done or homing_ran:
-            log_startup.warning("the drives' gains were not checked: %s", "a homing ran during the start-up read"
-                                if homing_ran else "the start-up parameter read had not finished")
+        if not read_done:
+            log_startup.warning("the drives' gains were not checked: the start-up parameter read had not finished")
         if unread:
             log_startup.warning("not checked, the drive did not answer the start-up read of what RTI sent it: %s",
                                 ", ".join(unread))
@@ -1086,9 +1088,11 @@ def main():
         products = ("every drive is the product its XML declares" if not unnamed else
                     f"every drive that identified itself is the product its XML declares ({', '.join(unnamed)} did "
                     f"not)")
-        holds = ("" if not read_done or homing_ran else
+        holds = ("" if not read_done else
                  " and holds what RTI sent" if not unread else
                  f" and holds what RTI sent, of what it answered ({', '.join(unread)} not read)")
+        if holds and homing_ran:
+            holds += " (not judged: the current limit — a homing ran during the read)"
         log_startup.info("drive checks at start: %s", ", ".join(found) if found else products + holds)
         _drive_check_found[:] = found
         if found:

@@ -277,6 +277,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- The start-up drive check (about 12 s after the robot software starts) no longer skips the drives' gains when a
+  homing is started before it: it checks every value except the current limit, which the homing changes on purpose.
+  Before, Home pressed in the first 12 s left the gains unchecked until the next start.
 - Queued moves (EXEC): the first move after EXEC mode was entered could start with a jolt. If the arm was still moving
   at the moment the mode was entered (settling right after an enable, sagging under a payload that was not declared
   yet, or moved by hand), the first tick of the next move, however much later it came, carried a wrong inertia

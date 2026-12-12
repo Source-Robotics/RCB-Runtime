@@ -4,8 +4,9 @@
   sent it (parameters 8-17: Kpp, Kpv, Kiv, Kpiq, Kiiq, KP, KD, the velocity, current and voltage limits; and on the
   joints 18, brake on idle — review D12, 2026-11-20 —, 51, the speed estimate, where the robot XML sets one — T8,
   2026-12-01 —, 50, its kind, the same — 2026-12-03 —, and 94, the setpoint run-on time, the same — 2026-12-10; a
-  drive whose firmware has no parameter 94 is not judged on it). One that holds another value lost a config frame (or
-  was changed by someone else since):
+  drive whose firmware has no parameter 94 is not judged on it). When a homing ran during the read, every value but
+  the current limit is judged (2026-12-12, without_homing_limit; before, none was). One that holds another value lost
+  a config frame (or was changed by someone else since):
   J<n>:GAINS_MISMATCH_WARNING, with both values in the log. A check only — the tick-50 / 150 / 300 re-send block stays
   exactly as it is; a joint found coasting is sent brake again, one without its speed estimate or current gains is
   sent those again, one without its setpoint run-on time is sent that again (RTI).
@@ -47,6 +48,10 @@ BRAKE = 1.0
 # read "no such parameter" and ignores the write: not a lost frame, so not judged (without_missing_in_firmware).
 SETPOINT_RUN_ON = 94
 SINCE_FIRMWARE_111 = frozenset({SETPOINT_RUN_ON})
+# Parameter 16, the current limit: the one value a homing changes on a drive (robotics/homing: its own limit for the
+# approach and the stall, RTI's back after each joint, sent with RTI's own velocity limit). A gripper's firmware
+# calibration pushes with a limit of its own and leaves 16 alone (drive firmware 110, Calibrate_gripper).
+CURRENT_LIMIT = 16
 
 
 def held_voltage_limit(sent_mv: float) -> float:
@@ -83,6 +88,13 @@ def without_missing_in_firmware(sent: dict, unknown) -> dict:
     neither a lost frame nor a read that failed. Every other number stays — a drive that does not know a gain or a
     limit is a fault to show."""
     return {n: v for n, v in sent.items() if not (n in SINCE_FIRMWARE_111 and n in unknown)}
+
+
+def without_homing_limit(sent: dict) -> dict:
+    """`sent` without the current limit (CURRENT_LIMIT, parameter 16), for a start-up read taken while a homing ran
+    (2026-12-12): the drive may then hold the homing's limit or RTI's, both right. Every other value is judged as
+    without a homing. A new dict; `sent` is not changed."""
+    return {n: v for n, v in sent.items() if n != CURRENT_LIMIT}
 
 
 def gains_mismatches(sent: dict, held: dict) -> list:
