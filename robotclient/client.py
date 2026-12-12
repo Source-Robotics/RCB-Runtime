@@ -2872,13 +2872,14 @@ class RobotClient:
         """
         self._immediate("unsubscribe_telemetry", [])
 
-    def stop(self, wait: bool | None = None, *, kind: str | None = None) -> None:
+    def stop(self, wait: bool | None = None, *, kind: str | float | None = None) -> None:
         """Stop the robot's motion and cancel every queued move.
 
         In EXEC mode the arm brakes along its planned path and holds there, still
-        in EXEC mode. The braking is smooth or quick (`kind`): both ramp the
-        braking in and out, each joint within its stop limits in the robot XML
-        (`<stop_limits>`); from full speed a PAR6 is at rest within about 0.7 s.
+        in EXEC mode. The braking is smooth, quick or in between (`kind`): each
+        ramps the braking in and out, each joint within its stop limits in the
+        robot XML (`<stop_limits>`); from full speed a PAR6 is at rest within
+        about 1.3 s (J1, smooth; most joints within 0.8 s).
         Every client's queued moves are cancelled: those commands fail with
         `STOPPED`, and the gripper's jaws stop where they are. The robot accepts
         new moves at once, and the next one starts where the arm stopped. The
@@ -2899,20 +2900,28 @@ class RobotClient:
             kind: How the arm brakes in EXEC mode. `"smooth"`: the joints' smooth
                 stop, the gentlest on the arm and the payload. `"quick"`: the
                 joints' quick stop, the shortest stopping distance, with a short
-                ramp (about 0.03 s on a PAR6). `None`: the robot's default,
-                `config/system.xml` `<stop_kind>` (`"smooth"` as shipped). A stop
-                already braking only ever gets quicker. Letter case and spaces
-                around the word do not matter. Ignored outside EXEC mode.
+                ramp (about 0.03 s on a PAR6). A number from 0 to 100: a stop in
+                between, in percent from smooth (`0`, the same as `"smooth"`) to
+                quick (`100`, the same as `"quick"`): the time the braking takes
+                to build up, and the braking, move evenly from the smooth stop's
+                to the quick stop's, so the stopping time does too (a PAR6's J3
+                from full speed: 0.68 s smooth, about 0.50 s at `50`, 0.25 s
+                quick). `None`: the robot's default, `config/system.xml`
+                `<stop_kind>` (`"smooth"` as shipped). A stop already braking only
+                ever gets quicker: a softer kind is ignored. Letter case and
+                spaces around the word do not matter. Ignored outside EXEC mode.
 
         Raises:
-            CommandRejected: `kind` is not one of the two words, or RTI refused it or
-                did not answer within 1 s (`Errors:`). The arm stops all the same.
+            CommandRejected: `kind` is not `"smooth"`, `"quick"` or a number from 0
+                to 100, or RTI refused it or did not answer within 1 s
+                (`Errors:`). The arm stops all the same.
             RobotTimeout: The robot did not answer within 5 s, or, with `wait`, the
                 arm had not stopped within 10 s.
             RobotConnectionError: The client is not connected.
 
         Errors:
-            BAD_ARGS: `kind` is not `"smooth"`, `"quick"` or `None`. The arm stops
+            BAD_ARGS: `kind` is not `"smooth"`, `"quick"`, a number from 0 to 100
+                or `None` (`True` / `False` are not numbers here). The arm stops
                 with the robot's default kind.
             RTI_REFUSED: RTI could not read the stop it was sent: a fault, not something
                 a program causes. RTI.log has the details.
@@ -2934,6 +2943,8 @@ class RobotClient:
             >>> robot.stop(wait=True)
             >>> robot.move_joints(0, -105, 165, 0, -30, 180)
             >>> robot.stop(kind="quick")
+            >>> robot.move_joints(90, -105, 165, 0, -30, 180)
+            >>> robot.stop(kind=50)
         """
         self._state_change("stop", wait, lambda s: s.get("mode") == "IDLE"
                            or (s.get("mode") == "EXEC" and not s.get("exec_stopping")), what="stop",
@@ -3103,12 +3114,13 @@ class RobotClient:
                                        "control box); the arm is not homed — bring it to its park pose and home it "
                                        "again")
 
-    def pause(self, wait: bool | None = None, *, kind: str | None = None) -> None:
+    def pause(self, wait: bool | None = None, *, kind: str | float | None = None) -> None:
         """Pause the running program: brake along its path and hold.
 
-        The arm brakes along its planned path, smooth or quick as `stop()` does
-        (`kind`), and holds there in EXEC mode. Nothing is cancelled: moves
-        queued later wait too, and `resume()` continues from exactly this point.
+        The arm brakes along its planned path, smooth, quick or in between as
+        `stop()` does (`kind`), and holds there in EXEC mode. Nothing is
+        cancelled: moves queued later wait too, and `resume()` continues from
+        exactly this point.
         Entering or leaving EXEC mode, or `stop()`, ends the pause. While a stop
         is braking, the robot ignores a pause.
 
@@ -3120,21 +3132,24 @@ class RobotClient:
                 planned motion has come to rest.
                 `None` follows the client's `sync` setting.
             kind: How the arm brakes. `"smooth"`: the joints' smooth stop.
-                `"quick"`: the joints' quick stop, the shortest distance. `None`:
-                the robot's default, `config/system.xml` `<stop_kind>` (`"smooth"`
-                as shipped). A pause already braking only ever gets quicker.
+                `"quick"`: the joints' quick stop, the shortest distance. A number
+                from 0 to 100: in between, in percent from smooth (`0`) to quick
+                (`100`), as `stop()` describes. `None`: the robot's default,
+                `config/system.xml` `<stop_kind>` (`"smooth"` as shipped). A pause
+                already braking only ever gets quicker: a softer kind is ignored.
                 Letter case and spaces around the word do not matter.
 
         Raises:
-            CommandRejected: The robot is not in EXEC mode, or `kind` is not one of
-                the two words. Or RTI refused it or did not answer within 1 s
-                (`Errors:`).
+            CommandRejected: The robot is not in EXEC mode, or `kind` is not
+                `"smooth"`, `"quick"` or a number from 0 to 100. Or RTI refused it
+                or did not answer within 1 s (`Errors:`).
             RobotTimeout: The robot did not answer within 5 s, or, with `wait`, did
                 not report the program paused within 10 s.
             RobotConnectionError: The client is not connected.
 
         Errors:
-            BAD_ARGS: `kind` is not `"smooth"`, `"quick"` or `None`. Nothing
+            BAD_ARGS: `kind` is not `"smooth"`, `"quick"`, a number from 0 to 100
+                or `None` (`True` / `False` are not numbers here). Nothing
                 changes: the program keeps running.
             RTI_REFUSED: RTI could not read the stop kind it was sent: a fault, not
                 something a program causes. RTI.log has the details.

@@ -625,7 +625,7 @@ class DryRunRobotClient(RobotClient):
         del wait
         self._mode = "EXEC"
 
-    def stop(self, wait: bool | None = None, *, kind: str | None = None) -> None:
+    def stop(self, wait: bool | None = None, *, kind: str | float | None = None) -> None:
         """Cancel every queued move not planned yet, as the robot's stop does.
 
         Each move queued since the program last planned (any wait, `get_joints()`,
@@ -639,7 +639,8 @@ class DryRunRobotClient(RobotClient):
         Args:
             wait: Ignored: a dry run has nothing to wait for.
             kind: Ignored: a dry run does not brake. The live robot takes
-                `"smooth"`, `"quick"` or `None` (its default).
+                `"smooth"`, `"quick"`, a number from 0 to 100 between them (0 =
+                smooth, 100 = quick) or `None` (its default).
 
         See also:
             `clear_errors()`, `wait_idle()`
@@ -660,7 +661,7 @@ class DryRunRobotClient(RobotClient):
         if self._mode != "EXEC":
             self._mode = "IDLE"
 
-    def pause(self, wait: bool | None = None, *, kind: str | None = None) -> None:
+    def pause(self, wait: bool | None = None, *, kind: str | float | None = None) -> None:
         del wait, kind
         return None
 

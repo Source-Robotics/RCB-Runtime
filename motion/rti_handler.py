@@ -23,7 +23,10 @@ Sub-states (handler-local, not in the global state machine — see plan §3):
     stopping_clean  PC ended motion (UDP CMD_STOP or TCP release). Brakes to rest within the
                     limits (2026-10-11), holds 0.5 s, then → connected. No error latched.
     stopping_error  timeout / packet loss / a refused command (the strict checks). Brakes to rest
-                    within the limits, THEN the error is latched (→ ACTIVE_ERROR).
+                    within the limits, THEN the error is latched (→ ACTIVE_ERROR). Also an error
+                    latched elsewhere that the arm brakes for before the hold (brake_for_error(),
+                    utility/error_checks.BRAKE_FIRST_KEYS, 2026-12-12): the same quick stop, nothing
+                    raised (the error is latched already); ACTIVE_ERROR once error_braked().
 
 Hot-path discipline (CLAUDE.md): step() allocates nothing. Every buffer is
 preallocated in __init__ and written with `dest[:] = src`; one ControlOutput
@@ -1140,6 +1143,24 @@ class RTIModeHandler:
         logger.info("Clean release requested over TCP")
         return True
 
+    def brake_for_error(self):
+        """An error latched that the arm brakes for before the hold (utility/error_checks.BRAKE_FIRST_KEYS,
+        2026-12-12): the PC's control ends in a controlled stop at the quick stop's limits, each joint to rest; a clean
+        stop already braking turns quick. Raises nothing: the error is latched already. The error pass switches to
+        ACTIVE_ERROR once error_braked()."""
+        if self.sub_state == 'control_active':
+            self._begin_stop('stopping_error')
+        elif self._ramp_on and self._ramp_kind != "quick":
+            self._ramp_kind = "quick"
+            if not self._ramp_seed_pending:
+                self._choose_brake_limits()        # from where the brake is now; else the seed chooses them
+            logger.info("RTI clean stop turned quick: an error latched")
+
+    def error_braked(self):
+        """True once no controlled stop is braking and the PC's control has ended (at rest, or none ran: a hold).
+        While the PC streams, the arm follows it: not braked, though no stop's ramp is on yet."""
+        return self.sub_state != 'control_active' and not self._ramp_on
+
     def disconnect(self):
         """TCP rti_disconnect: drop the pairing entirely."""
         self.sub_state = None
@@ -1262,7 +1283,8 @@ class RTIModeHandler:
     # ------------------------------------------------------------------ #
 
     def _begin_stop(self, which, errors=(), link_lost=False):
-        """A CONTROLLED stop (2026-10-11, review §7.1 for RTI; user: RTI's stops brake, safety trips stay instant):
+        """A CONTROLLED stop (2026-10-11, review §7.1 for RTI; user: RTI's stops brake, safety trips stay instant —
+        since 2026-12-12 the trips the arm still follows its command through brake here too, brake_for_error()):
         every joint brakes to rest within its acceleration / jerk limits from where it is commanded to be, then
         holds there; the error (`link_lost` -> RTI_LINK_LOST, `errors` -> those keys) is raised only once the arm is at
         rest — raising it at once switched the mode to ACTIVE_ERROR, whose zero-velocity hold stopped the arm as hard

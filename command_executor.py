@@ -68,6 +68,7 @@ from config.networking import (
     parse_telemetry_destination,
 )
 import config.xml_parser as read_XML2
+from config.xml_parser.system import STOP_KINDS, stop_kind_percent
 from communication.protocol import (IMMEDIATE, POSE_COMMANDS, QUEUED, RENUMBERED_COMMANDS, kind_of, validate, is_owned,
                                     canonical_command)
 from motion.trajectory_planner import TrajectoryPlanner
@@ -2507,27 +2508,33 @@ def _on_exec_exit(reason):
 
 
 # A Stop in EXEC (2026-10-14, user: the arm stays in EXEC, holding): RTI brakes along the path, drops the program up
-# to the planner's fence and confirms through rti['exec_stop_seq'] — PAR6 from full speed within ~0.7 s (the smooth
-# stop, 2026-12-11). Not confirmed in STOP_CONFIRM_S (an RTI from before 2026-10-14, a lost fence): the old stop, IDLE.
+# to the planner's fence and confirms through rti['exec_stop_seq'] — PAR6 from full speed within ~1.25 s (J1's smooth
+# stop; measured 1.18 s on 2026-12-12; most joints within 0.8 s). Not confirmed in STOP_CONFIRM_S (an RTI from before 2026-10-14, a lost fence): the old stop, IDLE.
 # While RTI still reports braking (exec_stopping, a slower stop than PAR6's) it is waited for, up to STOP_CONFIRM_MAX_S —
 # below the client's 5 s answer time.
 STOP_CONFIRM_S = 1.5
 STOP_CONFIRM_MAX_S = 4.0
-# The stop kinds a client may ask for (2026-12-11, TODO/smooth_stop_plan.md D4): stop() / pause() with no kind take
+# The stop kinds a client may ask for (2026-12-11, TODO/smooth_stop_plan.md D4): "smooth" / "quick", or since
+# 2026-12-12 (the plan's §10) a percent between them, 0 = smooth .. 100 = quick; stop() / pause() with no kind take
 # system.xml's <stop_kind>.
-STOP_KIND_WORDS = ("smooth", "quick")
 
 
 def _stop_kind_arg(args, command):
-    """stop / pause's optional argument: [] -> None (system.xml's <stop_kind>), ["smooth"] / ["quick"] -> the word; a
-    ValueError with the message for BAD_ARGS otherwise."""
+    """stop / pause's optional argument: [] -> None (system.xml's <stop_kind>); ["smooth"] / ["quick"] -> the word; a
+    percent 0-100 (a JSON number or its text) -> its text for RTI ("50"); a ValueError with the message for BAD_ARGS
+    otherwise (another word, a bool, NaN, outside 0-100, more than one argument)."""
     if not args:
         return None
-    word = str(args[0]).strip().lower() if len(args) == 1 else None
-    if word not in STOP_KIND_WORDS:
-        raise ValueError(f"{command}: the stop kind must be one of {', '.join(STOP_KIND_WORDS)} (or none for the "
-                         f"robot's default); got {', '.join(repr(a) for a in args)}")
-    return word
+    if len(args) == 1:
+        try:
+            percent = stop_kind_percent(args[0])
+        except ValueError:
+            percent = None
+        if percent is not None:
+            word = args[0].strip().lower() if isinstance(args[0], str) else None
+            return word if word in STOP_KINDS else f"{percent:.10g}"
+    raise ValueError(f"{command}: the stop kind must be smooth, quick or a percent 0-100 between them (0 = smooth, "
+                     f"100 = quick), or none for the robot's default; got {', '.join(repr(a) for a in args)}")
 
 
 def _handle_stop(args, cid, conn):
@@ -2544,7 +2551,8 @@ def _handle_stop(args, cid, conn):
 
 
 def _handle_pause(args, cid, conn):
-    """pause [kind] -> exec_pause[:kind] (2026-12-11): RTI's ExecHandler brakes along the path, smooth or quick."""
+    """pause [kind] -> exec_pause[:kind] (2026-12-11): RTI's ExecHandler brakes along the path, smooth, quick or a
+    percent between them (2026-12-12)."""
     try:
         kind = _stop_kind_arg(args, "pause")
     except ValueError as exc:
@@ -2555,8 +2563,8 @@ def _handle_pause(args, cid, conn):
 
 def _stop_motion(cid, ask=False, kind=None):
     """stop()'s work: the queued motion dropped and failed STOPPED, the gripper held, the arm braked (EXEC: along the
-    path, smooth or quick — `kind`, None = system.xml's <stop_kind> —, then held; elsewhere IDLE). Also a disconnect's
-    (_stop_if_left_moving). With `ask` (stop()) RTI answers each message: -> their waiters (_rti_answer), sent inside
+    path, smooth, quick or a percent between — `kind`, None = system.xml's <stop_kind> —, then held; elsewhere IDLE).
+    Also a disconnect's (_stop_if_left_moving). With `ask` (stop()) RTI answers each message: -> their waiters (_rti_answer), sent inside
     the abort gate, waited for by the caller outside it."""
     in_exec = shared_data.robot_mode.get() == "EXEC"
     waiters = []

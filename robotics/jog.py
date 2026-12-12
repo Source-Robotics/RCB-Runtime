@@ -183,6 +183,7 @@ class JogHandler:
         # formatted on the tick.
         self._activity_logger    = get_rti_activity_logger()
         self._jog_session_active = False
+        self._error_brake = False        # brake_for_error ran: new jog requests are ignored until enter() / exit()
         self._cmd_id = None              # the jog command's id for JOG_STARTED (set_jog)
         self._limit_msg = [(f"axis={i} direction=-1", f"axis={i} direction=+1") for i in range(joint_num)]
         self._sc_msg = [(f"axis={i} direction=-1 self-collision", f"axis={i} direction=+1 self-collision") for i in range(joint_num)]
@@ -248,6 +249,8 @@ class JogHandler:
         self._request(d / norm, speed_pct, "vector=" + np.array2string(d / norm, precision=3, separator=","))
 
     def _request(self, unit_dir, speed_pct, what):
+        if self._error_brake:                        # braking for an error (brake_for_error): no new jog until the hold
+            return
         self._want_is_session = self._has_session and bool(np.array_equal(unit_dir, self._dir))
         self._want_dir[:] = unit_dir
         self._want_on = True
@@ -267,6 +270,18 @@ class JogHandler:
             self._jog_session_active = False
             log_activity(self._activity_logger, "RTI", "info", "JOG_STOPPED", id=cmd_id,
                          message=f"axis={self._jog_axis}")
+
+    def brake_for_error(self):
+        """An error latched that the arm brakes for before the hold (utility/error_checks.BRAKE_FIRST_KEYS,
+        2026-12-12): the jog's own release stop along its ray, at its acceleration time and jerk (the user: "jog's own
+        ramp"); new jog requests are ignored from now until the mode is left. The error pass switches to ACTIVE_ERROR
+        once error_braked()."""
+        self._error_brake = True
+        self.stop_jog()
+
+    def error_braked(self):
+        """True once the jog is at rest along its ray."""
+        return abs(self._sv) <= _REST and abs(self._sa) <= _REST
 
     def _compute_accel(self, accel_time):
         """Ramp acceleration for a given accel_time, never above the XML limit."""
@@ -343,6 +358,7 @@ class JogHandler:
         self._target_vel_rad[:] = 0.0
         self._accel_state[:]    = 0.0
         self._blocked_dir[:] = 0
+        self._error_brake = False
         self._want_on = self._want_is_session = self._has_session = False
         self._want_dir[:] = 0.0
         self._dir[:] = 0.0
@@ -463,6 +479,7 @@ class JogHandler:
         if self._jog_session_active:
             self._jog_session_active = False
             log_activity(self._activity_logger, "RTI", "info", "JOG_STOPPED", message="mode exit")
+        self._error_brake = False
         self._want_on = self._want_is_session = self._has_session = False
         self._dir[:] = 0.0
         self._ref[:] = self._target_pos_rad

@@ -14,7 +14,8 @@ Description:
     Usage: RTI calls process_errors_tick(...) once per tick (its error pass). It runs a pending Clear Errors
     (clear_errors, after the drives' settle period), checks every source (check_errors), latches new errors,
     writes error_active and the error lists into the shared memory, and returns the mode to continue in
-    (a hard error takes the robot to ACTIVE_ERROR; KEEP_MODE_ON_ERROR modes stay).
+    (a hard error takes the robot to ACTIVE_ERROR; KEEP_MODE_ON_ERROR modes stay; for BRAKE_FIRST_KEYS a moving mode
+    first brakes at the quick stop — brake_before_hold, 2026-12-12).
 
     Architecture — where each safety concern lives (updated 2026-09-30)
     ------------------------------------------------------------------
@@ -27,7 +28,8 @@ Description:
                         warnings (monitor_warnings=).
     error_checks.py     The one latch: motor faults (watchdog, temperature, encoder, ...), CAN lost,
                         ESTOP, link/loop watchdogs, monitor events. Latches until the user clears;
-                        a hard error disables the robot and holds it (ACTIVE_ERROR).
+                        a hard error disables the robot and holds it (ACTIVE_ERROR) — after braking at the
+                        quick stop when the arm still follows its command (BRAKE_FIRST_KEYS).
 
     (safety_checks.py's run_safety_checks() — once meant to be the detection layer — was never called
     and was removed on 2026-09-30; see TODO/safety_stack_research.md.)
@@ -38,7 +40,8 @@ logger = logging.getLogger("rti.errors")  # docs/logging.md "Logger names"
 import time
 
 from utility.state_machine import RobotMode, MAINTENANCE_MODES
-from utility.safety_monitor import BEYOND_ENDSTOP, MONITOR_KEYS
+from utility.safety_monitor import (BEYOND_ENDSTOP, MONITOR_KEYS, OUT_OF_RANGE, SELF_COLLISION, TCP_OVERSPEED,
+                                    ZONE_VIOLATION)
 from communication.can_message_handlers import write_motor_config_to_shared
 from utility.activity_log import get_rti_activity_logger, log_activity, RateLimiter
 
@@ -51,6 +54,21 @@ _ACTIVITY_MIN_INTERVAL = 1.0  # seconds
 # The modes a latched error leaves in place (_apply_error_mode): the robot still goes DISABLED, but keeps the mode.
 # FLASHING (every maintenance mode) and SAFETY_STOP — motors off is available at any time (2026-10-23).
 KEEP_MODE_ON_ERROR = MAINTENANCE_MODES | frozenset({RobotMode.SAFETY_STOP})
+
+# Brake, then hold (2026-12-12, TODO/smooth_stop_plan.md D6; the user: "only where the arm follows"). After these hard
+# errors the arm still FOLLOWS its command, so braking the command brakes the arm: the moving mode brakes at the quick
+# stop first (EXEC along its path, RTI / SOFT_RTI each joint on its own, JOG its own release ramp — the user: "jog's
+# own ramp"), then ACTIVE_ERROR holds. An ALLOWLIST: every other hard error holds at once, as before — TRACKING,
+# COLLISION and OVERSPEED (the arm does not follow its command: braking the command would keep the drives pushing, into
+# an obstacle ~0.4 s longer), JOINT_SWING (the hold's speed-only loop is what ends a swing), COMMAND_JUMP (the command
+# itself is suspect), BEYOND_ENDSTOP (the position reference is wrong), every drive / CAN / hardware E-stop / loop /
+# gripper fault, and any key added later.
+BRAKE_FIRST_KEYS = frozenset({"SW_ESTOP", "EXEC_LINK_LOST", OUT_OF_RANGE, TCP_OVERSPEED, ZONE_VIOLATION,
+                              SELF_COLLISION})
+BRAKE_FIRST_MODES = frozenset({RobotMode.EXEC, RobotMode.JOG, RobotMode.RTI, RobotMode.SOFT_RTI})
+# s: a brake still running after this long ends in the hold. PAR6's quick stops take under 0.5 s from top speed (J1
+# 0.42 s); a jog brakes at its own acceleration time (0.55 s as shipped).
+ERROR_BRAKE_MAX_S = 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -745,9 +763,82 @@ def _invalidate_homing_on_errors(shared_data, latched_errors):
                      message=f"measured past an endstop: {', '.join(sorted(beyond))}")
 
 
-def _apply_error_mode(shared_data, Motor, joint_num, homing_ctrl, current_mode, error_active):
-    """A hard error forces DISABLED and ACTIVE_ERROR (velocity-hold); errors cleared returns to IDLE.
-    Returns the (possibly changed) mode."""
+def brakes_first(latched_errors) -> bool:
+    """True when `latched_errors` holds at least one hard error and every hard error in it is one the arm brakes for
+    before the hold (BRAKE_FIRST_KEYS, by the key's last part: "J2:OUT_OF_RANGE" -> OUT_OF_RANGE). Warnings do not
+    count."""
+    hard = False
+    for key in latched_errors:
+        if key.endswith(_WARNING_SUFFIXES):
+            continue
+        if key.rsplit(":", 1)[-1] not in BRAKE_FIRST_KEYS:
+            return False
+        hard = True
+    return hard
+
+
+def brake_before_hold(brake, mode, latched_errors, handler, dt) -> bool:
+    """The error pass's question while a hard error is latched and the robot is still in a mode that is not ACTIVE_ERROR
+    (2026-12-12, BRAKE_FIRST_KEYS): does the mode stay this tick, its handler braking (True), or does ACTIVE_ERROR's
+    hold begin (False)?
+
+    Args:
+        brake:          the brake's state, a dict {"ticks": n, "mode": m} the caller keeps: n = 0 no brake for this
+                        latch yet; n > 0 braking for n ticks in mode m; -1 this latch has had its brake, or holds
+                        without one. The caller sets n back to 0 once the errors are cleared.
+        mode:           the robot's mode (RobotMode).
+        latched_errors: the latched keys (warnings included; brakes_first skips them).
+        handler:        the mode's handler — brake_for_error() starts its brake, error_braked() is True at rest — or
+                        None.
+        dt:             the tick (s); the brake ends after ERROR_BRAKE_MAX_S.
+
+    The first call starts the brake when the mode is in BRAKE_FIRST_MODES and brakes_first(latched_errors); an arm that
+    is not moving holds at once. Each call after it ends the brake (False, logged once) when the handler is at rest, a
+    hard error not in BRAKE_FIRST_KEYS has latched since (it holds this tick), the mode changed, or the brake has run
+    ERROR_BRAKE_MAX_S. Cold: it runs only while an error is latched outside ACTIVE_ERROR — a brake, at most
+    ERROR_BRAKE_MAX_S."""
+    n = brake["ticks"]
+    if n < 0:
+        return False
+    if n == 0:
+        if mode not in BRAKE_FIRST_MODES or handler is None or not brakes_first(latched_errors):
+            brake["ticks"] = -1
+            return False
+        handler.brake_for_error()
+        if handler.error_braked():                # nothing moving: the hold at once, as before
+            brake["ticks"] = -1
+            return False
+        brake["ticks"], brake["mode"] = 1, mode
+        logger.warning("%s: braking at the quick stop in %s, then the hold",
+                       ", ".join(sorted(k for k in latched_errors if not k.endswith(_WARNING_SUFFIXES))),
+                       getattr(mode, "value", mode))
+        return True
+    if mode != brake["mode"]:
+        why = f"the mode changed to {getattr(mode, 'value', mode)}"
+    elif not brakes_first(latched_errors):
+        why = "an error that holds at once latched (" + ", ".join(sorted(
+            k for k in latched_errors
+            if not k.endswith(_WARNING_SUFFIXES) and k.rsplit(":", 1)[-1] not in BRAKE_FIRST_KEYS)) + ")"
+    elif handler is None or handler.error_braked():
+        why = None
+    elif n * dt >= ERROR_BRAKE_MAX_S:
+        why = f"still braking after {ERROR_BRAKE_MAX_S:.1f} s"
+    else:
+        brake["ticks"] = n + 1
+        return True
+    brake["ticks"] = -1
+    if why is None:
+        logger.warning("braked to rest in %.0f ms: ACTIVE_ERROR holds", n * dt * 1000.0)
+    else:
+        logger.warning("brake ended after %.0f ms, %s: ACTIVE_ERROR holds now", n * dt * 1000.0, why)
+    return False
+
+
+def _apply_error_mode(shared_data, Motor, joint_num, homing_ctrl, current_mode, error_active, latched_errors=(),
+                      brake_first=None):
+    """A hard error forces DISABLED and ACTIVE_ERROR (velocity-hold); errors cleared returns to IDLE. brake_first(mode,
+    latched_errors) -> bool (RTI's brake_before_hold, 2026-12-12): True keeps the mode this tick — the arm brakes before
+    the hold (the robot is DISABLED at once all the same). Returns the (possibly changed) mode."""
     # ── Hard error → force DISABLED / ACTIVE_ERROR (velocity-hold) ─────────
     if error_active and current_mode != RobotMode.BOOTING:
         if shared_data.robot_state.get() != "DISABLED":
@@ -779,7 +870,8 @@ def _apply_error_mode(shared_data, Motor, joint_num, homing_ctrl, current_mode, 
         # The transition table alone cannot express this; only the per-tick
         # handler can.
         if (current_mode != RobotMode.ACTIVE_ERROR
-                and current_mode not in KEEP_MODE_ON_ERROR):
+                and current_mode not in KEEP_MODE_ON_ERROR
+                and not (brake_first is not None and brake_first(current_mode, latched_errors))):
             if current_mode == RobotMode.HOMING:
                 homing_ctrl.exit(Motor, joint_num)
                 # 2026-11-18 (review C7): an open homing question ends with the homing (the dialog kept reopening and
@@ -926,6 +1018,8 @@ def process_errors_tick(
     estop_channel_fault: bool = False,
     disk_low: bool = False,
     process_hung: tuple = (),
+    brake_first=None,
+    clear_waits: bool = False,
 ) -> tuple:
     """Run one tick of error processing in the RTI superloop.
 
@@ -953,13 +1047,19 @@ def process_errors_tick(
                                 each once (latched in that call; the latch keeps it until Clear Errors).
         config_warnings:        Warning keys RTI's start found in the configuration (2026-11-15:
                                 J{i}:KT_MISMATCH_WARNING) — passed every tick, so they show for the whole run.
+        brake_first:            (mode, latched_errors) -> bool, or None (2026-12-12): asked while a hard error is
+                                latched outside ACTIVE_ERROR; True keeps the mode this tick, its handler braking before
+                                the hold (RTI passes brake_before_hold). None: ACTIVE_ERROR at once.
+        clear_waits:            True while that brake runs: a Clear Errors waits (its signal stays set) until the brake
+                                has ended in ACTIVE_ERROR, so a stopped program never stays behind in its mode.
 
     Returns:
         (clear_error_countdown, latched_errors, error_metadata, current_mode)
     """
-    clear_error_countdown = _handle_clear_signal(shared_data, Motor, Motor_errors_data, joint_num,
-                                                 clear_error_countdown, Gripper_data, active_CAN_gripper,
-                                                 latched_errors, quiet_bus=current_mode in MAINTENANCE_MODES)
+    if not clear_waits:
+        clear_error_countdown = _handle_clear_signal(shared_data, Motor, Motor_errors_data, joint_num,
+                                                     clear_error_countdown, Gripper_data, active_CAN_gripper,
+                                                     latched_errors, quiet_bus=current_mode in MAINTENANCE_MODES)
 
     # ── Settle countdown: wipe latch only after N clean verification ticks ──
     clear_error_countdown, latched_errors = tick_clear_countdown(
@@ -993,7 +1093,8 @@ def process_errors_tick(
     shared_data.rti["safety_violation"][0] = 1.0 if monitor_latched else 0.0
 
     _invalidate_homing_on_errors(shared_data, latched_errors)
-    current_mode = _apply_error_mode(shared_data, Motor, joint_num, homing_ctrl, current_mode, error_active)
+    current_mode = _apply_error_mode(shared_data, Motor, joint_num, homing_ctrl, current_mode, error_active,
+                                     latched_errors, brake_first)
     if _update_error_metadata(shared_data, latched_errors, error_metadata, homing_errors, detail_of):
         _publish_error_list(shared_data, error_metadata)
 

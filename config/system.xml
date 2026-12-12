@@ -77,9 +77,10 @@
 
     <!-- The kind of stop a program's stop() / pause() and enter_idle_mode() brake with when they do not name one
          (2026-12-11, TODO/smooth_stop_plan.md): "smooth" (the normal stop: a gentle ramp, on a PAR6 a quarter of the joints' move jerk) or
-         "quick" (the shortest distance under control: the same braking with a ~30 ms ramp). How each joint brakes in
-         each kind: the robot XML's <stop_limits>. Missing or another word -> smooth (with a warning). A program can
-         still ask for either kind per call: stop(kind="quick"). -->
+         "quick" (the shortest distance under control: the same braking with a ~30 ms ramp), or since 2026-12-12 a
+         percent between them, 0 = smooth .. 100 = quick (e.g. 50: the braking's build-up time and the braking halfway
+         between the two). How each joint brakes in each kind: the robot XML's <stop_limits>. Missing or anything else
+         -> smooth (with a warning). A program can still ask for any kind per call: stop(kind="quick"), stop(kind=50). -->
     <stop_kind>smooth</stop_kind>
 
     <!-- The time zone the dashboard and the tools SHOW times in (2026-10-09, user: "it is annoying that this shows UTC

@@ -66,12 +66,12 @@ from queue import Queue, Empty
 from utility.logger_setup import setup_logging, apply_log_level
 from utility.fault_details import fault_detail
 import config.xml_parser as read_XML2
-from config.xml_parser.system import STOP_KINDS
+from config.xml_parser.system import stop_kind_percent
 from utility.selfcheck import run_selfcheck
 from utility.state_machine import RobotMode, request_mode_change, request_enable, MAINTENANCE_MODES
 from utility.error_checks import (
     process_errors_tick, send_clear_errors, note_clear, ExecLinkWatchdog,
-    LoopDegradationMonitor,
+    LoopDegradationMonitor, brake_before_hold,
     CLEAR_ERROR_SETTLE_TICKS, CLEAR_ERROR_SEND_REPEATS, BOOT_CLEAR_TICK,
 )
 from utility.activity_log import get_rti_activity_logger, log_activity, note_origin
@@ -598,6 +598,14 @@ def main():
             _gripper_fw_state['position'] = pos
 
     _gripper_err_prev = [False]          # the error pass's last error_active: an error latching holds the jaws
+    # Brake, then hold (2026-12-12, utility/error_checks.BRAKE_FIRST_KEYS): the brake an error latch runs in its moving
+    # mode before ACTIVE_ERROR — brake_before_hold's state (ticks 0 none yet, > 0 braking in "mode", -1 done for this
+    # latch; back to 0 once the errors are cleared).
+    _error_brake = {"ticks": 0, "mode": None}
+
+    def _brake_first(mode, latched):
+        """The error pass's brake_first: True while `mode`'s handler brakes before the hold."""
+        return brake_before_hold(_error_brake, mode, latched, MODE_HANDLERS.get(mode), delta_t)
     # Review C17 (2026-11-20): a drive that does not answer makes the start-up self-check (tick 8) wait its whole 0.4 s
     # — no command goes out meanwhile, so every HEALTHY drive's 100 ms watchdog trips after the start-up clear, and the
     # error list blamed all of them in exactly the case a builder is troubleshooting. A self-check that held the loop
@@ -2674,15 +2682,16 @@ def main():
 
     def _stop_kind_field(cmd_msg, index):
         """The stop kind in field <index> of a pause / stop command (2026-12-11, TODO/smooth_stop_plan.md D4): None
-        when the field is missing or empty (system.xml's <stop_kind>), the word otherwise — checked by the handler."""
+        when the field is missing or empty (system.xml's <stop_kind>), the text otherwise — "smooth" / "quick" or a
+        percent between them ("50", 2026-12-12) — checked by the handler."""
         parts = cmd_msg.split(":")
         if len(parts) <= index:
             return None
         return parts[index].strip().lower() or None
 
     def _handle_exec_pause(cmd_msg, cmd_dict):
-        """exec_pause[:<kind>] — the client's pause(): brake along the planned path, smooth or quick (none = system.xml's
-        <stop_kind>), and hold. Another kind word is refused and nothing changes."""
+        """exec_pause[:<kind>] — the client's pause(): brake along the planned path, smooth, quick or a percent between
+        them (none = system.xml's <stop_kind>), and hold. Another kind is refused and nothing changes."""
         _exec = MODE_HANDLERS.get(RobotMode.EXEC)
         if _exec is not None:
             try:
@@ -2699,10 +2708,10 @@ def main():
 
     def _handle_exec_stop(cmd_msg, cmd_dict):
         """exec_stop:<epoch>[:<kind>] — the client's stop() (2026-10-14, user: the arm stays in EXEC, holding): brake
-        along the planned path, smooth or quick (no kind = system.xml's <stop_kind>, 2026-12-11), drop the program up
-        to the planner's fence of <epoch>, hold. Not in EXEC (the mode changed since the executor looked): IDLE, as a
-        stop always did there. A stop is never refused: another kind word stops with the default kind, answered
-        RTI_REFUSED (the executor checks the word first)."""
+        along the planned path, smooth, quick or a percent between them (no kind = system.xml's <stop_kind>,
+        2026-12-11; the percent 2026-12-12), drop the program up to the planner's fence of <epoch>, hold. Not in EXEC
+        (the mode changed since the executor looked): IDLE, as a stop always did there. A stop is never refused:
+        another kind stops with the default kind, answered RTI_REFUSED (the executor checks the kind first)."""
         parts = cmd_msg.split(":")
         try:
             epoch = int(parts[1])
@@ -2710,10 +2719,12 @@ def main():
             _refused(log_exec, "exec_stop without a valid epoch: %r", cmd_msg)
             return
         kind = _stop_kind_field(cmd_msg, 2)
-        if kind is not None and kind not in STOP_KINDS:
-            _refused(log_exec, "exec_stop: unknown stop kind %r (expected one of %s) — stopped with the default",
-                     kind, ", ".join(STOP_KINDS))
-            kind = None
+        if kind is not None:
+            try:
+                stop_kind_percent(kind)
+            except ValueError as exc:
+                _refused(log_exec, "exec_stop: %s — stopped with the default", exc)
+                kind = None
         _exec = MODE_HANDLERS.get(RobotMode.EXEC)
         if st.current_mode == RobotMode.EXEC and _exec is not None:
             _exec.begin_stop(epoch, kind)
@@ -3729,6 +3740,10 @@ def main():
             # last run's end and the set-up left it until the clear lands.
             driver_faults=_tick_now > _driver_faults_after[0],    # a late start-up clear moves it (review C17)
             homing_errors=st.homing_failures,
+            # Brake, then hold (2026-12-12): a moving mode brakes at the quick stop before ACTIVE_ERROR when the arm still
+            # follows its command; a Clear Errors waits until that brake is over.
+            brake_first=_brake_first,
+            clear_waits=_error_brake["ticks"] > 0 and st.current_mode == _error_brake["mode"],
             detail_of=_fault_detail,
         )
         if st.homing_failures:
@@ -3742,6 +3757,8 @@ def main():
             if _err_old_handler is not None and hasattr(_err_old_handler, 'exit'):
                 _err_old_handler.exit(ctx)
         _err_now = bool(shared_data.rti['error_active'][0])
+        if not _err_now and _error_brake["ticks"]:
+            _error_brake["ticks"] = 0               # the errors are cleared: the next latch may brake again
         if _err_now and not _gripper_err_prev[0]:  # an error latched: the jaws stop where they are (2026-10-24)
             _freeze_gripper("an error latched")
             sound.silence()                         # and a playing tune stops; the error tune is queued after it

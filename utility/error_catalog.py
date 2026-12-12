@@ -33,6 +33,8 @@ GROUPS = {
 # What the robot does — the same words for the same consequence.
 _HARD = "The robot stops and is disabled until errors are cleared."
 _HARD_BACK = _HARD + " Afterwards only motion back toward the allowed range is possible."
+# The errors the arm brakes for before the hold (utility/error_checks.BRAKE_FIRST_KEYS, 2026-12-12)
+_BRAKE = _HARD + " In EXEC, RTI or a jog it first brakes to rest under control."
 _WARN = "Warning only: the robot keeps running. The warning clears itself when the condition ends."
 _REFUSED = "The command is refused. Nothing changes."
 _MOVE = ("The move does not start. The rest of the program is cancelled, and motion commands are refused until "
@@ -75,7 +77,7 @@ CATALOG = {
                 "An emergency stop button is pressed, or its circuit is open.", _HARD,
                 "Make the area safe and release the E-stop. Clear errors, then enable the robot."),
     "SW_ESTOP": _e(1002, "Software emergency stop active",
-                   "A software emergency stop was set by a command or the dashboard.", _HARD,
+                   "A software emergency stop was set by a command or the dashboard.", _BRAKE,
                    "Release the software E-stop. Clear errors, then enable the robot."),
     "ESTOP_CHANNEL_FAULT": _e(1003, "E-stop channels disagree",
                               "The control box reads the E-stop on two channels, and they disagreed for longer than "
@@ -86,7 +88,8 @@ CATALOG = {
     "OUT_OF_RANGE": _e(1101, "Joint outside its software limit",
                        "The joint's measured position went past its software limit while the robot moved it. A "
                        "collision, a push or a move the limits should have stopped can cause this.",
-                       _HARD_BACK + " In IDLE freedrive this is only a warning.",
+                       _BRAKE + " Afterwards only motion back toward the allowed range is possible. In IDLE "
+                       "freedrive this is only a warning.",
                        "Clear errors, then jog the joint back inside its range. Find what moved it out."),
     "SOFT_LIMIT_WARNING": _e(1102, "Joint past its software limit",
                              "The joint is past its software limit: it was moved there by hand in freedrive, or it "
@@ -123,7 +126,7 @@ CATALOG = {
                             "Moved by hand: nothing to do. Otherwise check the arm's payload and gravity "
                             "compensation. RTI.log has the peak."),
     "TCP_OVERSPEED": _e(1203, "Tool too fast",
-                        "The tool moved faster than <max_tcp_velocity> times the safety margin.", _HARD,
+                        "The tool moved faster than <max_tcp_velocity> times the safety margin.", _BRAKE,
                         "Find what commanded the arm so fast. Clear errors, then enable the robot."),
     "TCP_OVERSPEED_WARNING": _e(1204, "Tool too fast",
                                 "The tool moved faster than <max_tcp_velocity> times the safety margin. The check "
@@ -172,7 +175,7 @@ CATALOG = {
     "ZONE_VIOLATION": _e(1301, "Safety zone violated",
                          "The tool or a tool sphere left an allowed zone or entered a forbidden zone of the active "
                          "cell. The message names the zone.",
-                         _HARD + " Afterwards only motion that does not go deeper into the zone is possible.",
+                         _BRAKE + " Afterwards only motion that does not go deeper into the zone is possible.",
                          "Clear errors, then move the robot out of the zone. If the zone is wrong, correct it in "
                          "config/cells."),
     "ZONE_WARNING": _e(1302, "Robot in a warning zone",
@@ -182,7 +185,7 @@ CATALOG = {
     "SELF_COLLISION": _e(1401, "Self-collision",
                          "Two parts of the arm came closer than the self-collision margin on the measured pose. The "
                          "message names the pair.",
-                         _HARD + " Afterwards only directions that open the gap are possible.",
+                         _BRAKE + " Afterwards only directions that open the gap are possible.",
                          "Clear errors, then jog the two parts apart. If a planned move caused it, report the pair "
                          "and the move."),
     "SELF_COLLISION_WARNING": _e(1402, "Self-collision margin reached",
@@ -361,7 +364,7 @@ CATALOG = {
                                _HARD + " Homing is invalidated.",
                                "Check the gripper's CAN cable and power. Clear errors, then home the robot again."),
     "EXEC_LINK_LOST": _e(3101, "Executor stopped responding",
-                         "The command executor went silent while the robot ran EXEC motion.", _HARD,
+                         "The command executor went silent while the robot ran EXEC motion.", _BRAKE,
                          "Restart the service. Clear errors, then enable the robot."),
     "EXEC_DISCONTINUITY": _e(3103, "EXEC trajectory did not continue from the arm",
                              "A trajectory batch started farther from where the arm was commanded to be than the "

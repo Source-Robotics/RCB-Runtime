@@ -41,8 +41,24 @@ What changed in each version of the RCB runtime. The newest version is at the to
   (`<smooth_acceleration>`, `<smooth_jerk>`, `<quick_acceleration>`, `<quick_jerk>`); a robot XML without it brakes
   smooth at its `<exec_limits><stop_acceleration>` (else its acceleration ceiling) and `<exec_limits><jerk>`. PAR6's
   smooth stop ramps at a quarter of its move jerk (four times longer, gentler to watch); from full speed: J1 1.25 s /
-  113° smooth, 0.34 s / 31° quick (it was 0.31 s / 28° with no ramp). Errors and the
-  E-stop stop the arm at once, as before.
+  113° smooth, 0.34 s / 31° quick (it was 0.31 s / 28° with no ramp). The E-stop button and most errors stop the arm at
+  once, as before; six errors brake first (below).
+- **A stop between smooth and quick.** `stop(kind=...)` and `pause(kind=...)` also take a number from 0 to 100: a stop
+  in between, in percent from smooth (`0`, the same as `"smooth"`) to quick (`100`, the same as `"quick"`). The time
+  the braking takes to build up, and the braking, go evenly from the smooth stop's to the quick stop's, so the stopping
+  time does too (a PAR6's J3 from full speed: 0.68 s smooth, about 0.50 s at `50`, 0.25 s quick). A stop already
+  braking only gets quicker: a lower number is ignored. system.xml's `<stop_kind>` takes a percent too. EXEC mode only:
+  RTI's stops stay smooth or quick. Robot software from before this answers a percent with `BAD_ARGS` (a stop still
+  stops, with the default kind).
+- **Errors where the arm still follows its command brake it under control before the hold.** The software E-stop
+  (`SW_ESTOP`), the executor link lost (`EXEC_LINK_LOST`), a safety zone (`ZONE_VIOLATION`), a self-collision
+  (`SELF_COLLISION`), a joint out of range (`OUT_OF_RANGE`) and the tool too fast (`TCP_OVERSPEED`) no longer stop a
+  moving arm as hard as the drives can: the robot is disabled at once as before, but an arm moving in EXEC, RTI or
+  SOFT_RTI first brakes to rest at the quick stop (EXEC along its path), a jog with its own stop; then the error state
+  holds it. RTI.log says how long the brake took. Every other error holds at once, as before: the E-stop button, a
+  collision (braking would push into the obstacle longer), a joint's overspeed, tracking, a joint swing, a command
+  jump, a joint past its endstop, drive, CAN and gripper faults. An error of that kind during the brake, a mode change
+  or 2 s end the brake at once; a Clear Errors sent during it waits until it ends.
 - Dashboard, Mastering tab: **Motor angle**, for drives with firmware 111. A drive whose stored motor angle is off runs its
   motor weak and rough. The card shows which drives are calibrated and with which value; its Calibrate button measures
   one drive by moving its joint, corrects the value, and asks before the drive saves it. A drive that later holds another value

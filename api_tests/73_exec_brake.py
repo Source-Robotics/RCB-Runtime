@@ -12,8 +12,8 @@ keeps a multi-joint move exactly on that line), then the EVENT once J1 is half w
           user: as industrial arms end a stop; on 2026-10-13 a stop went to IDLE and J1 moved 0.9 deg once let go)
   idle    enter_idle_mode() mid-move: brake the same way (the default kind), IDLE once the arm is at rest; what it does
           once let go (freedrive) is reported with the drive's state at that moment — not judged
---kind smooth / quick asks pause() and stop() for that kind (default: system.xml <stop_kind>; idle always brakes with
-the default). Measured from the robot's own per-tick telemetry (the `tracking` recipe): the first braking tick (J1's
+--kind smooth / quick, or a percent 0-100 between them (2026-12-12: 0 = smooth, 100 = quick), asks pause() and stop()
+for that kind (default: system.xml <stop_kind>; idle always brakes with the default). Measured from the robot's own per-tick telemetry (the `tracking` recipe): the first braking tick (J1's
 commanded deceleration past half the S-curve's peak, then back to where it began — at --speed 0.6 J1 cruises at half
 way, its planned acceleration 0), the commanded deceleration's peak (<= the stop acceleration) and jerk (<= the stop
 jerk: the handler bounds both exactly on a straight line), the ticks and the travel to rest (vs the S-curve's time T and
@@ -421,6 +421,17 @@ def reanalyse(path):
     return 1 if fails else 0
 
 
+def _kind_arg(text):
+    """--kind: "smooth" / "quick" (the word) or a percent 0-100 between them (the number)."""
+    from config.xml_parser.system import STOP_KINDS, stop_kind_percent
+    try:
+        percent = stop_kind_percent(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    word = text.strip().lower()
+    return word if word in STOP_KINDS else percent
+
+
 def main():
     ap = argparse.ArgumentParser(description="73: EXEC's controlled pause / stop at speed")
     ap.add_argument("--host", default="127.0.0.1")
@@ -430,8 +441,9 @@ def main():
     ap.add_argument("--speed", type=float, default=60.0, help="the move's speed (percent; J1 peaks near 60 deg/s)")
     ap.add_argument("--hold", type=float, default=1.0, help="seconds paused before the resume")
     ap.add_argument("--cases", default="pause,stop,idle")
-    ap.add_argument("--kind", choices=("smooth", "quick"), default=None,
-                    help="pause() / stop()'s stop kind (default: system.xml <stop_kind>; idle always uses that)")
+    ap.add_argument("--kind", type=_kind_arg, default=None,
+                    help="pause() / stop()'s stop kind: smooth, quick or a percent 0-100 between them (default: "
+                         "system.xml <stop_kind>; idle always uses that)")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--reanalyse", metavar="RUN", help="analyse a saved case again (temp_data/exec_brake/<run>.raw)")
     args = ap.parse_args()
@@ -452,10 +464,15 @@ def main():
     default_kind = sysc["stop_kind"]
 
     def limits(case):
-        """The stop kind this case brakes with, and its accelerations / jerks."""
+        """The stop kind this case brakes with, and its accelerations / jerks (a percent between the kinds: the EXEC
+        handler's own stop_limits_at)."""
+        from config.xml_parser.system import stop_kind_percent
+        from motion.exec_handler import stop_limits_at
         kind = args.kind if args.kind is not None and case != "idle" else default_kind
-        return (kind, np.asarray(cfg[f"stop_{kind}_acceleration_limit"], float),
-                np.asarray(cfg[f"stop_{kind}_jerk_limit"], float))
+        acc, jerk = stop_limits_at(stop_kind_percent(kind),
+                                   *(np.asarray(cfg[f"stop_{k}_{x}_limit"], float)
+                                     for k in ("smooth", "quick") for x in ("acceleration", "jerk")))
+        return kind, np.asarray(acc, float), np.asarray(jerk, float)
 
     lo = np.degrees(np.asarray(cfg["software_joint_limit_negative"], float))
     hi = np.degrees(np.asarray(cfg["software_joint_limit_positive"], float))

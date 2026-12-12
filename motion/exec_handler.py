@@ -36,9 +36,11 @@ begin_stop() are called from RTI.py's command dispatch ("exec_pause[:<kind>]" / 
 single-threaded pattern as JogHandler.set_jog — no locking.
   - pause() brakes the arm ALONG THE PLANNED PATH with a JERK RAMP (2026-12-11, TODO/smooth_stop_plan.md; the user:
     "stop nice and clean and not jerk around") and holds it there; exec_paused once it is at rest. Two kinds, each
-    joint's acceleration and jerk from the robot XML's <stop_limits>: SMOOTH (the normal one; PAR6: the move jerks)
-    and QUICK (the shortest distance, a ~30 ms ramp); the default is system.xml's <stop_kind>. A pause / stop already
-    braking only gets harder (smooth -> quick, never back). Before 2026-12-11 the braking stepped to full
+    joint's acceleration and jerk from the robot XML's <stop_limits>: SMOOTH (the normal one; PAR6: a quarter of the
+    move jerks) and QUICK (the shortest distance, a ~30 ms ramp) — or since 2026-12-12 a PERCENT between them, 0 =
+    smooth .. 100 = quick (the braking's build-up time a / j and the acceleration linear between the two); the
+    default is system.xml's <stop_kind>. A pause / stop already braking only gets harder (a higher percent, never
+    back). Before 2026-12-11 the braking stepped to full
     deceleration in one tick (the stop acceleration, jerk-limited only by the <joint_jerk_limit> interface guard,
     500 x acceleration): J2's stops in the stretched pose swung J5 holding 0.5 kg (~2.5 Hz, up to 4 deg).
   - resume() speeds it back up along the same path within EXEC's own acceleration and jerk (<exec_limits>), the same
@@ -49,7 +51,11 @@ single-threaded pattern as JogHandler.set_jog — no locking.
     EXEC, exec_stop_seq = the epoch. Braking never runs into a batch from after the fence (a new program).
   - set_mode:IDLE while EXEC moves (enter_idle_mode()) brakes the same way (the default kind), waits for the measured
     arm to come to rest (IDLE is freedrive — a moving arm would coast), then asks for IDLE. A refused batch: smooth.
-  - Errors and the E-stop stay instant (ACTIVE_ERROR); an error during a pause drops the rest by leaving EXEC.
+  - An error the arm brakes for before the hold (utility/error_checks.BRAKE_FIRST_KEYS, 2026-12-12: the software
+    E-stop, the executor link lost, a zone, a self-collision, a joint out of range, the tool too fast): brake_for_error()
+    brakes the same way at the quick stop, never resumed, and the error pass switches to ACTIVE_ERROR once
+    error_braked(). Every other error and the E-stop button stay instant (ACTIVE_ERROR). An error during a pause drops
+    the rest by leaving EXEC.
 Until 2026-10-13 a pause FROZE the setpoint (the drives stopped the arm as hard as they could) and a stop switched
 to IDLE at speed (freedrive: the arm coasted).
 
@@ -80,7 +86,7 @@ from utility.state_machine import RobotMode
 from utility.tick_types import TickResult, ControlOutput
 from communication.exec_channels import BATCH_FLAG_BLEND_CONTINUES, fence_epoch, unpack_batch
 from config.networking import ZMQ_EXEC_TRAJECTORY_SOCKET, ZMQ_EXEC_STATUS_SOCKET, background_zmq_context
-from config.xml_parser.system import STOP_KINDS
+from config.xml_parser.system import STOP_KIND_PERCENT, stop_kind_percent
 
 logger = logging.getLogger("rti.exec")  # docs/logging.md "Logger names"
 
@@ -93,6 +99,33 @@ COMPLETION_POLICIES = {
     "strict": COMPLETION_STRICT,
 }
 COMPLETION_POLICY_NAMES = ("commanded", "settled", "strict")
+
+
+def stop_limits_at(percent, smooth_accel, smooth_jerk, quick_accel, quick_jerk, out=None):
+    """A controlled stop's acceleration and jerk per joint at `percent` (0 = smooth .. 100 = quick; 2026-12-12,
+    TODO/smooth_stop_plan.md §10, the user: "0-100 %, 0 = smooth"). The time the braking takes to build up, T = a / j,
+    and the acceleration go linearly from the smooth stop's to the quick stop's; the jerk is a / T. (Linear in the jerk
+    instead, halfway would be almost the quick stop.) 0 and 100 return the given arrays themselves. -> (accel, jerk).
+    out: three preallocated arrays (accel, jerk, T) to fill — nothing is allocated then (the EXEC handler's, in the RT
+    loop's command drain); None: new arrays (the tools)."""
+    if percent == 0.0:
+        return smooth_accel, smooth_jerk
+    if percent == 100.0:
+        return quick_accel, quick_jerk
+    if out is None:
+        out = (np.empty(len(smooth_accel)), np.empty(len(smooth_accel)), np.empty(len(smooth_accel)))
+    acc, jerk, ramp = out
+    f = percent / 100.0
+    np.divide(quick_accel, quick_jerk, out=ramp)              # quick's T
+    np.divide(smooth_accel, smooth_jerk, out=jerk)            # smooth's T (jerk as scratch)
+    ramp -= jerk
+    ramp *= f
+    ramp += jerk                                              # T = Ts + f (Tq - Ts)
+    np.subtract(quick_accel, smooth_accel, out=acc)
+    acc *= f
+    acc += smooth_accel                                       # a = as + f (aq - as)
+    np.divide(acc, ramp, out=jerk)                            # j = a / T
+    return acc, jerk
 
 
 class ExecHandler:
@@ -158,7 +191,7 @@ class ExecHandler:
         """smooth_accel / smooth_jerk, quick_accel / quick_jerk: how a pause or a stop of each kind brakes, per joint —
         the robot XML's <stop_limits> (rad/s^2, rad/s^3); resume_accel / resume_jerk: EXEC's own acceleration and jerk
         (<exec_limits>), at which a resume speeds back up; stop_kind: the kind a pause / stop that names none brakes
-        with (system.xml <stop_kind>); jump_speed: the joints' speed limits (rad/s, <joint_velocity_limit>) the
+        with (system.xml <stop_kind>: "smooth" / "quick" or a percent 0-100 between them); jump_speed: the joints' speed limits (rad/s, <joint_velocity_limit>) the
         continuity check at a swap measures a batch's start against (None: no check — a test harness)."""
         self.joint_num = joint_num
         self._shared_data = shared_data
@@ -179,16 +212,24 @@ class ExecHandler:
                 continue
             if lim.shape != (joint_num,) or not np.all(np.isfinite(lim)) or np.any(lim <= 0.0):
                 raise ValueError(f"ExecHandler {name} must be {joint_num} finite values > 0, got {lim!r}")
-        if stop_kind not in STOP_KINDS:
-            raise ValueError(f"ExecHandler stop_kind must be one of {STOP_KINDS}, got {stop_kind!r}")
+        try:
+            default_percent = stop_kind_percent(stop_kind)
+        except ValueError as exc:
+            raise ValueError(f"ExecHandler stop_kind: {exc}") from None
         # A reversal (a resume while a pause still brakes, a pause while a resume still speeds up) unwinds the rate's
         # motion the other way at the higher of the two jerks per joint (_rate_step).
-        self._unwind_jerk = {k: np.maximum(self._kind_jerk[k], self._resume_jerk) for k in STOP_KINDS}
-        self._default_kind = stop_kind
-        # The kind the braking in progress (or the next) uses: its arrays, never copied in the tick.
-        self._brake_kind = stop_kind
-        self._brake_accel = self._kind_accel[stop_kind]
-        self._brake_jerk = self._kind_jerk[stop_kind]
+        self._unwind_jerk = {k: np.maximum(self._kind_jerk[k], self._resume_jerk) for k in STOP_KIND_PERCENT}
+        # A stop BETWEEN the kinds (2026-12-12, TODO/smooth_stop_plan.md §10): stop_limits_at, filled in place by
+        # _set_brake_limits from the kinds' arrays as they are then.
+        self._mix_accel = np.zeros(joint_num, dtype=np.float64)
+        self._mix_jerk = np.zeros(joint_num, dtype=np.float64)
+        self._mix_time = np.zeros(joint_num, dtype=np.float64)
+        self._mix_unwind = np.zeros(joint_num, dtype=np.float64)
+        self._mix_out = (self._mix_accel, self._mix_jerk, self._mix_time)      # stop_limits_at fills these
+        self._default_kind = default_percent           # a percent: 0 = smooth, 100 = quick
+        # The kind the braking in progress (or the next) uses — a percent — and its arrays, never copied in the tick.
+        self._brake_kind = default_percent
+        self._set_brake_limits(default_percent)
         # The continuity check (S9): the allowed start distance per joint for the dt it was computed for.
         self._jump_tol = np.zeros(joint_num, dtype=np.float64)
         self._jump_dt = 0.0
@@ -313,7 +354,8 @@ class ExecHandler:
 
     def pause(self, kind=None):
         """Brake along the planned path to rest and hold there (exec_paused once at rest); resume() continues. kind:
-        "smooth" / "quick" (None = system.xml's <stop_kind>); a ValueError for another word."""
+        "smooth" / "quick" or a percent between them, 0 = smooth .. 100 = quick (None = system.xml's <stop_kind>); a
+        ValueError for anything else (config.xml_parser.system.stop_kind_percent)."""
         kind = self._check_kind(kind)
         if not self._stopping:
             self._choose_kind(kind)
@@ -328,8 +370,9 @@ class ExecHandler:
     def begin_stop(self, epoch=None, kind=None):
         """Brake along the planned path. epoch (a Stop): then drop the program up to that epoch's fence and hold, in
         EXEC. None (set_mode:IDLE): ask for IDLE once the measured arm is at rest (step() returns it) — also when a
-        stop is already braking or waiting for its fence (the executor's fallback). kind: "smooth" / "quick" (None =
-        system.xml's <stop_kind>); a stop already braking only ever gets harder (smooth -> quick, never back)."""
+        stop is already braking or waiting for its fence (the executor's fallback). kind: "smooth" / "quick" or a
+        percent between them, 0 = smooth .. 100 = quick (None = system.xml's <stop_kind>); a ValueError for anything
+        else. A stop already braking only ever gets harder (a higher percent, never back)."""
         kind = self._check_kind(kind)
         self._choose_kind(kind)
         if self._stopping:
@@ -350,6 +393,18 @@ class ExecHandler:
         self._stop_ticks = 0
         self._rest_wait = 0
         self._idle_asked = False
+
+    def brake_for_error(self):
+        """An error latched that the arm brakes for before the hold (utility/error_checks.BRAKE_FIRST_KEYS,
+        2026-12-12): brake along the planned path at the quick stop (100 %), as a stop — resume() and a pause are
+        ignored, a stop already braking turns quick. The error pass switches to ACTIVE_ERROR once error_braked(), before
+        the stop could ask for IDLE."""
+        self.begin_stop(kind=100.0)
+
+    def error_braked(self):
+        """True once nothing moves along the path: the playback rate at rest, or no batch playing (a hold, a settle,
+        between two moves — where the next move must not start)."""
+        return self._current is None or (self._rate == 0.0 and self._rate_vel == 0.0)
 
     def set_completion_policy(self, policy):
         """Set final-checkpoint completion behavior: commanded, settled, or strict."""
@@ -586,21 +641,38 @@ class ExecHandler:
         self._rate_vel = 0.0
 
     def _check_kind(self, kind):
-        """The kind asked for (None = system.xml's default), or a ValueError — before anything changes."""
+        """The kind asked for as a percent, 0 = smooth .. 100 = quick (None = system.xml's default), or a ValueError —
+        before anything changes."""
         if kind is None:
             return self._default_kind
-        if kind not in STOP_KINDS:
-            raise ValueError(f"unknown stop kind {kind!r} (expected one of {', '.join(STOP_KINDS)})")
-        return kind
+        return stop_kind_percent(kind)
 
-    def _choose_kind(self, kind):
-        """The kind the braking uses from now on. A pause / stop already braking only gets harder: quick stays quick."""
+    def _choose_kind(self, percent):
+        """The kind the braking uses from now on (a percent, 0 = smooth .. 100 = quick). A pause / stop already braking
+        only gets harder: a softer kind is ignored. 0 and 100 are the robot XML's arrays themselves; a kind between fills
+        the _mix_* arrays in place (_set_brake_limits, no allocation): T = a / j and a move linearly from smooth's to
+        quick's, j = a / T."""
         braking = self._rate_target == 0.0 and (self._rate > 0.0 or self._rate_vel != 0.0)
-        if braking and self._brake_kind == "quick":
+        if braking and percent < self._brake_kind:
             return
-        self._brake_kind = kind
-        self._brake_accel = self._kind_accel[kind]
-        self._brake_jerk = self._kind_jerk[kind]
+        self._brake_kind = percent
+        self._set_brake_limits(percent)
+
+    def _set_brake_limits(self, percent):
+        """Point the braking's acceleration / jerk / unwind jerk at the kind's arrays (see _choose_kind): 0 / 100 the
+        robot XML's own, a percent between the _mix_* arrays, filled in place by stop_limits_at."""
+        word = "smooth" if percent == 0.0 else "quick" if percent == 100.0 else None
+        if word is not None:
+            self._brake_accel = self._kind_accel[word]
+            self._brake_jerk = self._kind_jerk[word]
+            self._brake_unwind = self._unwind_jerk[word]
+            return
+        stop_limits_at(percent, self._kind_accel["smooth"], self._kind_jerk["smooth"], self._kind_accel["quick"],
+                       self._kind_jerk["quick"], out=self._mix_out)
+        np.maximum(self._mix_jerk, self._resume_jerk, out=self._mix_unwind)
+        self._brake_accel = self._mix_accel
+        self._brake_jerk = self._mix_jerk
+        self._brake_unwind = self._mix_unwind
 
     def _tick_at_rest(self, ctx):
         """Paused or stopped at rest: hold. A stop then drops its program and holds (a Stop), or asks for IDLE once
@@ -821,7 +893,7 @@ class ExecHandler:
             # Still running the other way (a resume while the pause brakes, a pause while the resume speeds up): that
             # motion is unwound at the higher of the two jerks. At the lower one the rate could run on past 0 / 1 —
             # the plan of the motion being reversed lands there at its own jerk — and be cut there (a jerk spike).
-            jerk = self._unwind_jerk[self._brake_kind]
+            jerk = self._brake_unwind
         np.abs(self._ramp_w, out=self._ramp_abs)
         np.greater(self._ramp_abs, self._VEL_EPS, out=self._ramp_moving)
         if not self._ramp_moving.any():

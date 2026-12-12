@@ -34,9 +34,35 @@ HOMING_QUESTION_TIMEOUT_MAX_S = 86400.0
 
 # <stop_kind> (2026-12-11, TODO/smooth_stop_plan.md): the kinds of controlled stop (motion/exec_handler.py,
 # motion/rti_handler.py; how each joint brakes in each: the robot XML's <stop_limits>) and the default of a stop() /
-# pause() / enter_idle_mode() that names none.
+# pause() / enter_idle_mode() that names none. Since 2026-12-12 (the plan's §10, the user: "0-100 %, 0 = smooth") an
+# EXEC stop may also be a PERCENT between the two: 0 = smooth, 100 = quick (stop_kind_percent()).
 STOP_KINDS = ("smooth", "quick")
 STOP_KIND_DEFAULT = "smooth"
+STOP_KIND_PERCENT = {"smooth": 0.0, "quick": 100.0}
+
+
+def stop_kind_percent(kind) -> float:
+    """A stop kind as a percent from smooth (0) to quick (100): "smooth" / "quick" (letter case and spaces around do not
+    matter), or a number 0-100 — an int, a float, or its text ("50"). A ValueError for anything else: another word, a
+    bool, NaN / infinity, a number outside 0-100."""
+    if isinstance(kind, bool):
+        raise ValueError(f"the stop kind must be 'smooth', 'quick' or a number 0-100, got {kind!r}")
+    if isinstance(kind, str):
+        word = kind.strip().lower()
+        if word in STOP_KIND_PERCENT:
+            return STOP_KIND_PERCENT[word]
+        try:
+            value = float(word)
+        except ValueError:
+            raise ValueError(f"the stop kind must be 'smooth', 'quick' or a number 0-100, got {kind!r}") from None
+    else:
+        try:
+            value = float(kind)
+        except (TypeError, ValueError):
+            raise ValueError(f"the stop kind must be 'smooth', 'quick' or a number 0-100, got {kind!r}") from None
+    if not (math.isfinite(value) and 0.0 <= value <= 100.0):
+        raise ValueError(f"the stop kind must be 'smooth', 'quick' or a number 0-100, got {kind!r}")
+    return value
 
 # <kt_tolerance> (2026-11-15, user: ±30 %): how far a drive's own Kt may be from the robot XML's before RTI keeps the
 # XML value. A fraction. The drives reported up to +20 % on 2026-11-07 (J5 0.219 against 0.183); the band is for a
@@ -439,15 +465,19 @@ def _parse_telemetry(elem: ET.Element | None) -> dict:
     return out
 
 
-def _parse_stop_kind(text: str | None) -> str:
+def _parse_stop_kind(text: str | None) -> str | float:
     """<stop_kind> in system.xml (2026-12-11, TODO/smooth_stop_plan.md D4): the kind a stop() / pause() /
-    enter_idle_mode() brakes with when it names none. Missing -> smooth; another word -> smooth with a warning."""
+    enter_idle_mode() brakes with when it names none — "smooth" / "quick" (the word, lower case), or since 2026-12-12 a
+    percent between them, 0 = smooth .. 100 = quick (the number, a float). Missing -> smooth; anything else (spaces
+    only too) -> smooth with a warning."""
     kind = (text or STOP_KIND_DEFAULT).strip().lower()
-    if kind not in STOP_KINDS:
-        logger.warning(f"system.xml <stop_kind>{kind!r} is not one of {', '.join(STOP_KINDS)} — using "
-                       f"{STOP_KIND_DEFAULT}")
-        kind = STOP_KIND_DEFAULT
-    return kind
+    try:
+        percent = stop_kind_percent(kind)
+    except ValueError:
+        logger.warning(f"system.xml <stop_kind>{kind!r} is not smooth, quick or a percent 0-100 (0 = smooth, 100 = "
+                       f"quick) — using {STOP_KIND_DEFAULT}")
+        return STOP_KIND_DEFAULT
+    return kind if kind in STOP_KINDS else percent
 
 
 def _parse_friction_comp(elem: ET.Element | None) -> dict:
