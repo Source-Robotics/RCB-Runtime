@@ -27,10 +27,17 @@ What changed in each version of the RCB runtime. The newest version is at the to
   drive forgets it at every power-off, so the robot sends it at every start and whenever a drive comes back, and the
   start-up drive check warns about a joint that does not hold it (`GAINS_MISMATCH_WARNING`). A PAR6's joints all have
   6 ms. A robot XML without the tag sends nothing; a drive with older firmware ignores it, which the log says.
+- Dashboard, Drive parameters tab, and `write_drive_parameter()`: parameter 104 of a firmware 112 build, a d current
+  that follows the load (in mA per A of the torque current, 0 to 500, 0 = off), is shown by name and can be written
+  into a drive's working memory with the arm disabled. A drive without it ignores the write.
 - **A joint that keeps swinging is stopped by the robot.** A joint commanded to stand still whose motor pushes at full current
   one way, the other way and back is a new error, `JOINT_SWING` (1210): the robot is disabled and every joint holds at zero
   speed, which ends the swing. A stop harder than a joint can brake, or a knock, can start one, most easily with a heavy
   payload. `<safety_monitor><joint_swing>` in system.xml: `stop` (as shipped), `warn` (`JOINT_SWING_WARNING`) or `off`.
+- `set_safety_check(check, mode)`: three of the robot's checks — `"overspeed"`, `"joint_limit"` (a joint past its soft
+  limit) and `"joint_swing"` — switched between `"stop"` and `"warn"` (a warning only), for a test that pushes a joint by
+  hand while the robot holds it. A change lasts until the robot software restarts; `latest_status()["safety_checks"]`
+  shows the reactions in force, and the activity log records each switch (`SAFETY_CHECK_CHANGED`, 9027).
 - **Smooth stops, and a choice of two stop kinds.** `stop()`, `pause()`, IDLE during a move and RTI's controlled
   stops now brake with a ramp: the braking builds up and fades out again, so the arm and a held part get no jolt (a
   stop used to switch full braking on in one step). `stop(kind=...)` and `pause(kind=...)` take `"smooth"` (the normal

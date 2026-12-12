@@ -3,7 +3,7 @@ TODO/driver_110_rtb15_plan.md, 110 feature 2).
 
 Firmware 109+ answers a parameter request (CAN command 37 -> reply 38: [number][value i32], or [number] alone for a
 number it does not know). The catalogue here is the installed library's (Spectral_BLDC.PARAMETER_NAMES + the STEPFOC loop
-profile + FIRMWARE_111 + FIRMWARE_112, 98 numbers), grouped for the dashboard, with the robot XML key of the ten values RTI itself sends every drive at
+profile + FIRMWARE_111 + FIRMWARE_112, 99 numbers), grouped for the dashboard, with the robot XML key of the ten values RTI itself sends every drive at
 its start and after a reconnect (gains and limits) — shown next to what the drive holds.
 
 ParamRead is RTI's side: a read is started on demand (read_params:<node>, the executor's read_drive_parameters) and runs
@@ -16,7 +16,7 @@ object (Motor.parameters) in the normal receive path; a few ticks after asking, 
   rti['drive_params_read']   float64 [5]                       state (0 idle, 1 reading, 2 done), done, total,
                                                                the node being read (-1 none), the read's sequence
   rti['drive_params_time']   float64 [nodes]                   when each node's read finished (Unix time, 0 = never)
-A full read of 7 drives is 686 requests, one every other tick: ~5.5 s. The requests go number by number across the drives
+A full read of 7 drives is 693 requests, one every other tick: ~5.5 s. The requests go number by number across the drives
 (param 1 of every drive, then param 2, ...): a drive gets one request every ~14 ticks, so its answers never overlap.
 """
 from __future__ import annotations
@@ -43,8 +43,13 @@ FIRMWARE_111 = {94: "setpoint runs on between commands, ms (0 = off; joints: the
                 101: "speed limit in torque and PD modes, ticks/s (0 = off)"}
 # Firmware 112's (2026-12-10); a drive on 111 answers "unknown". 102 is written only by a table write
 # (utility/encoder_table.py: the entries first, then 102 = 1); 103 is read-only here until it is tried on a joint.
+# 104 (the second 112 build, b98d1df; 2026-12-10 evening): a d current that follows the load — k in mA of d current per
+# A of the q current setpoint, 0-500 (a value outside is ignored by the drive: read back), 0 = off, the drive's
+# default. Low-passed (5 ms) and taken back near the voltage limit. In RAM until a save stores it. Writable here (the
+# arm disabled, DRIVE_EDITABLE) for the J5 test the firmware side proposed; a drive without it ignores the write.
 FIRMWARE_112 = {102: "encoder table from a host (0 none, 1 in RAM, 10-13 the last write refused)",
-                103: "overspeed error, ticks/s (0 = off)"}
+                103: "overspeed error, ticks/s (0 = off)",
+                104: "d current with the load, mA per A of the q setpoint (0 = off, 0-500)"}
 
 
 def catalogue() -> dict:
@@ -121,7 +126,7 @@ SETPOINT_RUN_ON_MAX_MS = 100
 # 96 (the overcurrent error) and 101 (the speed limit in torque and PD modes), also firmware 111: writable since 2026-12-08 (the
 # user: "we should be able to change them"; tried on J6). A drive that 96 trips is in error and no longer holds its joint: on a
 # joint that carries the arm (PAR6's J2 / J3) the arm then sinks. 94 and 96 are never stored by a save; 101 is.
-DRIVE_EDITABLE = (76, 77, 49, 50, 51, 64, 74, 75, 94, 96, 101, 58, 61, 90, 91, 2, 3, 4, 5, 19, 81, 37, 38, 53, 46)
+DRIVE_EDITABLE = (76, 77, 49, 50, 51, 64, 74, 75, 94, 96, 101, 58, 104, 61, 90, 91, 2, 3, 4, 5, 19, 81, 37, 38, 53, 46)
 # Writing one of these makes the MOTOR TURN BY ITSELF (43 the anti-cogging run, 52 the encoder table, 97 the whole
 # calibration, 98 the offset check: up to several motor turns). Never in DRIVE_EDITABLE: on an arm they hit something.
 NEVER_WRITTEN = frozenset({43, 52, 97, 98})
@@ -169,7 +174,7 @@ GROUPS = [
     ("Gains and limits (RTI sends these from the robot XML)", [8, 9, 10, 11, 12, 51, 13, 14, 15, 16, 17]),
     ("Behaviour", [18, 91, 92, 93, 90, 96, 101, 103]),
     ("Watchdog", [6, 7, 2, 3, 4, 5, 19]),
-    ("Motor model and current sensing", [76, 77, 20, 58, 21, 22, 40, 41, 42, 46, 47, 48, 59, 60, 61, 62, 63, 88, 89]),
+    ("Motor model and current sensing", [76, 77, 20, 58, 104, 21, 22, 40, 41, 42, 46, 47, 48, 59, 60, 61, 62, 63, 88, 89]),
     ("Control loops and estimates", [49, 50, 64, 74, 75, 94, 65, 71, 72]),
     ("Encoder and anti-cogging", [53, 102, 52, 54, 55, 56, 57, 37, 38, 95, 43, 44, 45]),
     ("Status and sound", [79, 80, 81, 82]),

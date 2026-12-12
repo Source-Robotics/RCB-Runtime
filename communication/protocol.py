@@ -303,6 +303,7 @@ COMMAND_RULES = {
     "set_friction_ff":      (IMMEDIATE, None, None, False),   # friction feedforward switch (OWNED, 2026-10-17)
     "set_can_read_first":   (IMMEDIATE, None, None, False),   # RTI reads CAN first, sends early (option B; OWNED, 2026-10-12)
     "set_collision_detection": (IMMEDIATE, None, None, False),  # off | warn | stop until RTI restarts (OWNED, 2026-10-16)
+    "set_safety_check":     (IMMEDIATE, None, None, False),   # OVERSPEED / OUT_OF_RANGE / JOINT_SWING warn | stop (OWNED, 2026-12-10)
     # The Hall sensor check (robotics/hall_check.py, 2026-10-13): the Hall-sensor joint limp, its pin shown live. IDLE
     # only, enabled or not, homed or not (OWNED); RTI stops it itself before any mode change.
     "hall_check":       (IMMEDIATE, ["IDLE"], None, False),

@@ -1690,6 +1690,14 @@ def main():
     shared_data.rti['collision_mode'][0] = _COLLISION_MODE_CODE[
         safety_monitor.collision_mode if safety_monitor.check_collision else "off"]
 
+    def _publish_check_modes():
+        """The three switchable checks' modes in force -> shared memory (status(), the dashboard's J5 test panel)."""
+        modes = safety_monitor.check_modes()
+        shared_data.rti['overspeed_mode'][0] = _COLLISION_MODE_CODE[modes["overspeed"]]
+        shared_data.rti['joint_limit_mode'][0] = _COLLISION_MODE_CODE[modes["joint_limit"]]
+        shared_data.rti['joint_swing_mode'][0] = _COLLISION_MODE_CODE[modes["joint_swing"]]
+    _publish_check_modes()                         # the start state: system.xml <safety_monitor>
+
     # Haptic zone walls for IDLE gravity-comp freedrive (utility/haptic_walls.py). The TCP Jacobian is not in
     # shared memory, so RTI keeps its own buffer, refreshed every tick by the measurement (with option B: in IDLE by
     # update_tcp_pose before the send, then by update_joint_rest after it).
@@ -1958,6 +1966,28 @@ def main():
         (log_safety.warning if _COLLISION_MODE_CODE[new] < _COLLISION_MODE_CODE[old] else log_safety.info)(
             f"collision detection {old} -> {new}" + ("" if new == parts[1].strip()
                                                      else " (no thresholds or no estimate: nothing to check)"))
+
+
+    def _handle_safety_check(cmd_msg, cmd_dict):
+        """safety_check:<overspeed|joint_limit|joint_swing>:<warn|stop> — one of the safety monitor's checks between its
+        stop and a warning only, until RTI restarts (2026-12-10, the user: the dashboard's J5 test panel, pushing J5 by
+        hand in the position hold). Start state: system.xml <safety_monitor>. A switch to warn is a WARNING in
+        RTI.log (a protection switched off)."""
+        parts = cmd_msg.split(":")
+        old = safety_monitor.check_modes().get(parts[1].strip()) if len(parts) == 3 else None
+        new = safety_monitor.set_check_mode(parts[1].strip(), parts[2].strip()) if len(parts) == 3 else None
+        if new is None:
+            _refused(log_safety, f"safety_check: {cmd_msg!r} is not safety_check:<overspeed|joint_limit|joint_swing>:"
+                                 f"<warn|stop> — ignored")
+            return
+        check = parts[1].strip()
+        _publish_check_modes()
+        if new != old:
+            log_activity(_rti_activity_logger, "RTI", "info", "SAFETY_CHECK_CHANGED", id=st.command_id,
+                         message=f"{check}: {old} -> {new}")
+        (log_safety.warning if new != "stop" else log_safety.info)(
+            f"safety check {check}: {old} -> {new}" + ("" if new == parts[2].strip()
+                                                      else " (this monitor cannot see a swing: nothing to check)"))
 
 
     def _dynamics_switch(cmd_msg, key, label):
@@ -3372,6 +3402,7 @@ def main():
         "gravity_comp":      _handle_gravity_comp,
         "friction_comp":     _handle_friction_comp,
         "collision_detection": _handle_collision_detection,
+        "safety_check":      _handle_safety_check,
         "inertia_comp":      _handle_inertia_comp,
         "friction_ff":       _handle_friction_ff,
         "can_read_first":    _handle_can_read_first,

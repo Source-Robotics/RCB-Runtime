@@ -797,7 +797,8 @@ RTI_ANSWER_CODES = {
     "save_drive_config": ("RTI_REFUSED",),
     "set_can_read_first": ("RTI_REFUSED",),
     "set_collision_detection": ("RTI_REFUSED",),
-    "set_completion_policy": ("RTI_REFUSED",),
+    "set_safety_check": ("RTI_REFUSED",),
+    "set_completion_policy":("RTI_REFUSED",),
     "set_gripper": ("RTI_REFUSED",),
     "set_gripper_ctrl_mode": ("RTI_REFUSED",),
     "set_jog_accel": ("RTI_REFUSED",),          # not one number (review C20 / F10, 2026-11-22)
@@ -3634,6 +3635,24 @@ def _restore_collision(conn, why):
     log_control.warning("collision detection back to %r: %s (%s)", _COLLISION_START, why, _client_origin(conn))
 
 
+# Three of the safety monitor's checks, each "stop" or "warn" until RTI restarts (2026-12-10, the user: the dashboard's
+# J5 test panel — pushing J5 by hand in the position hold without OVERSPEED / OUT_OF_RANGE / JOINT_SWING ending it). NOT
+# undone when the client leaves control: the dashboard lets go of control 5 s after its last click.
+SAFETY_CHECKS = ("overspeed", "joint_limit", "joint_swing")
+
+
+def _handle_set_safety_check(args, cid, conn):
+    """set_safety_check <overspeed | joint_limit | joint_swing> <warn | stop> — refused while system.xml switches the
+    safety monitor off (nothing is checked then)."""
+    if not _COLLISION_MONITOR_ON:
+        why = "the safety monitor is off in system.xml (<safety_monitor><enabled>)"
+        _log_exec_reject(cid, "REJECTED", f"set_safety_check: {why}", command=_fmt_command("set_safety_check", args))
+        return reply(conn, {"id": cid, "status": "error", "code": "REJECTED",
+                            "message": f"set_safety_check: nothing is checked — {why}"})
+    return _forward_fmt("safety_check", "set_safety_check", 2,
+                        (_arg_one_of(*SAFETY_CHECKS), _arg_one_of("warn", "stop")))(args, cid, conn)
+
+
 def _handle_release_control(args, cid, conn):
     """release_control() — give up control. Refused while the caller holds control with its own moves still running
     (review C14, 2026-11-20, user: refuse): released, they played on with nobody responsible for them, and the
@@ -3741,7 +3760,9 @@ IMMEDIATE_HANDLERS = {
     # collision detection's reaction (utility/safety_monitor.py; a PC program that pushes on purpose): while its client
     # holds control, then back to system.xml's start value (2026-10-24)
     "set_collision_detection": _handle_set_collision_detection,
-    "set_pid_gains":    _handle_set_pid_gains,
+    # OVERSPEED / OUT_OF_RANGE / JOINT_SWING: stop or warn until RTI restarts (the J5 test panel, 2026-12-10)
+    "set_safety_check": _handle_set_safety_check,
+    "set_pid_gains":   _handle_set_pid_gains,
     # --- RTI mode handshake (TODO/RTI_mode_plan.md §4d). The UDP setpoint stream
     # bypasses this process entirely and goes straight to RTI's socket; only the
     # session lifecycle is arbitrated here. rti_connect carries the PC's IP because
@@ -3989,6 +4010,11 @@ def current_status():
         # "off" also while system.xml switches the safety monitor off: then nothing is checked (2026-10-24).
         "collision_detection": (("off", "warn", "stop")[min(2, max(0, int(shared_data.rti["collision_mode"][0])))]
                                 if _COLLISION_MONITOR_ON else "off"),
+        # OVERSPEED (where the robot drives the arm), OUT_OF_RANGE and JOINT_SWING in force: "off" | "warn" | "stop"
+        # (system.xml <safety_monitor> at RTI's start; set_safety_check changes one until RTI restarts; all "off" while
+        # the safety monitor is off).
+        "safety_checks": {k: (("off", "warn", "stop")[min(2, max(0, int(shared_data.rti[f"{k}_mode"][0])))]
+                              if _COLLISION_MONITOR_ON else "off") for k in SAFETY_CHECKS},
         # RTI's CAN tick order: True = read first, send early (option B; start state system.xml <can_read_first>, ON),
         # False = the old order — also while homing, which always uses it (set_can_read_first switches it).
         "can_read_first": bool(shared_data.rti["can_read_first"][0] > 0.5),

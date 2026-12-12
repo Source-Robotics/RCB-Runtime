@@ -136,6 +136,12 @@ WHAT IT CHECKS (per-joint keys are "J1:KEY".."J6:KEY", the joint's 1-based numbe
                   or stop), and a HAPTIC zone (utility/haptic_walls.py — you feel it as a wall) only counts as
                   passed at <haptic_walls><breakthrough> past its surface, not at the tolerance.
 
+THE RUNTIME SWITCH OF THREE CHECKS (set_check_mode, RTI's safety_check command, 2026-12-10 — the user, for pushing
+J5 by hand in the position hold: "disable those safety things where if i go over some speed it switches and over
+some position"): OVERSPEED where the robot drives the arm, OUT_OF_RANGE and JOINT_SWING, each "stop" or "warn" until
+RTI restarts (start state: system.xml). OUT_OF_RANGE on warn = in every mode what a passive mode does: the live
+SOFT_LIMIT_WARNING, no trip. BEYOND_ENDSTOP, the freedrive walls and every other check stay as system.xml says.
+
 Every check needs its condition for a sustain window (seconds, converted to ticks at start-up) so a
 single impossible sample cannot trip it. Nothing is checked while the robot is not homed (positions
 mean nothing), or in HOMING (drives into the endstops on purpose), FLASHING and BOOTING (no valid
@@ -207,6 +213,8 @@ PASSIVE_MODES = frozenset({RobotMode.IDLE, RobotMode.ACTIVE_ERROR})
 SOFT_WARN_HYSTERESIS_RAD = np.radians(0.1)     # the warning clears 0.1 deg back inside, so it cannot flap
 
 _NONE = ()
+# The checks set_check_mode switches between "stop" and "warn" (RTI's safety_check command, 2026-12-10).
+SWITCHABLE_CHECKS = ("overspeed", "joint_limit", "joint_swing")
 
 
 def check_mode(value: object) -> str:
@@ -283,6 +291,7 @@ class SafetyMonitor:
 
         self.enabled = bool(policy["enabled"])
         self.check_range = bool(policy["joint_limit"])
+        self._range_warn = False                                 # set_check_mode("joint_limit", "warn"): no trip
         self.check_endstop = bool(policy["endstop"]) and bool(ok.any())
         self._check_pb_policy = bool(policy["joint_limit"])
         self.check_passive_bound = False                         # set by set_joint_walls()
@@ -405,8 +414,8 @@ class SafetyMonitor:
         # JOINT_SWING: a fixed view of the current limits the drives hold now (mA). Without it, the currents or the
         # commanded values (a test's own monitor) the check is off.
         self._il = i_limit
-        self.swing_mode = (check_mode(policy.get("joint_swing", "off")) if i_limit is not None and i_meas is not None
-                           and v_cmd is not None and cmd_valid is not None else "off")
+        self._sw_possible = i_limit is not None and i_meas is not None and v_cmd is not None and cmd_valid is not None
+        self.swing_mode = check_mode(policy.get("joint_swing", "off")) if self._sw_possible else "off"
         self.check_swing = self.swing_mode != "off"
         self._sw_n = sustain_ticks(SWING_WINDOW_S, dt)
         self._sw_step = self._ho_still * float(dt)                # a command that steps further in a tick: it moves
@@ -688,9 +697,9 @@ class SafetyMonitor:
         passive = mode in PASSIVE_MODES
         if self.check_range:
             past = self._soft_warn(q)
-            if passive:
-                # Freedrive / holds: no trip. Armed = inside, so a later crossing in an active mode still
-                # fires; a joint outside takes its "deeper" reference at the first active tick.
+            if passive or self._range_warn:
+                # Freedrive / holds (or OUT_OF_RANGE switched to warn): no trip. Armed = inside, so a later crossing in
+                # an active mode still fires; a joint outside takes its "deeper" reference at the first active tick.
                 np.logical_not(past, out=self._a_rng)
                 self._c_rng.fill(0)
                 if self._deep_dirty:
@@ -1180,6 +1189,37 @@ class SafetyMonitor:
             self._collision_clear_all("the check was switched")
         self._collision_reset()
         return self.collision_mode if self._cl_possible else "off"
+
+    def set_check_mode(self, check, mode):
+        """The runtime switch of three checks (RTI's safety_check command, 2026-12-10): "stop" or "warn", until RTI
+        restarts. overspeed = OVERSPEED's reaction where the robot drives the arm (freedrive keeps its own);
+        joint_limit = OUT_OF_RANGE (warn: the live SOFT_LIMIT_WARNING in every mode, as in freedrive; stop also turns
+        the check on when system.xml has it off); joint_swing = JOINT_SWING. Cold. Returns the mode now in force:
+        "off" for joint_swing when this monitor cannot see a swing (no current limits); None for a check or a mode it
+        does not know (nothing changes)."""
+        if check not in SWITCHABLE_CHECKS or mode not in ("warn", "stop"):
+            return None
+        if check == "overspeed":
+            self.speed_mode = mode
+            self.check_speed = True
+            self._c_spd.fill(0)
+            return mode
+        if check == "joint_limit":
+            self.check_range = True
+            self._range_warn = mode == "warn"
+            self._c_rng.fill(0)
+            return mode
+        if not self._sw_possible:
+            return "off"
+        self.swing_mode = mode
+        self.check_swing = True
+        return mode
+
+    def check_modes(self):
+        """The switchable checks' modes in force (off | warn | stop), keyed by SWITCHABLE_CHECKS' names."""
+        return {"overspeed": self.speed_mode,
+                "joint_limit": ("warn" if self._range_warn else "stop") if self.check_range else "off",
+                "joint_swing": self.swing_mode}
 
     def _collision_reset(self):
         """No excursion, no counting; the next checked tick takes a fresh baseline. The warning KEYS are the caller's

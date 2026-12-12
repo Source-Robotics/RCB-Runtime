@@ -718,6 +718,11 @@ def setup(joints: int = 6, force_reinit: bool = False):
         # Collision detection's reaction in force (utility/safety_monitor.py, 2026-10-16): 0 off, 1 warn, 2 stop. RTI
         # writes it at start (system.xml <safety_monitor><collision>) and on the collision_detection command; status().
         "collision_mode",
+        # The three switchable safety checks' modes in force (utility/safety_monitor.set_check_mode, 2026-12-10): 0 off,
+        # 1 warn, 2 stop. RTI writes them at start (system.xml <safety_monitor>) and on the safety_check command; status().
+        "overspeed_mode",
+        "joint_limit_mode",
+        "joint_swing_mode",
         # Runtime payload (utility/payload.py, set_payload): the part the gripper holds — mass [kg] and its centre
         # of mass [m] in the tool link's frame. 0 at every RTI start (not persisted). Read by status() and the GUI.
         "payload_mass",

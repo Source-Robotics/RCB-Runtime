@@ -727,6 +727,7 @@ CATALOG = {
     "HOMING_QUESTION": _info(9024, "Homing asks about a joint"),
     "DRIVE_CAPTURE_SAVED": _info(9025, "A drive's own recording of its fault saved"),
     "GRIPPER_CHANGE": _info(9026, "The gripper change began or ended"),
+    "SAFETY_CHECK_CHANGED": _info(9027, "A safety check switched between stop and warn"),
 }
 
 ERROR_DESCRIPTIONS = CATALOG          # the old name (utility/error_checks.py, nets)

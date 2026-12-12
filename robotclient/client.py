@@ -1764,6 +1764,100 @@ class RobotClient:
         """
         return self._immediate("set_collision_detection", [str(mode).strip().lower()])
 
+    def set_safety_check(self, check: str, mode: str) -> Any:
+        """Switch one safety check between stopping the robot and a warning only.
+
+        Three of the robot's own checks can be switched, for a test that
+        pushes or moves a joint by hand while the robot holds it:
+
+        - `"overspeed"`: a joint faster than its velocity limit (robot XML
+          `<joint_velocity_limit>`) times `<overspeed_margin>` (1.2 as
+          shipped), on the filtered speed, for 0.020 s, in EXEC, JOG and the
+          real-time streams. In freedrive and the error state it has its own
+          reaction (`<overspeed_freedrive>`, a warning as shipped), which this
+          does not change.
+        - `"joint_limit"`: a joint past its soft limit plus the tolerance
+          (robot XML; 2 deg on PAR6) for 0.012 s, in EXEC, JOG and the
+          real-time streams.
+        - `"joint_swing"`: a joint commanded to stand still whose motor
+          pushes at 80 % or more of its current limit one way, the other way
+          and back, each push within 2 s of the last.
+
+        A change lasts until the robot software restarts, then each check is
+        back to `config/system.xml` `<safety_monitor>`. It does not return
+        when your client leaves control. `latest_status()` shows the
+        reactions in force in `safety_checks`; the robot's log records a
+        switch to `"warn"` as a warning. The check of a joint past its hard
+        limit (`BEYOND_ENDSTOP`), the freedrive walls and every other check
+        stay as `config/system.xml` says.
+
+        Args:
+            check: `"overspeed"`, `"joint_limit"` or `"joint_swing"`.
+                Letter case and spaces around the word do not matter.
+            mode: `"stop"`: the error (`J<n>:OVERSPEED`, `J<n>:OUT_OF_RANGE`,
+                `J<n>:JOINT_SWING`): the robot stops and is disabled, holding
+                every joint at zero speed, until `clear_errors()` and
+                `enable()`; a running program is cancelled. On
+                `J<n>:OUT_OF_RANGE` an arm that moves in EXEC, JOG or a
+                real-time stream first brakes to rest under control (EXEC and
+                the streams at the quick stop, a jog with its own stop), then
+                holds. `"warn"`: a live
+                warning (`J<n>:OVERSPEED_WARNING`, `J<n>:SOFT_LIMIT_WARNING`,
+                `J<n>:JOINT_SWING_WARNING`) and the robot keeps going.
+                `"stop"` on `"joint_limit"` also turns the check on when
+                `config/system.xml` has it off. Letter case and spaces around
+                the word do not matter.
+
+        Defaults:
+            From `config/system.xml` `<safety_monitor>`, read when the robot
+            software starts: `<overspeed>`, `<joint_limit>`, `<joint_swing>` —
+            `"stop"` for all three as shipped.
+
+        Returns:
+            Always `None`: the robot's answer carries no data.
+
+        Raises:
+            CommandRejected: The robot refused it: `check` or `mode` is not one
+                of its words, the safety monitor is off, or another client holds
+                control. Or RTI refused it or did not answer within 1 s
+                (`Errors:`).
+            RobotTimeout: The robot did not answer within 5 s.
+            RobotConnectionError: The client is not connected.
+
+        Errors:
+            REJECTED: the safety monitor is off in `config/system.xml`
+                (`<safety_monitor><enabled>`): nothing is checked.
+            BAD_ARGS: `check` is not `"overspeed"`, `"joint_limit"` or
+                `"joint_swing"`, or `mode` is not `"warn"` or `"stop"`.
+            RTI_REFUSED: RTI could not read the command. The message says why.
+            RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or
+                not responding. The command may still have taken effect.
+
+        Warning:
+            With `"warn"` the robot no longer stops for that check: a joint
+            pushed past its soft limit is pushed back at full force, a joint
+            spun past its speed keeps its hold, and a joint swinging at full
+            current goes on swinging until something stops it. Use it with your
+            hands on the arm, and switch back to `"stop"` right after.
+
+        Note:
+            `"joint_swing"` stays `"off"` on a robot whose drives do not report
+            their current limits: nothing can be checked.
+
+        See also:
+            `set_collision_detection()`, `clear_errors()`, `errors()`,
+            `latest_status()`
+
+        Examples:
+            >>> robot.set_safety_check("joint_limit", "warn")
+            >>> robot.set_safety_check("overspeed", "warn")
+            >>> robot.latest_status()["safety_checks"]
+            {'overspeed': 'warn', 'joint_limit': 'warn', 'joint_swing': 'stop'}
+            >>> robot.set_safety_check("joint_limit", "stop")
+            >>> robot.set_safety_check("overspeed", "stop")
+        """
+        return self._immediate("set_safety_check", [str(check).strip().lower(), str(mode).strip().lower()])
+
     def set_payload(self, mass_kg: float, com_m: Sequence[float] = (0.0, 0.0, 0.0)) -> Any:
         """Declare the part the gripper holds: its mass and centre of mass.
 
@@ -7047,7 +7141,9 @@ class RobotClient:
         the commutation delay, the position input filter, the integral deadband,
         the Id setpoint, the electrical offset, how long the setpoint runs on
         between commands, the overcurrent error and the speed limit in torque
-        and PD modes (these four from drive firmware 111), Rstint, the
+        and PD modes (these four from drive firmware 111), the d current
+        that follows the load (parameter 104, in mA per A of the torque
+        current, 0 to 500, 0 = off; a drive firmware 112 build), Rstint, the
         thermistor, the watchdog fallback, the heartbeat, the sound limit,
         and the anti-cogging, encoder-table and switching-zero switches
         (`get_drive_parameters()` lists their numbers).
