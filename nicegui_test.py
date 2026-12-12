@@ -964,6 +964,7 @@ with ui.tabs().classes("w-full") as tabs:
     tab_first_run = ui.tab('First run',    icon='fact_check')  # the first-run check (gui_first_run_tab.py)
     tab_mastering = ui.tab('Mastering',    icon='straighten')  # each joint's home offset per arm (gui_mastering_tab.py)
     tab_walls   = ui.tab('Walls',          icon='fence')     # TEMPORARY freedrive wall tuner (gui_walls_tab.py)
+    tab_j5_test = ui.tab('J5 test',        icon='pan_tool')  # TEMPORARY J5 push test panel (gui_j5_test_tab.py)
     tab_blocks  = ui.tab('Blocks',         icon='extension')  # block programming (blockly/); no panel, see below
 tabs.set_value('Joints & TCP')
 
@@ -2189,6 +2190,17 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
         except Exception:
             logger.exception("Walls tab unavailable")
             ui.label("Walls tab unavailable — see logs/gui.log").classes("text-negative")
+
+    # ─── J5 test (TEMPORARY, 2026-12-10: 104 / 58 / the hold / three safety checks + a live push count) ───
+    with ui.tab_panel(tab_j5_test):
+        try:
+            from gui_j5_test_tab import add_j5_test_tab
+            add_j5_test_tab(shared_data, exec_fn=_exec,
+                            poll_fn=lambda fn, label: _page_sender().submit(fn, label=label),
+                            is_visible=lambda: _active_tab_name(tabs.value) == 'J5 test')
+        except Exception:
+            logger.exception("J5 test tab unavailable")
+            ui.label("J5 test tab unavailable — see logs/gui.log").classes("text-negative")
 
     # ─── Drive parameters (every drive's parameters, read on demand; gui_drive_params_tab.py, 2026-11-16) ───
     with ui.tab_panel(tab_drive_params):
