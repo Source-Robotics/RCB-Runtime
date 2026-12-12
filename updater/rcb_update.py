@@ -96,7 +96,7 @@ SAVE_KEEP = 3                 # saves kept on the box in the store's saves/
 # A save never leaves less than this free on its disk: the running robot writes its logs and captures there. Measured
 # before anything is written (2026-12-12: a save of a development robot, its git checkout full of untracked files,
 # filled its card and stopped with "No space left on device" while the robot ran).
-SAVE_KEEP_FREE = 512 << 20
+SAVE_KEEP_FREE = 500_000_000
 RESTORE_MAX_UNPACKED = 4 << 30
 # What a restore may write: the runtime's data folders (project_paths: temp_data/, config/, robots/, grippers/,
 # data_recipe/; blockly/programs.py: programs/). A save holds more (notes, a developer's scripts): listed, not put back.
