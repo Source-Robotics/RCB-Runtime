@@ -5,25 +5,27 @@ switched to IDLE at speed — freedrive with gravity compensation, so the arm CO
 
 One EXEC joint move, J1 and J5 together on a straight joint-space line (J5 a fifth of J1's travel; the default profile
 keeps a multi-joint move exactly on that line), then the EVENT once J1 is half way, near its top speed:
-  pause   brake ALONG THE PATH at the joints' stop accelerations (the robot XML's <exec_limits><stop_acceleration>, or
-          without it the ceiling <joint_acceleration_limit>), hold,
+  pause   brake ALONG THE PATH with a jerk ramp (2026-12-11: an S-curve at the stop kind's acceleration and jerk, the
+          robot XML's <stop_limits>), hold,
           resume after --hold s from the same point at EXEC's acceleration, finish on the target
   stop    brake the same way, the rest of the move dropped (STOPPED), then HOLD there, still in EXEC (2026-10-14,
           user: as industrial arms end a stop; on 2026-10-13 a stop went to IDLE and J1 moved 0.9 deg once let go)
-  idle    enter_idle_mode() mid-move: brake the same way, IDLE once the arm is at rest; what it does once let go
-          (freedrive) is reported with the drive's state at that moment — not judged
-Measured from the robot's own per-tick telemetry (the `tracking` recipe): the first braking tick (J1's commanded
-deceleration past half its stop acceleration — at --speed 0.6 the plan's own is 0.36 of EXEC's, under that; above 0.75 it
-is not), the commanded deceleration's peak (<= the stop acceleration: the handler bounds it exactly), the ticks and the travel to rest (vs v / A and v^2 / 2A), every
-commanded point on the start -> target line, the hold (pause) and the finish on the target, (stop) no IDLE and the
-measured arm settling on the stop point, (idle) IDLE only with the arm at rest.
+  idle    enter_idle_mode() mid-move: brake the same way (the default kind), IDLE once the arm is at rest; what it does
+          once let go (freedrive) is reported with the drive's state at that moment — not judged
+--kind smooth / quick asks pause() and stop() for that kind (default: system.xml <stop_kind>; idle always brakes with
+the default). Measured from the robot's own per-tick telemetry (the `tracking` recipe): the first braking tick (J1's
+commanded deceleration past half the S-curve's peak, then back to where it began — at --speed 0.6 J1 cruises at half
+way, its planned acceleration 0), the commanded deceleration's peak (<= the stop acceleration) and jerk (<= the stop
+jerk: the handler bounds both exactly on a straight line), the ticks and the travel to rest (vs the S-curve's time T and
+v T / 2), every commanded point on the start -> target line, the hold (pause) and the finish on the target, (stop) no
+IDLE and the measured arm settling on the stop point, (idle) IDLE only with the arm at rest.
 
 Between cases J1 / J5 go back to the start (EXEC, 20 %). Before: the arm ENABLED, homed, error-free; J1 free to turn
 --deg (50) and J5 a fifth of that from where they are (the test refuses otherwise). Run it in the simulator first:
     .venv/bin/python tools/sim_run.py --tests "01_mode --go,73_exec_brake --go"
 On the arm, someone at the E-stop:
     cd ~/Desktop/RCB-Runtime && .venv/bin/python api_tests/73_exec_brake.py --go
-Options: --deg (50), --speed (0.6: J1 peaks near 60 deg/s), --cases pause,stop,idle, --hold (1.0 s), --selftest (the
+Options: --deg (50), --speed (0.6: J1 peaks near 60 deg/s), --cases pause,stop,idle, --hold (1.0 s), --kind, --selftest (the
 analysis on synthetic traces; no robot), --reanalyse temp_data/exec_brake/<run>_<case> (each case's raw telemetry is
 saved there; `idle` also prints what the drive was doing when IDLE let it go). Exit 0 = all passed, 1 = a check failed, 2 = refused /
 not run.
@@ -41,7 +43,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 J1, J5 = 0, 4
 DT = 0.004
 J5_RATIO = 0.2                  # J5's travel / J1's
-BRAKE_FRAC = 0.5                # J1's commanded deceleration past this x its stop acceleration = braking (not the plan's own)
+BRAKE_FRAC = 0.5                # J1's commanded deceleration past this x the S-curve's peak = braking (not the plan's own)
+BRAKE_START = 0.02              # ... and it began at the last tick back from there above this x the peak
+EVT_SLACK = 6                   # ticks from the newest telemetry packet at the send to RTI's first braking tick
+# A ramp, not a step: the stop's jerk bounds the playback rate, and a joint's jerk also has a part from the move's own
+# acceleration while it speeds up / slows down (3 x its acceleration x the rate's change; offline 2026-12-11, this move:
+# J1 smooth 39 at the top speed, 54-120 while the move speeds up or slows down, vs 32; the old stop's step: 2500).
+JERK_TOL = 2.0
 REST_DPS = 1.0                  # deg/s: at rest (measured)
 LINE_TOL_DEG = 0.003            # the telemetry's 5 decimals (0.0006 deg) on two joints, plus margin
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -57,9 +65,25 @@ def check(name, ok, detail=""):
 
 
 # ------------------------------------------------------------------------------------------------ the analysis
-def analyse(case, d, q0, target, a_lim):
-    """d: to_arrays() of the telemetry over one case (rad, rad/s, rad/s^2); q0 / target the move's ends (rad); a_lim the
-    joints' stop accelerations (rad/s^2). Returns a dict of what was measured, or {"ok": False, "why": ...}."""
+def scurve(v, a, j):
+    """Time (s) and distance (rad) of a jerk-limited stop from speed v at acceleration a and jerk j (rad/s, rad/s^2,
+    rad/s^3), symmetric ramps; j = inf = no ramp (v / a, v^2 / 2a)."""
+    if not math.isfinite(j):
+        t = v / a
+    elif v >= a * a / j:
+        t = a / j + v / a
+    else:
+        t = 2.0 * math.sqrt(v / j)
+    return t, v * t / 2.0
+
+
+def analyse(case, d, q0, target, a_lim, j_lim=None, evt_tick=None):
+    """d: to_arrays() of the telemetry over one case (rad, rad/s, rad/s^2); q0 / target the move's ends (rad); a_lim /
+    j_lim the stop kind's accelerations (rad/s^2) and jerks (rad/s^3; None = not known, a run saved before 2026-12-11:
+    no ramp expected, no jerk check); evt_tick the newest telemetry tick when the pause / stop / IDLE was sent (None: the
+    braking start is found from the deceleration alone, as before 2026-12-11 — wrong when the move itself already slows
+    down). Returns a dict of what was measured, or {"ok": False, "why": ...}."""
+    j_lim = np.full(6, np.inf) if j_lim is None else np.asarray(j_lim, float)
     pc, p, sc, s, ac, mode = d["j_pc"], d["j_p"], d["j_sc"], d["j_s"], d["j_ac"], d["mode"]
     n = len(pc)
     if n < 10:
@@ -73,23 +97,40 @@ def analyse(case, d, q0, target, a_lim):
     idle = np.nonzero(mode[m0:] == "IDLE")[0]
     first_idle = m0 + int(idle[0]) if len(idle) else None
     end = first_idle if first_idle is not None else n         # in IDLE the commanded values are the measured ones
-    braking = np.nonzero(-sgn * ac[m0:end, J1] > BRAKE_FRAC * a_lim[J1])[0]
+    v_top = float(np.max(np.abs(sc[m0:end, J1])))
+    a_pk = (min(a_lim[J1], math.sqrt(v_top * j_lim[J1])) if math.isfinite(j_lim[J1]) else a_lim[J1])
+    braking = np.nonzero(-sgn * ac[m0:end, J1] > BRAKE_FRAC * a_pk)[0]
     if not len(braking):
-        return {"ok": False, "why": "no braking tick before IDLE (J1's commanded deceleration never passed half its "
-                                    "ceiling) — IDLE at speed?"}
-    k = m0 + int(braking[0])
+        return {"ok": False, "why": "no braking tick before IDLE (J1's commanded deceleration never passed half the "
+                                    "S-curve's peak) — IDLE at speed?"}
+    if evt_tick is not None:
+        # The first packet after the command was sent: the stop starts there or up to ~EVT_SLACK ticks later (the
+        # executor -> RTI hop); the move's own motion until then is counted in (EVT_SLACK in the expectations).
+        after = np.nonzero(d["tick"][m0:end] > evt_tick)[0]
+        if not len(after):
+            return {"ok": False, "why": f"no packet after the event tick {evt_tick}"}
+        k, slack = max(m0 + 1, m0 + int(after[0])), EVT_SLACK
+    else:
+        k, slack = m0 + int(braking[0]), 0
+        while k > m0 + 1 and -sgn * ac[k - 1, J1] > BRAKE_START * a_pk:   # back to where the ramp began
+            k -= 1
     v_at = abs(float(sc[k - 1, J1]))
     rest = next((r for r in range(k, end) if abs(sc[r, J1]) < 1e-9 and abs(sc[r, J5]) < 1e-9), None)
     if rest is None:
         return {"ok": False, "why": "the commanded motion never came to rest before IDLE"}
+    t_exp, d_exp = scurve(v_at, a_lim[J1], j_lim[J1])
+    win = ac[k - 1:min(rest + 2, end)][:, [J1, J5]]              # cruise -> the ramp -> rest (0)
+    jerk = np.abs(np.diff(win, axis=0)) / DT
     lam = (pc[m0:end, J1] - ref[J1]) / (target[J1] - ref[J1])       # where on the line J1 says the point is
     off = np.degrees(np.abs(pc[m0:end, J5] - (ref[J5] + lam * (target[J5] - ref[J5]))))
     back = np.degrees(np.max(-sgn * np.diff(pc[m0:end, J1]))) if end - m0 > 1 else 0.0
     res = {"ok": True, "k": k, "rest": rest, "v_at_dps": math.degrees(v_at),
-           "brake_ticks": rest - k + 1, "expected_ticks": int(math.ceil(v_at / a_lim[J1] / DT)) + 2,
+           "brake_ticks": rest - k + 1, "expected_ticks": int(math.ceil(t_exp / DT)) + 3 + slack,
            "travel_deg": math.degrees(abs(pc[rest, J1] - pc[k - 1, J1])),
-           "expected_deg": math.degrees(v_at * v_at / (2.0 * a_lim[J1]) + v_at * DT),
+           "expected_deg": math.degrees(d_exp + v_at * DT * (1 + slack)),
            "peak_ratio": float(np.max(np.abs(ac[k:rest + 1][:, [J1, J5]]) / a_lim[[J1, J5]])),
+           "jerk_ratio": (float(np.max(jerk / j_lim[[J1, J5]])) if len(jerk) else 0.0),
+           "jerk_known": bool(np.all(np.isfinite(j_lim[[J1, J5]]))),
            "off_line_deg": float(np.max(off)), "back_deg": max(0.0, float(back)), "first_idle": first_idle}
     if case == "pause":
         resumed = next((r for r in range(rest, end) if abs(sc[r, J1]) > 1e-9), None)
@@ -132,12 +173,15 @@ def judge(case, res):
         check(f"{case}: analysed", False, res.get("why"))
         return
     print(f"    J1 at {res['v_at_dps']:.1f} deg/s when the braking began; at rest {res['brake_ticks']} ticks later, "
-          f"{res['travel_deg']:.2f} deg on (v^2/2A {res['expected_deg']:.2f})")
-    check(f"{case}: the commanded deceleration within the ceilings (peak {res['peak_ratio']:.4f} x)",
+          f"{res['travel_deg']:.2f} deg on (the S-curve: v T / 2 {res['expected_deg']:.2f})")
+    check(f"{case}: the commanded deceleration within the stop's (peak {res['peak_ratio']:.4f} x)",
           res["peak_ratio"] <= 1.0 + 1e-3, f"{res['peak_ratio']:.4f}")
-    check(f"{case}: braked as fast as the ceiling allows: at rest in {res['brake_ticks']} ticks "
-          f"(<= v / A + 2: {res['expected_ticks']})", res["brake_ticks"] <= res["expected_ticks"])
-    check(f"{case}: travel while braking {res['travel_deg']:.2f} deg <= 1.2 x v^2 / 2A + 0.05",
+    if res["jerk_known"]:
+        check(f"{case}: the commanded jerk a ramp, no step (peak {res['jerk_ratio']:.2f} x the stop's <= {JERK_TOL})",
+              res["jerk_ratio"] <= JERK_TOL, f"{res['jerk_ratio']:.4f}")
+    check(f"{case}: braked as fast as the stop allows: at rest in {res['brake_ticks']} ticks "
+          f"(<= T + 3: {res['expected_ticks']})", res["brake_ticks"] <= res["expected_ticks"])
+    check(f"{case}: travel while braking {res['travel_deg']:.2f} deg <= 1.2 x v T / 2 + 0.05",
           res["travel_deg"] <= 1.2 * res["expected_deg"] + 0.05, f"{res['travel_deg']:.2f}")
     check(f"{case}: every commanded point on the start -> target line (J5 off it {res['off_line_deg']:.4f} deg)",
           res["off_line_deg"] <= LINE_TOL_DEG, f"{res['off_line_deg']:.4f}")
@@ -177,36 +221,57 @@ def judge(case, res):
 
 def selftest():
     """The analysis on synthetic traces whose answers are known: a clean controlled pause and stop pass; braking past
-    the ceiling, the old frozen pause, the old stop (IDLE at speed), IDLE before rest, the arm drifting in IDLE and J5
-    off the line are caught."""
+    the stop's acceleration, braking with no ramp (the stop before 2026-12-11), the old frozen pause, the old stop (IDLE
+    at speed), IDLE before rest, the arm drifting in IDLE and J5 off the line are caught."""
     print("73 selftest: the analysis on synthetic traces")
     a = np.array([32.0, 10.0, 11.3, 51.3, 51.3, 20.7])
+    jl = 100.0 * a                                        # J1 reaches its acceleration from 1.05 rad/s (a^2 / j 0.32)
     q0 = np.zeros(6)
     target = q0.copy()
     target[J1], target[J5] = math.radians(50.0), math.radians(50.0 * J5_RATIO)
     line = target / target[J1]
 
-    def trace(case, a_brake=32.0, freeze=False, old_stop=False, idle_early=False, drift=0.0, j5_off=0.0,
-              stop_idles=False):
-        """J1 speeds up at 4 rad/s^2 to 1.05 rad/s, brakes at a_brake once half way (J5 on the line), holds; pause:
-        resumes after 1.2 s and finishes on the target; stop: holds (or, stop_idles, goes IDLE like the 10-13 stop);
-        idle: IDLE 2 ticks after rest (there commanded = measured). The measured arm drifts at `drift` rad/s once at
-        rest."""
+    def brake_at(t, v0, a_b, j_b):
+        """The S-curve stop from v0 at time t into it: (deceleration, speed); (0, 0) once over."""
+        if not math.isfinite(j_b):
+            return (a_b, v0 - a_b * t) if t < v0 / a_b else (0.0, 0.0)
+        t_end = scurve(v0, a_b, j_b)[0]
+        if t >= t_end:
+            return 0.0, 0.0
+        ramp = min(a_b / j_b, t_end / 2.0)
+        if t <= ramp:
+            return j_b * t, v0 - j_b * t * t / 2.0
+        if t >= t_end - ramp:
+            return j_b * (t_end - t), j_b * (t_end - t) ** 2 / 2.0
+        return a_b, v0 - a_b * a_b / (2.0 * j_b) - a_b * (t - ramp)
+
+    def trace(case, a_brake=32.0, j_brake=3200.0, freeze=False, old_stop=False, idle_early=False, drift=0.0,
+              j5_off=0.0, stop_idles=False):
+        """J1 speeds up at 4 rad/s^2 to 1.05 rad/s, brakes on an S-curve at a_brake / j_brake (inf: no ramp) once half
+        way (J5 on the line), holds; pause: resumes after 1.2 s and finishes on the target; stop: holds (or, stop_idles,
+        goes IDLE like the 10-13 stop); idle: IDLE 2 ticks after rest (there commanded = measured). The measured arm
+        drifts at `drift` rad/s once at rest."""
         rows, q, v, mode, phase, hold, q_idle = [], 0.0, 0.0, "EXEC", "up", 0, 0.0
+        t_b, v_b, first_brake = 0.0, 0.0, None
         for _ in range(5000):
-            a_cmd = 0.0
+            a_cmd, v_set = 0.0, None
             if phase == "up":
                 a_cmd = 4.0 if v < 1.05 else 0.0
                 if q >= 0.5 * target[J1]:
-                    phase = "brake"
+                    phase, t_b, v_b, first_brake = "brake", 0.0, v, len(rows)
                     if old_stop:
                         mode, phase = "IDLE", "coast"
             if phase == "brake":
-                a_cmd = -v / DT if freeze else -min(a_brake, v / DT)
                 if idle_early and v < 0.5:
                     mode = "IDLE"
-                if v + a_cmd * DT <= 1e-12:
+                if freeze:
                     a_cmd, phase = -v / DT, "rest"
+                else:
+                    t_b += DT
+                    dec, v_set = brake_at(t_b, v_b, a_brake, j_brake)
+                    a_cmd = -dec
+                    if v_set <= 1e-12:
+                        a_cmd, v_set, phase = 0.0, 0.0, "rest"
             elif phase == "rest":
                 hold += 1
                 if case == "pause" and hold > 300:
@@ -219,7 +284,7 @@ def selftest():
                     a_cmd, phase = -v / DT, "done"
             elif phase == "coast":
                 a_cmd = -0.5                                  # freedrive: only friction slows it
-            v = max(0.0, v + a_cmd * DT)
+            v = v_set if v_set is not None else max(0.0, v + a_cmd * DT)
             q = q + v * DT if phase != "done" else target[J1]
             if phase == "resume" and q >= target[J1]:          # arrived: no overshoot to come back from
                 q, v, phase = target[J1], 0.0, "done"
@@ -241,17 +306,25 @@ def selftest():
                 break
         return {"j_pc": np.array([r[0] for r in rows]), "j_p": np.array([r[1] for r in rows]),
                 "j_sc": np.array([r[2] for r in rows]), "j_s": np.array([r[3] for r in rows]),
-                "j_ac": np.array([r[4] for r in rows]), "mode": np.array([r[5] for r in rows])}
+                "j_ac": np.array([r[4] for r in rows]), "mode": np.array([r[5] for r in rows]),
+                "tick": np.arange(len(rows)), "first_brake": first_brake}
 
-    def failures(case, **kw):
+    def failures(case, evt_before=None, **kw):
+        """evt_before: the event tick that many ticks before the first braking tick (the robot's latency)."""
         global fails
         saved, fails = fails, []
-        judge(case, analyse(case, trace(case, **kw), q0, target, a))
+        tr = trace(case, **kw)
+        evt = None if evt_before is None else tr["first_brake"] - evt_before
+        judge(case, analyse(case, tr, q0, target, a, jl, evt))
         got, fails = fails, saved
         return got
 
     clean = not failures("pause") and not failures("stop") and not failures("idle")
+    clean_evt = not failures("stop", evt_before=1) and not failures("pause", evt_before=EVT_SLACK)
+    late_evt = bool(failures("stop", evt_before=EVT_SLACK + 8))      # a start long before the braking: too slow
     hard = any("deceleration within" in f for f in failures("pause", a_brake=48.0))
+    no_ramp = any("a ramp, no step" in f for f in failures("stop", j_brake=math.inf))
+    soft = any("as fast as the stop allows" in f for f in failures("stop", j_brake=0.25 * jl[J1]))
     frozen = any("deceleration within" in f for f in failures("pause", freeze=True))
     old_stop = bool(failures("stop", old_stop=True)) and bool(failures("idle", old_stop=True))
     early = bool(failures("idle", idle_early=True))
@@ -259,7 +332,11 @@ def selftest():
     drift = any("settles on it" in f for f in failures("stop", drift=0.05))
     off = any("line" in f for f in failures("pause", j5_off=math.radians(0.05)))
     check("selftest: a clean controlled pause, stop (held) and idle pass", clean)
-    check("selftest: braking at 1.5 x the ceiling is caught", hard)
+    check(f"selftest: ... and with the event tick 1 / {EVT_SLACK} ticks before the braking", clean_evt)
+    check(f"selftest: a braking that began {EVT_SLACK + 8} ticks after the command is caught (too slow)", late_evt)
+    check("selftest: braking at 1.5 x the stop's acceleration is caught", hard)
+    check("selftest: braking with no ramp (the stop before 2026-12-11) is caught", no_ramp)
+    check("selftest: braking slower than the stop allows (a quarter of its jerk) is caught", soft)
     check("selftest: the old frozen pause (the speed to 0 in one tick) is caught", frozen)
     check("selftest: the old stop (IDLE at speed, the arm coasting) is caught, as a stop and as an idle", old_stop)
     check("selftest: IDLE before the commanded motion was at rest is caught", early)
@@ -271,7 +348,8 @@ def selftest():
 
 
 # ------------------------------------------------------------------------------------------------ on the robot
-def run_case(robot, cap, case, q0_deg, target_deg, speed, hold_s):
+def run_case(robot, cap, case, q0_deg, target_deg, speed, hold_s, kind=None):
+    """kind: pause() / stop()'s stop kind (None = the robot's default); idle always brakes with the default."""
     from _tracking_common import to_arrays
     tick0 = cap.last_tick()
     n0 = len(cap.packets)
@@ -281,14 +359,15 @@ def run_case(robot, cap, case, q0_deg, target_deg, speed, hold_s):
     end = time.monotonic() + 20.0
     while time.monotonic() < end and sgn * (robot.get_joints()[J1] - half) < 0:
         time.sleep(0.005)
+    evt_tick = cap.last_tick()                               # the braking starts after this packet
     if case == "pause":
-        robot.pause(wait=True)
+        robot.pause(wait=True, kind=kind)
         time.sleep(hold_s)
         robot.resume(wait=True)
         robot.wait_idle(timeout=30)
         time.sleep(0.3)
     elif case == "stop":
-        robot.stop(wait=True)                                # brakes, holds in EXEC
+        robot.stop(wait=True, kind=kind)                     # brakes, holds in EXEC
         time.sleep(1.0)                                      # watch it hold
     else:
         robot.enter_idle_mode(wait=True)                     # brakes, then IDLE (freedrive) at rest
@@ -308,10 +387,10 @@ def run_case(robot, cap, case, q0_deg, target_deg, speed, hold_s):
     st = robot.status()
     errors = [str(e) for e in (st.get("errors") or [])] if st.get("err") else []
     print(f"    {len(d['tick'])} telemetry packets; mode now {st.get('mode')}; robot errors: {errors}")
-    return d, errors, raw, tick0
+    return d, errors, raw, tick0, evt_tick
 
 
-def save_raw(stamp, case, raw, tick0, q0, target, a_lim):
+def save_raw(stamp, case, raw, tick0, q0, target, a_lim, j_lim, kind, evt_tick):
     """The case's raw packets + what analyse() needs, under temp_data/exec_brake/ (--reanalyse reads them back)."""
     import json
     out = os.path.join(RAW_DIR, f"{stamp}_{case}")
@@ -320,7 +399,8 @@ def save_raw(stamp, case, raw, tick0, q0, target, a_lim):
         fh.write(b"\n".join(raw))
     with open(out + ".json", "w") as fh:
         json.dump({"case": case, "tick0": tick0, "q0": list(map(float, q0)), "target": list(map(float, target)),
-                   "a_lim": list(map(float, a_lim))}, fh)
+                   "a_lim": list(map(float, a_lim)), "j_lim": list(map(float, j_lim)), "kind": kind,
+                   "evt_tick": evt_tick}, fh)
     return out
 
 
@@ -334,9 +414,9 @@ def reanalyse(path):
     if meta["tick0"] is not None:
         keep = d["tick"] > meta["tick0"]
         d = {k: v[keep] for k, v in d.items()}
-    print(f"73 reanalyse {stem}: {len(d['tick'])} packets")
+    print(f"73 reanalyse {stem}: {len(d['tick'])} packets (stop kind {meta.get('kind', 'none: before 2026-12-11')})")
     judge(meta["case"], analyse(meta["case"], d, np.asarray(meta["q0"]), np.asarray(meta["target"]),
-                                np.asarray(meta["a_lim"])))
+                                np.asarray(meta["a_lim"]), meta.get("j_lim"), meta.get("evt_tick")))
     print(f"\n73: {'ALL PASS' if not fails else f'{len(fails)} FAILED: ' + '; '.join(fails)}")
     return 1 if fails else 0
 
@@ -350,6 +430,8 @@ def main():
     ap.add_argument("--speed", type=float, default=60.0, help="the move's speed (percent; J1 peaks near 60 deg/s)")
     ap.add_argument("--hold", type=float, default=1.0, help="seconds paused before the resume")
     ap.add_argument("--cases", default="pause,stop,idle")
+    ap.add_argument("--kind", choices=("smooth", "quick"), default=None,
+                    help="pause() / stop()'s stop kind (default: system.xml <stop_kind>; idle always uses that)")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--reanalyse", metavar="RUN", help="analyse a saved case again (temp_data/exec_brake/<run>.raw)")
     args = ap.parse_args()
@@ -367,7 +449,14 @@ def main():
     sysc = xp.load_system_config(str(SYSTEM_XML), str(ROBOTS_DIR))
     cfg = xp.load_full_robot_config(str(sysc["robot_xml_path"]), grippers_dir=GRIPPERS_DIR,
                                     active_gripper=sysc["active_gripper"])
-    a_lim = np.asarray(cfg["exec_stop_acceleration_limit"], float)
+    default_kind = sysc["stop_kind"]
+
+    def limits(case):
+        """The stop kind this case brakes with, and its accelerations / jerks."""
+        kind = args.kind if args.kind is not None and case != "idle" else default_kind
+        return (kind, np.asarray(cfg[f"stop_{kind}_acceleration_limit"], float),
+                np.asarray(cfg[f"stop_{kind}_jerk_limit"], float))
+
     lo = np.degrees(np.asarray(cfg["software_joint_limit_negative"], float))
     hi = np.degrees(np.asarray(cfg["software_joint_limit_positive"], float))
     robot = RobotClient(sync=False)
@@ -396,16 +485,19 @@ def main():
     robot.set_recipe("tracking")
     stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
     print(f"73: J1 {q0_deg[J1]:.1f} -> {target_deg[J1]:.1f} deg, J5 {q0_deg[J5]:.1f} -> {target_deg[J5]:.1f} deg at "
-          f"speed {args.speed}; stop accelerations J1 {a_lim[J1]:.1f}, J5 {a_lim[J5]:.1f} rad/s^2")
+          f"speed {args.speed}; pause / stop {args.kind or default_kind}, idle {default_kind}")
     try:
         if st.get("mode") != "EXEC":
             robot.enter_exec_mode(wait=True)
         for case in [c.strip() for c in args.cases.split(",") if c.strip()]:
-            print(f"\n--- {case}")
-            d, errors, raw, tick0 = run_case(robot, cap, case, q0_deg, target_deg, args.speed, args.hold)
-            saved = save_raw(stamp, case, raw, tick0, q0, target, a_lim)
+            kind, a_lim, j_lim = limits(case)
+            print(f"\n--- {case} ({kind}: J1 {a_lim[J1]:.1f} rad/s^2, {j_lim[J1]:.0f} rad/s^3; J5 {a_lim[J5]:.1f}, "
+                  f"{j_lim[J5]:.0f})")
+            d, errors, raw, tick0, evt_tick = run_case(robot, cap, case, q0_deg, target_deg, args.speed, args.hold,
+                                                       kind=args.kind if case != "idle" else None)
+            saved = save_raw(stamp, case, raw, tick0, q0, target, a_lim, j_lim, kind, evt_tick)
             print(f"    saved: {os.path.relpath(saved, ROOT)}.raw (--reanalyse)")
-            judge(case, analyse(case, d, q0, target, a_lim))
+            judge(case, analyse(case, d, q0, target, a_lim, j_lim, evt_tick))
             check(f"{case}: no error latched", not errors, errors)
             if errors or case == "idle":     # leaving EXEC mid-program latches the executor's abort (by design)
                 robot.clear_errors(wait=True)

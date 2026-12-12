@@ -1,6 +1,6 @@
 """EXEC mode handler (RTI side) — consumes trajectory batches, feeds the controller.
 
-Runs inside the RTI 1 kHz loop via the mode-dispatch pipeline. It does NOT generate
+Runs inside the RTI loop (one tick every 4 ms on PAR6) via the mode-dispatch pipeline. It does NOT generate
 trajectories (that's the planner thread in command_executor) and it does NOT touch CAN.
 Like every handler, ``step()`` returns ``(TickResult, ControlOutput)`` and
 ``utility/mode_dispatch.py::dispatch_step`` owns commit → FK → motor-space → CAN send.
@@ -31,32 +31,36 @@ At a swap (2026-11-19, review S9):
     program's next move until 2026-11-19).
 
 Controlled pause / stop (2026-10-13, user's choice: as industrial arms commonly do it). pause() / resume() /
-begin_stop() are called from RTI.py's command dispatch ("exec_pause" / "exec_resume"; a set_mode:IDLE while EXEC plays —
-the client's stop() and enter_idle_mode() — calls begin_stop()), the same single-threaded pattern as
-JogHandler.set_jog — no locking.
-  - pause() brakes the arm ALONG THE PLANNED PATH at the joints' stop accelerations — robot XML
-    <exec_limits><stop_acceleration> (2026-12-08; without it the hardware ceiling <joint_acceleration_limit>) — and
-    holds it there; exec_paused once it is at rest. PAR6's J1 has its own: braked at its ceiling with 0.5 kg it slid
-    7 deg past, and its drive then swung it without end. Never above <joint_jerk_limit> * dt / 2 either: then stepping
-    in one tick from EXEC's acceleration (when it is no higher) to full braking, and back, keeps within the jerk
-    ceiling. PAR6: J * dt / 2 = the ceiling at 250 Hz, so it never binds; on the parser's 50 x fallback it would.
-  - resume() speeds it back up along the same path at EXEC's own acceleration (<exec_limits>) and continues from
-    exactly where it stopped.
+begin_stop() are called from RTI.py's command dispatch ("exec_pause[:<kind>]" / "exec_resume"; "exec_stop:<epoch>
+[:<kind>]"; a set_mode:IDLE while EXEC plays — enter_idle_mode(), the stop's fallback — calls begin_stop()), the same
+single-threaded pattern as JogHandler.set_jog — no locking.
+  - pause() brakes the arm ALONG THE PLANNED PATH with a JERK RAMP (2026-12-11, TODO/smooth_stop_plan.md; the user:
+    "stop nice and clean and not jerk around") and holds it there; exec_paused once it is at rest. Two kinds, each
+    joint's acceleration and jerk from the robot XML's <stop_limits>: SMOOTH (the normal one; PAR6: the move jerks)
+    and QUICK (the shortest distance, a ~30 ms ramp); the default is system.xml's <stop_kind>. A pause / stop already
+    braking only gets harder (smooth -> quick, never back). Before 2026-12-11 the braking stepped to full
+    deceleration in one tick (the stop acceleration, jerk-limited only by the <joint_jerk_limit> interface guard,
+    500 x acceleration): J2's stops in the stretched pose swung J5 holding 0.5 kg (~2.5 Hz, up to 4 deg).
+  - resume() speeds it back up along the same path within EXEC's own acceleration and jerk (<exec_limits>), the same
+    ramp, and continues from exactly where it stopped.
   - A STOP (exec_stop:<epoch> — the client's stop(), 2026-10-14, user: "stays in EXEC, holding") brakes the same way,
     then drops the program — what it holds and everything on the socket up to the planner's FENCE of that epoch
     (communication/exec_channels.pack_fence; batches carry the epoch they arrived in) — and holds there, still in
     EXEC, exec_stop_seq = the epoch. Braking never runs into a batch from after the fence (a new program).
-  - set_mode:IDLE while EXEC moves (enter_idle_mode()) brakes the same way, waits for the measured arm to come to rest
-    (IDLE is freedrive — a moving arm would coast), then asks for IDLE.
+  - set_mode:IDLE while EXEC moves (enter_idle_mode()) brakes the same way (the default kind), waits for the measured
+    arm to come to rest (IDLE is freedrive — a moving arm would coast), then asks for IDLE. A refused batch: smooth.
   - Errors and the E-stop stay instant (ACTIVE_ERROR); an error during a pause drops the rest by leaving EXEC.
 Until 2026-10-13 a pause FROZE the setpoint (the drives stopped the arm as hard as they could) and a stop switched
 to IDLE at speed (freedrive: the arm coasted).
 
 How: playback has a RATE r (1 = as planned, 0 = stopped) and a fractional PLAYHEAD between two samples. Each tick
 the playhead advances by the new rate r'; the setpoint is the planned path interpolated there, its velocity the
-planned velocity w (taken where the old rate would have put the playhead) times r'. r changes as fast as the limits
-allow: on every joint the commanded velocity may change by at most A * dt per tick, |w * r' - v_last| <= A * dt —
-linear in r', so one bound per joint, solved exactly. At r = 1 on a whole sample the tick is the plain sample read,
+planned velocity w (taken where the old rate would have put the playhead) times r'. r follows a jerk-limited
+S-curve to its target (_rate_step): |r'| <= R_a = min over the moving joints of a_j / |w_j|, |r''| <= R_j = min of
+j_j / |w_j| (the kind's limits braking, EXEC's resuming), recomputed every tick; the deceleration ramps in, holds,
+and ramps out to land at the target with zero rate velocity (an exact two-tick landing at the end). Then the exact
+guard: on every joint the commanded velocity changes by at most a * dt per tick, |w * r' - v_last| <= a * dt —
+linear in r', one bound per joint (_accel_guard). At r = 1 on a whole sample the tick is the plain sample read,
 exactly as before.
 
 RT rules (see CLAUDE.md): all numpy buffers and the ControlOutput are pre-allocated in
@@ -76,6 +80,7 @@ from utility.state_machine import RobotMode
 from utility.tick_types import TickResult, ControlOutput
 from communication.exec_channels import BATCH_FLAG_BLEND_CONTINUES, fence_epoch, unpack_batch
 from config.networking import ZMQ_EXEC_TRAJECTORY_SOCKET, ZMQ_EXEC_STATUS_SOCKET, background_zmq_context
+from config.xml_parser.system import STOP_KINDS
 
 logger = logging.getLogger("rti.exec")  # docs/logging.md "Logger names"
 
@@ -132,6 +137,7 @@ class ExecHandler:
     # starts since 2026-10-27: 2x refuses only a real jump.
     JUMP_MARGIN = 2.0
     _VEL_EPS = 1e-9            # rad/s: a joint the path does not move at the new playhead sets no bound on the rate
+    _RATE_EPS = 1e-12          # a rate this close to its target is there
 
     def __init__(
             self,
@@ -141,29 +147,48 @@ class ExecHandler:
             settle_tolerance_rad=DEFAULT_SETTLE_TOLERANCE_RAD,
             settle_max_ticks=DEFAULT_SETTLE_MAX_TICKS,
             *,
-            stop_accel,
-            stop_jerk,
+            smooth_accel,
+            smooth_jerk,
+            quick_accel,
+            quick_jerk,
             resume_accel,
+            resume_jerk,
+            stop_kind="smooth",
             jump_speed=None):
-        """stop_accel / stop_jerk: what a pause or a stop brakes at, per joint: the robot XML's stop accelerations
-        (<exec_limits><stop_acceleration>, rad/s^2) and jerk ceilings (rad/s^3); resume_accel: EXEC's own acceleration
-        (<exec_limits>), at which a resume speeds back up; jump_speed: the joints' speed limits (rad/s,
-        <joint_velocity_limit>) the continuity check at a swap measures a batch's start against (None: no check — a
-        test harness)."""
+        """smooth_accel / smooth_jerk, quick_accel / quick_jerk: how a pause or a stop of each kind brakes, per joint —
+        the robot XML's <stop_limits> (rad/s^2, rad/s^3); resume_accel / resume_jerk: EXEC's own acceleration and jerk
+        (<exec_limits>), at which a resume speeds back up; stop_kind: the kind a pause / stop that names none brakes
+        with (system.xml <stop_kind>); jump_speed: the joints' speed limits (rad/s, <joint_velocity_limit>) the
+        continuity check at a swap measures a batch's start against (None: no check — a test harness)."""
         self.joint_num = joint_num
         self._shared_data = shared_data
 
         # Controlled pause / stop limits — copies, so nothing outside can change them under the RT loop.
-        self._stop_accel = np.array(stop_accel, dtype=np.float64)
-        self._stop_jerk = np.array(stop_jerk, dtype=np.float64)
+        self._kind_accel = {"smooth": np.array(smooth_accel, dtype=np.float64),
+                            "quick": np.array(quick_accel, dtype=np.float64)}
+        self._kind_jerk = {"smooth": np.array(smooth_jerk, dtype=np.float64),
+                           "quick": np.array(quick_jerk, dtype=np.float64)}
         self._resume_accel = np.array(resume_accel, dtype=np.float64)
+        self._resume_jerk = np.array(resume_jerk, dtype=np.float64)
         self._jump_speed = None if jump_speed is None else np.array(jump_speed, dtype=np.float64)
-        for name, lim in (("stop_accel", self._stop_accel), ("stop_jerk", self._stop_jerk),
-                          ("resume_accel", self._resume_accel), ("jump_speed", self._jump_speed)):
+        for name, lim in (("smooth_accel", self._kind_accel["smooth"]), ("smooth_jerk", self._kind_jerk["smooth"]),
+                          ("quick_accel", self._kind_accel["quick"]), ("quick_jerk", self._kind_jerk["quick"]),
+                          ("resume_accel", self._resume_accel), ("resume_jerk", self._resume_jerk),
+                          ("jump_speed", self._jump_speed)):
             if lim is None:
                 continue
             if lim.shape != (joint_num,) or not np.all(np.isfinite(lim)) or np.any(lim <= 0.0):
                 raise ValueError(f"ExecHandler {name} must be {joint_num} finite values > 0, got {lim!r}")
+        if stop_kind not in STOP_KINDS:
+            raise ValueError(f"ExecHandler stop_kind must be one of {STOP_KINDS}, got {stop_kind!r}")
+        # A reversal (a resume while a pause still brakes, a pause while a resume still speeds up) unwinds the rate's
+        # motion the other way at the higher of the two jerks per joint (_rate_step).
+        self._unwind_jerk = {k: np.maximum(self._kind_jerk[k], self._resume_jerk) for k in STOP_KINDS}
+        self._default_kind = stop_kind
+        # The kind the braking in progress (or the next) uses: its arrays, never copied in the tick.
+        self._brake_kind = stop_kind
+        self._brake_accel = self._kind_accel[stop_kind]
+        self._brake_jerk = self._kind_jerk[stop_kind]
         # The continuity check (S9): the allowed start distance per joint for the dt it was computed for.
         self._jump_tol = np.zeros(joint_num, dtype=np.float64)
         self._jump_dt = 0.0
@@ -206,6 +231,7 @@ class ExecHandler:
         # the current batch (-1 = the tail below); at r = 1 the fraction stays 0 and this is the plain sample read.
         self._rate = 1.0
         self._rate_target = 1.0            # 0 = pause / stop asked for, 1 = play (resume)
+        self._rate_vel = 0.0               # d(rate)/dt, 1/s: the S-curve's state (0 whenever the rate sits at its target)
         self._frac = 0.0
         self._stopping = False             # begin_stop(): brake, then hold (a stop) or IDLE once the arm is at rest
         self._stop_epoch = None            # a STOP's epoch (hold in EXEC); None = the stop ends in IDLE
@@ -215,9 +241,7 @@ class ExecHandler:
         self._rest_wait = 0                # ticks at r = 0 waiting for the measured arm to come to rest
         self._rest_wait_max = 0            # STOP_REST_MAX_S in ticks (set with the bands, from dt)
         self._idle_asked = False
-        self._band_dt = 0.0                # the dt the per-tick velocity bands below were computed for
-        self._stop_band = np.zeros(joint_num, dtype=np.float64)     # rad/s per tick, braking
-        self._resume_band = np.zeros(joint_num, dtype=np.float64)   # rad/s per tick, speeding up
+        self._band_dt = 0.0                # the dt the per-tick values below were computed for
         # The sample before the current batch's first: the previous batch's last (or the hold point) — a playhead
         # between the two interpolates across the seam. Shaped like a batch so _locate() treats it as one.
         self._tail = {'num_points': 1, 'is_last_chunk': False, 'checkpoint_id': '', 'flags': 0,
@@ -231,6 +255,7 @@ class ExecHandler:
         self._ramp_t1 = np.zeros(joint_num, dtype=np.float64)
         self._ramp_t2 = np.zeros(joint_num, dtype=np.float64)
         self._ramp_abs = np.zeros(joint_num, dtype=np.float64)
+        self._ramp_band = np.zeros(joint_num, dtype=np.float64)     # the acceleration guard's velocity band
         self._ramp_moving = np.zeros(joint_num, dtype=bool)
         self._tick_ok = TickResult()
         self._tick_to_idle = TickResult(pending_mode=RobotMode.IDLE)
@@ -286,20 +311,27 @@ class ExecHandler:
         self._last_target_vel.fill(0.0)
         self._after_hold = True          # and no difference across the entry itself (_acc_from_velocity)
 
-    def pause(self):
-        """Brake along the planned path to rest and hold there (exec_paused once at rest); resume() continues."""
+    def pause(self, kind=None):
+        """Brake along the planned path to rest and hold there (exec_paused once at rest); resume() continues. kind:
+        "smooth" / "quick" (None = system.xml's <stop_kind>); a ValueError for another word."""
+        kind = self._check_kind(kind)
         if not self._stopping:
+            self._choose_kind(kind)
             self._rate_target = 0.0
 
     def resume(self):
-        """Speed back up along the same path, from exactly where pause() stopped it. Ignored while stopping."""
+        """Speed back up along the same path, from exactly where pause() stopped it, at EXEC's acceleration and jerk.
+        Ignored while stopping."""
         if not self._stopping:
             self._rate_target = 1.0
 
-    def begin_stop(self, epoch=None):
+    def begin_stop(self, epoch=None, kind=None):
         """Brake along the planned path. epoch (a Stop): then drop the program up to that epoch's fence and hold, in
         EXEC. None (set_mode:IDLE): ask for IDLE once the measured arm is at rest (step() returns it) — also when a
-        stop is already braking or waiting for its fence (the executor's fallback)."""
+        stop is already braking or waiting for its fence (the executor's fallback). kind: "smooth" / "quick" (None =
+        system.xml's <stop_kind>); a stop already braking only ever gets harder (smooth -> quick, never back)."""
+        kind = self._check_kind(kind)
+        self._choose_kind(kind)
         if self._stopping:
             if epoch is None:
                 self._stop_epoch = None
@@ -354,14 +386,14 @@ class ExecHandler:
         # holds the final target either way — and the pause holds from the next tick. Checked after it, a pause stopped
         # the settle check, and the move's completion waited for resume(). A STOP still takes the at-rest path below.
         if self._settling and not self._stopping:
-            self._rate = self._rate_target     # nothing moves while settling: no ramp to run
+            self._rate_at_target()             # nothing moves while settling: no ramp to run
             return TickResult(), self._tick_settling(ctx)
-        ramp = self._rate != 1.0 or self._rate_target != 1.0 or self._frac != 0.0
-        if ramp and self._rate == 0.0 and self._rate_target == 0.0:
+        ramp = self._rate != 1.0 or self._rate_target != 1.0 or self._frac != 0.0 or self._rate_vel != 0.0
+        if ramp and self._rate == 0.0 and self._rate_target == 0.0 and self._rate_vel == 0.0:
             return self._tick_at_rest(ctx)
 
         if self._settling:
-            self._rate = self._rate_target     # nothing moves while settling: no ramp to run
+            self._rate_at_target()             # nothing moves while settling: no ramp to run
             return TickResult(), self._tick_settling(ctx)
 
         # 2. PRE-FETCH until we hold TARGET_BUFFER_SAMPLES of motion — a TIME-based runway,
@@ -414,7 +446,7 @@ class ExecHandler:
         if self._current is not None and self._current['is_last_chunk']:
             if self._begin_completion(self._current['checkpoint_id'], self._current.get('flags', 0)):
                 self._current = None
-                self._rate = self._rate_target     # holding: no ramp to run
+                self._rate_at_target()             # holding: no ramp to run
                 return self._hold(ctx)
         # The path runs on into the next batch (a chunk, a blend): braking may cross that seam, an underrun is
         # a dead stop there. Not across a command's end at rest.
@@ -427,8 +459,8 @@ class ExecHandler:
         if self._stopping and not seam:
             # A stop never starts the next command (S9): at a command's end the arm is at rest — finish here.
             self._underrun_ticks = 0
-            self._rate = 0.0
             self._rate_target = 0.0
+            self._rate_at_target()
             return self._hold(ctx)
 
         if self._pending and not self._after_stop(self._pending[0]):
@@ -445,7 +477,7 @@ class ExecHandler:
                 if batch is not None:                # from after the stop's fence: it plays once the stop is done
                     self._pending.append(batch)
                     self._pending_samples += batch['num_points']
-                self._rate = self._rate_target     # holding: no ramp to run
+                self._rate_at_target()             # holding: no ramp to run
                 if self._underrun_ticks:
                     self._underrun_hold(ctx)
                 return self._hold(ctx)
@@ -540,12 +572,35 @@ class ExecHandler:
     def _reset_playback(self):
         self._rate = 1.0
         self._rate_target = 1.0
+        self._rate_vel = 0.0
         self._frac = 0.0
         self._stopping = False
         self._stop_epoch = None
         self._stop_ticks = 0
         self._rest_wait = 0
         self._idle_asked = False
+
+    def _rate_at_target(self):
+        """The rate jumps to its target: nothing moves where this is called (a hold, a settle, the end of the path)."""
+        self._rate = self._rate_target
+        self._rate_vel = 0.0
+
+    def _check_kind(self, kind):
+        """The kind asked for (None = system.xml's default), or a ValueError — before anything changes."""
+        if kind is None:
+            return self._default_kind
+        if kind not in STOP_KINDS:
+            raise ValueError(f"unknown stop kind {kind!r} (expected one of {', '.join(STOP_KINDS)})")
+        return kind
+
+    def _choose_kind(self, kind):
+        """The kind the braking uses from now on. A pause / stop already braking only gets harder: quick stays quick."""
+        braking = self._rate_target == 0.0 and (self._rate > 0.0 or self._rate_vel != 0.0)
+        if braking and self._brake_kind == "quick":
+            return
+        self._brake_kind = kind
+        self._brake_accel = self._kind_accel[kind]
+        self._brake_jerk = self._kind_jerk[kind]
 
     def _tick_at_rest(self, ctx):
         """Paused or stopped at rest: hold. A stop then drops its program and holds (a Stop), or asks for IDLE once
@@ -621,12 +676,7 @@ class ExecHandler:
         return self._tick_ok, self._hold(ctx)
 
     def _set_bands(self, dt):
-        """The per-tick velocity change allowed: braking at the stop acceleration, but never above jerk * dt / 2 (module
-        docstring: the one-tick step to full braking then keeps within the jerk ceiling); speeding up at EXEC's."""
-        np.multiply(self._stop_jerk, 0.5 * dt, out=self._stop_band)
-        np.minimum(self._stop_band, self._stop_accel, out=self._stop_band)
-        self._stop_band *= dt
-        np.multiply(self._resume_accel, dt, out=self._resume_band)
+        """The values that depend on the tick: the wait for the measured arm at rest, the continuity check's distance."""
         self._rest_wait_max = max(1, int(round(self.STOP_REST_MAX_S / dt))) if dt > 0 else 1
         self._band_dt = dt
         self._set_jump_tol(dt)
@@ -670,7 +720,7 @@ class ExecHandler:
         self._pending_samples = 0
         self._underrun_ticks = 0
         self._clear_settling()
-        self._rate = self._rate_target
+        self._rate_at_target()
         self._errors = ("EXEC_DISCONTINUITY",)
         return True
 
@@ -751,16 +801,97 @@ class ExecHandler:
         out += b[key][i]
         return p
 
-    def _rate_bound(self, band, slowing, rate):
-        """The new rate from the path velocity at the candidate playhead (_ramp_w): on every joint
-        |w * r' - v_last| <= band, i.e. r' in [(v_last - band) / w, (v_last + band) / w] — the lowest (slowing) or
-        highest (speeding up) rate every joint allows, never past the target nor back past the current rate. A joint
-        the path does not move there sets no bound. Should the joints' ranges not overlap, the rate stays."""
-        w = self._ramp_w
-        np.subtract(self._last_target_vel, band, out=self._ramp_lo)
-        np.add(self._last_target_vel, band, out=self._ramp_hi)
-        np.abs(w, out=self._ramp_abs)
+    def _rate_step(self, rate, dt):
+        """The new rate: one tick of a jerk-limited move of the rate to its target (0 = brake, 1 = resume), landing
+        there with no acceleration left (module docstring "How"). The limits on the rate come from the joints' at the
+        path velocity w (_ramp_w, at the candidate playhead): |d rate/dt| <= min over the moving joints of a_j / |w_j|,
+        |d2 rate/dt2| <= min of j_j / |w_j| — so the braking's share of each joint's acceleration and jerk stays within
+        that joint's. Braking: the stop kind's <stop_limits>; resuming: EXEC's acceleration and jerk; a reversal
+        unwinds at the higher jerk of the two (_unwind_jerk). Then the acceleration guard (_accel_guard). No joint
+        moves at the playhead: the rate jumps to the target (nothing moves).
+        Updates _rate_vel; scalar arithmetic and preallocated buffers only."""
+        target = self._rate_target
+        if target == 0.0:
+            acc, jerk = self._brake_accel, self._brake_jerk
+            away = self._rate_vel > 0.0
+        else:
+            acc, jerk = self._resume_accel, self._resume_jerk
+            away = self._rate_vel < 0.0
+        if away:
+            # Still running the other way (a resume while the pause brakes, a pause while the resume speeds up): that
+            # motion is unwound at the higher of the two jerks. At the lower one the rate could run on past 0 / 1 —
+            # the plan of the motion being reversed lands there at its own jerk — and be cut there (a jerk spike).
+            jerk = self._unwind_jerk[self._brake_kind]
+        np.abs(self._ramp_w, out=self._ramp_abs)
         np.greater(self._ramp_abs, self._VEL_EPS, out=self._ramp_moving)
+        if not self._ramp_moving.any():
+            self._rate_vel = 0.0
+            return target
+        self._ramp_t1.fill(np.inf)
+        np.divide(acc, self._ramp_abs, out=self._ramp_t1, where=self._ramp_moving)
+        ra = float(self._ramp_t1.min())
+        self._ramp_t1.fill(np.inf)
+        np.divide(jerk, self._ramp_abs, out=self._ramp_t1, where=self._ramp_moving)
+        rj = float(self._ramp_t1.min())
+        # In the direction of the target: E = the rate still to go, u = how fast the rate goes there (1/s).
+        e = target - rate
+        s = 1.0 if e > 0.0 or (e == 0.0 and self._rate_vel < 0.0) else -1.0
+        dist = e if s > 0.0 else -e
+        u = s * self._rate_vel
+        jd = rj * dt
+        lo = u - jd                                   # the jerk limit, both ways
+        hi = u + jd
+        if hi > ra:                                   # the acceleration limit (binding even against the jerk: it is
+            hi = ra                                   # the safety bound, the jerk the comfort one)
+        # The fastest u' from which the rate can still ramp down to zero speed exactly at the target (trapezoidal
+        # steps of the rate: the ramp-down from u' covers u'^2 / (2 rj)): u'^2 / (2 rj) + u' dt / 2 <= dist - u dt / 2.
+        disc = 0.25 * dt * dt + 2.0 * (dist - 0.5 * u * dt) / rj
+        un = rj * (math.sqrt(disc) - 0.5 * dt) if disc > 0.0 else lo
+        if un < lo:
+            un = lo
+        if un > hi:
+            un = hi
+        # The landing, exact on the tick grid: the u' from which the NEXT tick, at u'' = 0, ends exactly at the target
+        # (dist - (u + u') dt / 2 = u' dt / 2). Taken as soon as it is within the jerk limit both ways — only in the
+        # last ticks. Without it the continuous bound above leaves a remainder that the steps never close.
+        two = dist / dt - 0.5 * u
+        if lo <= two <= hi and -jd <= two <= jd:
+            un = two
+        left = dist - 0.5 * (u + un) * dt
+        if left <= self._RATE_EPS:                    # at the target: no rate speed left (the last step's remainder is
+            self._rate_vel = 0.0                      # below one tick of the jerk — nothing a joint notices)
+            new = target
+        else:
+            self._rate_vel = s * un
+            new = target - s * left
+        if new < 0.0:
+            new = 0.0
+        elif new > 1.0:
+            new = 1.0
+        guarded = self._accel_guard(new, acc, dt)
+        if guarded != new:
+            self._rate_vel = (guarded - rate) / dt
+        if guarded == target:                         # at the target (landed, or clamped there): nothing left to run
+            self._rate_vel = 0.0
+        return guarded
+
+    def _accel_guard(self, new, acc, dt):
+        """The acceleration bound, exact: on every joint the velocity sent, w * r', changes by at most band * dt from
+        the last one sent, i.e. r' in [(v_last - band dt) / w, (v_last + band dt) / w], band = acc — or the joint's last
+        acceleration where that is higher (a resume while a pause still brakes harder than EXEC's acceleration: the
+        S-curve brings it down at the jerk limit; cut to acc at once it was a jerk of (a_stop - a_exec) / dt). The rate
+        step bounds only the braking's share; this also counts the path's own change of velocity (a stop during the
+        plan's own braking). A joint the path does not move there sets no bound; joints whose ranges do not overlap
+        leave the rate as it is. Rounding room (1e-10) on acc only: on the last acceleration too, a joint held at the
+        bound gained it every tick (1 + 4e-8 of acc after 40 ticks, test_exec_handler N, 2026-12-11)."""
+        w = self._ramp_w
+        np.multiply(acc, 1.0 + 1e-10, out=self._ramp_band)
+        if not self._after_hold:                      # after a hold the last acceleration is a hold's: zero
+            np.abs(self._target_acc, out=self._ramp_t1)
+            np.maximum(self._ramp_band, self._ramp_t1, out=self._ramp_band)
+        self._ramp_band *= dt
+        np.subtract(self._last_target_vel, self._ramp_band, out=self._ramp_lo)
+        np.add(self._last_target_vel, self._ramp_band, out=self._ramp_hi)
         self._ramp_t1.fill(-np.inf)
         self._ramp_t2.fill(np.inf)
         np.divide(self._ramp_lo, w, out=self._ramp_t1, where=self._ramp_moving)
@@ -769,11 +900,13 @@ class ExecHandler:
         np.maximum(self._ramp_t1, self._ramp_t2, out=self._ramp_hi)
         lo = float(self._ramp_lo.max())
         hi = float(self._ramp_hi.min())
-        if slowing:
-            new = lo if lo > self._rate_target else self._rate_target
-            return rate if new > hi or new > rate else new
-        new = hi if hi < self._rate_target else self._rate_target
-        return rate if new < lo or new < rate else new
+        if lo > hi:
+            return new
+        if new < lo:
+            return lo
+        if new > hi:
+            return hi
+        return new
 
     def _read_ramped(self, ctx):
         """This tick's setpoint at the new rate: the playhead advanced by it, the path interpolated there."""
@@ -787,9 +920,8 @@ class ExecHandler:
         # playhead differs from w only by the plan's acceleration over (rate - r') of a sample (< 0.002 rad/s).
         self._path_point(last + rate, 'joint_velocities', self._ramp_w)
         new = rate
-        if self._rate_target != rate:
-            slowing = self._rate_target < rate
-            new = self._rate_bound(self._stop_band if slowing else self._resume_band, slowing, rate)
+        if self._rate_target != rate or self._rate_vel != 0.0:
+            new = self._rate_step(rate, dt)
         p = self._path_point(last + new, 'joint_positions', self._target_pos)
         self._path_point(p, 'torque_ff', self._target_trq_ff)
         np.multiply(self._ramp_w, new, out=self._target_vel)
@@ -864,7 +996,7 @@ class ExecHandler:
         logger.error("refused a trajectory batch (%s): %s — braking to rest", batch.get('checkpoint_id') or "no id", why)
         self._error_checkpoint(batch.get('checkpoint_id') or "", "PLAN_FAIL",
                                f"RTI refused the move's samples: {why}")
-        self.begin_stop(None)
+        self.begin_stop(None, kind="smooth")       # D2 (TODO/smooth_stop_plan.md): a refused batch brakes smoothly
         return None
 
     def _batch_problem(self, batch):

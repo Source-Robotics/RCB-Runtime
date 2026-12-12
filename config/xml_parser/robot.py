@@ -204,6 +204,63 @@ def _fill_mode_limit_defaults(cfg: dict) -> dict:
     return cfg
 
 
+# How a joint STOPS (2026-12-11, TODO/smooth_stop_plan.md D1): one <stop_limits> block per joint, read by every mode's
+# controlled stop. Two kinds: SMOOTH (the normal stop: stop(), pause(), IDLE while moving, RTI's clean stop) and QUICK
+# (the shortest distance under control: RTI's link lost / refused command, a program's stop(kind="quick")). Both brake
+# along the path with a jerk ramp; neither is instant. Missing values (an XML from before the block):
+#   smooth_acceleration <- <exec_limits><stop_acceleration> (itself <- the ceiling)   smooth_jerk <- <exec_limits><jerk>
+#   quick_acceleration  <- smooth_acceleration                                       quick_jerk  <- quick_acceleration /
+#   QUICK_STOP_RAMP_S (full braking in ~30 ms — a ramp, not a step).
+# Above the ceiling -> clamped with a warning (a stop asks for less than the arm survives, never more); an acceleration
+# below EXEC's own -> raised with a warning (a stop brakes at least as hard as a move, else a Stop pressed during a
+# move's own braking could not be followed).
+QUICK_STOP_RAMP_S = 0.030
+STOP_LIMIT_KEYS = (('smooth_acceleration', 'stop_smooth_acceleration_limit', 'joint_acceleration_limit'),
+                   ('smooth_jerk', 'stop_smooth_jerk_limit', 'joint_jerk_limit'),
+                   ('quick_acceleration', 'stop_quick_acceleration_limit', 'joint_acceleration_limit'),
+                   ('quick_jerk', 'stop_quick_jerk_limit', 'joint_jerk_limit'))
+
+
+def _fill_stop_limit_defaults(cfg: dict) -> dict:
+    """Resolve the <stop_limits> block per joint: the fallbacks above, clamped to the ceilings, accelerations raised to
+    EXEC's. Runs after _fill_mode_limit_defaults (the fallbacks are EXEC's resolved values). Mutates cfg, returns it."""
+    import numpy as _np
+
+    def given(key, fallback):
+        vals = _np.asarray(cfg.get(key, _np.full_like(fallback, _np.nan)), dtype=float)
+        return _np.where(_np.isnan(vals), fallback, vals)
+
+    smooth_a = given('stop_smooth_acceleration_limit', _np.asarray(cfg['exec_stop_acceleration_limit'], dtype=float))
+    smooth_j = given('stop_smooth_jerk_limit', _np.asarray(cfg['exec_jerk_limit'], dtype=float))
+    quick_a = given('stop_quick_acceleration_limit', smooth_a)
+    quick_j = given('stop_quick_jerk_limit', quick_a / QUICK_STOP_RAMP_S)
+    resolved = {'stop_smooth_acceleration_limit': smooth_a, 'stop_smooth_jerk_limit': smooth_j,
+                'stop_quick_acceleration_limit': quick_a, 'stop_quick_jerk_limit': quick_j}
+    exec_a = _np.asarray(cfg['exec_acceleration_limit'], dtype=float)
+    for tag, key, ceiling_key in STOP_LIMIT_KEYS:
+        vals = resolved[key]
+        ceiling = _np.asarray(cfg[ceiling_key], dtype=float)
+        for i in _np.where(vals > ceiling)[0]:
+            logger.warning("robot XML <stop_limits><%s> joint %d is %.4g, above the hardware limit %s=%.4g — clamped. A "
+                           "stop can ask for less than the arm survives, never more.", tag, int(i), float(vals[i]),
+                           ceiling_key, float(ceiling[i]))
+        vals = _np.minimum(vals, ceiling)
+        if tag.endswith('acceleration'):
+            for i in _np.where(vals < exec_a)[0]:
+                logger.warning("robot XML <stop_limits><%s> joint %d is %.4g, below exec_acceleration_limit=%.4g — "
+                               "raised to it. A stop brakes at least as hard as a move.", tag, int(i), float(vals[i]),
+                               float(exec_a[i]))
+            vals = _np.maximum(vals, exec_a)
+        cfg[key] = vals
+    for i in _np.where((cfg['stop_quick_acceleration_limit'] < cfg['stop_smooth_acceleration_limit'])
+                       | (cfg['stop_quick_jerk_limit'] < cfg['stop_smooth_jerk_limit']))[0]:
+        logger.warning("robot XML <stop_limits> joint %d: the quick stop is softer than the smooth one (acceleration "
+                       "%.4g < %.4g or jerk %.4g < %.4g) — the 'quick' stop then takes the longer way", int(i),
+                       float(cfg['stop_quick_acceleration_limit'][i]), float(cfg['stop_smooth_acceleration_limit'][i]),
+                       float(cfg['stop_quick_jerk_limit'][i]), float(cfg['stop_smooth_jerk_limit'][i]))
+    return cfg
+
+
 # Motor/gripper voltage limit in mV, used when an XML predates the <voltage_limit> tag.
 # 0 means "use VBUS" on the driver side, so it is a valid value and cannot be the missing marker.
 DEFAULT_VOLTAGE_LIMIT_MV = 6000.0
@@ -653,6 +710,11 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
         'rti_acceleration_limit':  get_all_values(joints, 'rti_limits/acceleration'),
         'rti_jerk_limit':          get_all_values(joints, 'rti_limits/jerk'),
         'rti_torque_rate_limit':   get_all_values(joints, 'rti_limits/torque_rate'),
+        # How the joint STOPS, smooth and quick (<stop_limits>, 2026-12-11; resolved by _fill_stop_limit_defaults)
+        'stop_smooth_acceleration_limit': get_all_values(joints, 'stop_limits/smooth_acceleration'),
+        'stop_smooth_jerk_limit':         get_all_values(joints, 'stop_limits/smooth_jerk'),
+        'stop_quick_acceleration_limit':  get_all_values(joints, 'stop_limits/quick_acceleration'),
+        'stop_quick_jerk_limit':          get_all_values(joints, 'stop_limits/quick_jerk'),
         # (no 'motor_watchdog_rate' since 2026-10-13: every drive's watchdog is system.xml <drive_watchdog_ms>)
         'motor_KPP':              get_all_values(joints, 'KPP'),
         'motor_KPV':              get_all_values(joints, 'KPV'),
@@ -835,4 +897,5 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
     # Must run AFTER the ceilings are resolved — it clamps against them, and a NaN ceiling
     # would make every comparison False and silently let a mode limit through unclamped.
     _fill_mode_limit_defaults(cfg)
+    _fill_stop_limit_defaults(cfg)          # after both: its fallbacks are EXEC's resolved values
     return cfg

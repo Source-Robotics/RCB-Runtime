@@ -32,6 +32,12 @@ DRIVE_WATCHDOG_MAX_MS = 1000
 HOMING_QUESTION_TIMEOUT_DEFAULT_S = 600.0
 HOMING_QUESTION_TIMEOUT_MAX_S = 86400.0
 
+# <stop_kind> (2026-12-11, TODO/smooth_stop_plan.md): the kinds of controlled stop (motion/exec_handler.py,
+# motion/rti_handler.py; how each joint brakes in each: the robot XML's <stop_limits>) and the default of a stop() /
+# pause() / enter_idle_mode() that names none.
+STOP_KINDS = ("smooth", "quick")
+STOP_KIND_DEFAULT = "smooth"
+
 # <kt_tolerance> (2026-11-15, user: ±30 %): how far a drive's own Kt may be from the robot XML's before RTI keeps the
 # XML value. A fraction. The drives reported up to +20 % on 2026-11-07 (J5 0.219 against 0.183); the band is for a
 # value a reflash or recalibration made wild, not for those.
@@ -159,6 +165,7 @@ def load_system_config(system_xml_path: str | Path, robots_dir: str | Path) -> d
         logger.warning(f"system.xml <homing_question_timeout_s>{_hq_text!r} is not a number of seconds in "
                        f"0..{HOMING_QUESTION_TIMEOUT_MAX_S:g} — using {HOMING_QUESTION_TIMEOUT_DEFAULT_S:g} s")
         homing_question_timeout_s = HOMING_QUESTION_TIMEOUT_DEFAULT_S
+    stop_kind = _parse_stop_kind(root.findtext("stop_kind"))
     # <control_box><pcb_version>: which PCB is fitted (hardware/control_box.py has the capability table; the
     # first consumer is the E-stop channel policy). Missing or not a number -> 1 (the board the fleet has).
     _cb = root.find("control_box")
@@ -192,6 +199,7 @@ def load_system_config(system_xml_path: str | Path, robots_dir: str | Path) -> d
         "telemetry":      telemetry,
         "drive_watchdog_ms": drive_watchdog_ms,
         "homing_question_timeout_s": homing_question_timeout_s,
+        "stop_kind":      stop_kind,
         "pcb_version":    pcb_version,
         "jog_defaults":   jog_defaults,
         "rti_defaults":   rti_defaults,
@@ -429,6 +437,17 @@ def _parse_telemetry(elem: ET.Element | None) -> dict:
             logger.warning("system.xml <telemetry destination=%r>: %s — %s (the robot itself)", dest, e,
                            TELEMETRY_DESTINATION)
     return out
+
+
+def _parse_stop_kind(text: str | None) -> str:
+    """<stop_kind> in system.xml (2026-12-11, TODO/smooth_stop_plan.md D4): the kind a stop() / pause() /
+    enter_idle_mode() brakes with when it names none. Missing -> smooth; another word -> smooth with a warning."""
+    kind = (text or STOP_KIND_DEFAULT).strip().lower()
+    if kind not in STOP_KINDS:
+        logger.warning(f"system.xml <stop_kind>{kind!r} is not one of {', '.join(STOP_KINDS)} — using "
+                       f"{STOP_KIND_DEFAULT}")
+        kind = STOP_KIND_DEFAULT
+    return kind
 
 
 def _parse_friction_comp(elem: ET.Element | None) -> dict:

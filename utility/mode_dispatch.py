@@ -847,10 +847,11 @@ def build_mode_dispatch(joint_num: int, homing_ctrl: Any, load_motor_configs_fn:
                                see zeroed jog state until the user touches a
                                slider.
         exec_limits:           Required. The limits of EXEC's controlled pause / stop
-                               (motion/exec_handler.py): stop_accel = <exec_limits>
-                               stop_acceleration (rad/s^2), stop_jerk = the robot
-                               XML's jerk ceiling (rad/s^3), resume_accel =
-                               <exec_limits> acceleration.
+                               (motion/exec_handler.py): smooth_accel / smooth_jerk,
+                               quick_accel / quick_jerk = the robot XML's <stop_limits>
+                               (rad/s^2, rad/s^3), resume_accel / resume_jerk =
+                               <exec_limits> acceleration / jerk, stop_kind = system.xml
+                               <stop_kind>, jump_speed = <joint_velocity_limit>.
 
     Returns:
         dict mapping RobotMode → handler (plain function or class instance).
@@ -906,8 +907,9 @@ def build_mode_dispatch(joint_num: int, homing_ctrl: Any, load_motor_configs_fn:
         self_collision = bool(jog_config.get('self_collision', False)),
     )
     if exec_limits is None:
-        raise ValueError("build_mode_dispatch: exec_limits (stop_accel, stop_jerk, resume_accel) is required — "
-                         "EXEC's controlled pause / stop brakes at the robot XML's limits")
+        raise ValueError("build_mode_dispatch: exec_limits (smooth_accel, smooth_jerk, quick_accel, quick_jerk, "
+                         "resume_accel, resume_jerk) is required — EXEC's controlled pause / stop brakes at the robot "
+                         "XML's limits")
     _exec_handler    = ExecHandler(joint_num, shared_data=shared_data, **exec_limits)
 
     return {

@@ -625,7 +625,7 @@ class DryRunRobotClient(RobotClient):
         del wait
         self._mode = "EXEC"
 
-    def stop(self, wait: bool | None = None) -> None:
+    def stop(self, wait: bool | None = None, *, kind: str | None = None) -> None:
         """Cancel every queued move not planned yet, as the robot's stop does.
 
         Each move queued since the program last planned (any wait, `get_joints()`,
@@ -638,6 +638,8 @@ class DryRunRobotClient(RobotClient):
 
         Args:
             wait: Ignored: a dry run has nothing to wait for.
+            kind: Ignored: a dry run does not brake. The live robot takes
+                `"smooth"`, `"quick"` or `None` (its default).
 
         See also:
             `clear_errors()`, `wait_idle()`
@@ -648,7 +650,7 @@ class DryRunRobotClient(RobotClient):
             >>> robot.plan_summary().errors[-1].code
             'STOPPED'
         """
-        del wait
+        del wait, kind
         # review P4 (2026-11-22): a flush alone dropped those moves (never completed nor failed) and re-planned the
         # next move from the START joints
         stopped = self._planner.stop_pending("motion stopped")       # command_executor._stop_motion's message
@@ -658,8 +660,8 @@ class DryRunRobotClient(RobotClient):
         if self._mode != "EXEC":
             self._mode = "IDLE"
 
-    def pause(self, wait: bool | None = None) -> None:
-        del wait
+    def pause(self, wait: bool | None = None, *, kind: str | None = None) -> None:
+        del wait, kind
         return None
 
     def resume(self, wait: bool | None = None) -> None:

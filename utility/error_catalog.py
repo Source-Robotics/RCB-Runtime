@@ -162,7 +162,8 @@ CATALOG = {
                       "payload.",
                       _HARD + " Every joint then holds at zero speed, which ends the swing.",
                       "Check that nothing hit the arm and that the payload is declared. Clear errors, then enable the "
-                      "robot. If it comes back, move slower or lower the joint's <stop_acceleration>."),
+                      "robot. If it comes back, move slower or lower the joint's stop accelerations (<stop_limits> in "
+                      "the robot XML)."),
     "JOINT_SWING_WARNING": _e(1211, "Joint swinging at full current",
                               "The joint was commanded to stand still, but it swung to and fro: its motor pushed at full "
                               "current one way, the other way and back. The check runs in warn-only mode.", _WARN,
@@ -464,8 +465,8 @@ CATALOG = {
     "INVALID_DURATION": _e(5011, "Invalid duration", "The requested duration is not a positive number.", _MOVE,
                            "Give a duration above 0 s, or leave it out."),
     "STOP_FALLBACK": _e(5012, "Stop not confirmed",
-                        "RTI did not confirm a controlled stop within 1.5 s. RTI may run older code than the "
-                        "executor.", "The robot was switched to IDLE instead.",
+                        "RTI did not confirm a controlled stop within 1.5 s (4 s while it still brakes). RTI may run "
+                        "older code than the executor.", "The robot was switched to IDLE instead.",
                         "Restart the service so that RTI and the executor run the same code. If it repeats, check "
                         "RTI.log in the Logs tab."),
     "IK_TARGET_UNREACHABLE": _e(5101, "Target out of reach",

@@ -450,7 +450,8 @@ class RTIModeHandler:
                  success_warn=SUCCESS_WARN,
                  success_bad=SUCCESS_BAD,
                  tcp_vel_limit=0.0,
-                 soft_timeout_ceiling=DEFAULT_SOFT_TIMEOUT_CEILING_S):
+                 soft_timeout_ceiling=DEFAULT_SOFT_TIMEOUT_CEILING_S,
+                 smooth_accel=None, smooth_jerk=None, quick_accel=None, quick_jerk=None):
         self.joint_num = joint_num
         self.clock_mode = clock_mode
         self.delta_t = delta_t
@@ -635,6 +636,20 @@ class RTIModeHandler:
         self._ramp_seed_pending = False
         self._ramp_errors = ()            # error keys raised once the arm is at rest
         self._ramp_link_lost = False
+        # The stop kinds (2026-12-11, TODO/smooth_stop_plan.md): a clean stop (the PC's stop, rti_release) brakes
+        # SMOOTH, an error stop (link lost, a refused command) QUICK — the robot XML's <stop_limits>, each joint's
+        # acceleration and jerk. A limit not given (or not a positive number) is the RTI limit, as before. Plain
+        # floats: the seed's per-joint test (_choose_brake_limits) runs once per stop.
+        def _stop_limit(arr, rti):
+            out = _limit(arr, np.nan)
+            return np.where(np.isfinite(out) & (out > 0.0), out, rti).tolist()
+        self._stop_a = {"smooth": _stop_limit(smooth_accel, self.accel_limit),
+                        "quick": _stop_limit(quick_accel, self.accel_limit)}
+        self._stop_j = {"smooth": _stop_limit(smooth_jerk, self.jerk_limit),
+                        "quick": _stop_limit(quick_jerk, self.jerk_limit)}
+        self._ramp_kind = "quick"
+        self._brk_a = self.accel_limit.copy()     # this stop's limits, per joint (Ruckig's input while braking)
+        self._brk_j = self.jerk_limit.copy()
         self._cmd_errors = ()             # handed to the error pass once (take_command_errors)
         # This tick's position bounds: the soft limits widened to wherever the limiter IS, per
         # joint. See _effective_limits().
@@ -1251,8 +1266,10 @@ class RTIModeHandler:
         every joint brakes to rest within its acceleration / jerk limits from where it is commanded to be, then
         holds there; the error (`link_lost` -> RTI_LINK_LOST, `errors` -> those keys) is raised only once the arm is at
         rest — raising it at once switched the mode to ACTIVE_ERROR, whose zero-velocity hold stopped the arm as hard
-        as the drives could. Without Ruckig: the old instant hold, the error at once."""
+        as the drives could. Without Ruckig: the old instant hold, the error at once. The limits (2026-12-11): the
+        smooth stop's for a clean stop, the quick stop's for an error stop (_choose_brake_limits)."""
         self.sub_state = which
+        self._ramp_kind = "smooth" if which == 'stopping_clean' else "quick"
         self.stopping_counter = self.stopping_ticks
         self._hold_frozen = False          # the hold that follows captures where the arm is NOW, once
         self._ramp_errors = errors
@@ -1280,9 +1297,9 @@ class RTIModeHandler:
 
     def _ramp_output(self, ctx):
         """One tick of the controlled stop: Ruckig's velocity interface to rest, each joint on its own (none slowed by
-        another), within the RTI acceleration / jerk limits. Starts from the commanded state where there is one (a
-        position stream: the generator's; a velocity stream: its speed from the measured position), else from the
-        measured position and filtered speed (torque, or the rate limiter off)."""
+        another), within the stop kind's acceleration / jerk (_choose_brake_limits). Starts from the commanded state
+        where there is one (a position stream: the generator's; a velocity stream: its speed from the measured
+        position), else from the measured position and filtered speed (torque, or the rate limiter off)."""
         if self._ramp_seed_pending:
             self._ramp_seed_pending = False
             ct = self._last_motion_type
@@ -1294,6 +1311,7 @@ class RTIModeHandler:
                 self._rl_q[:] = ctx.shared_data.joint['joint_position'][:self.joint_num]
                 self._rl_v[:] = ctx.shared_data.joint['joint_speed_filtered'][:self.joint_num]
                 self._rl_a[:] = 0.0
+            self._choose_brake_limits()
         q = self._brake_tick()
         np.abs(self._rl_v, out=self._chk_b)
         moving = self._chk_b.max() > 1e-9
@@ -2059,16 +2077,51 @@ class RTIModeHandler:
         inp.target_acceleration = self._zeros
         self._pt_rk_cfg = False
 
+    def _choose_brake_limits(self):
+        """This stop's limits per joint, once at its seed (2026-12-11, TODO/smooth_stop_plan.md): the stop kind's
+        acceleration and jerk (_ramp_kind) — unless with them the joint (a) already brakes or accelerates harder than
+        the kind's acceleration, (b) would speed up past its RTI velocity limit while the acceleration it carries is
+        ramped out (a low jerk lets a joint still accelerating gain a^2 / 2j first), or (c) would not stop before its
+        effective soft limit (the braking curve every stream obeys assumes the RTI limits, which are harder). Then the
+        harder of the two per value: a stop at least as short as the RTI limits' one, which fits (the stop before
+        2026-12-11). Each fallback logged (cold: once per joint per stop)."""
+        self._effective_limits()
+        ka = self._stop_a[self._ramp_kind]
+        kj = self._stop_j[self._ramp_kind]
+        for j in range(self.joint_num):
+            a_k = ka[j]
+            j_k = kj[j]
+            v = float(self._rl_v[j])
+            a = float(self._rl_a[j])
+            q = float(self._rl_q[j])
+            why = None
+            if abs(a) > a_k * (1.0 + 1e-6):
+                why = "its acceleration is above the stop's"
+            elif a * v >= 0.0 and abs(v) + a * a / (2.0 * j_k) > self._vel_limit_base[j]:
+                why = "it would pass its speed limit"
+            elif (q + _stop_reach(v, a, a_k, j_k) > self._lim_hi_eff[j] + CMD_CHECK_POS_EPS
+                  or q - _stop_reach(-v, -a, a_k, j_k) < self._lim_lo_eff[j] - CMD_CHECK_POS_EPS):
+                why = "it would pass its soft limit"
+            if why is None:
+                self._brk_a[j] = a_k
+                self._brk_j[j] = j_k
+            else:
+                self._brk_a[j] = max(a_k, self.accel_limit[j])
+                self._brk_j[j] = max(j_k, self.jerk_limit[j])
+                logger.info("RTI %s stop: J%d brakes at the RTI limits instead (%s)", self._ramp_kind, j + 1, why)
+
     def _brake_tick(self):
         """One tick of braking straight to rest from (_rl_q, _rl_v, _rl_a), time-optimally within each joint's limits
-        (Ruckig's velocity interface, joints independent). The controlled stop's step. The speed never exceeded what
-        each joint can stop from before its soft limit (the braking curve, in every position path), so this stop is
-        clear of the limits; the clamp is the backstop."""
+        (Ruckig's velocity interface, joints independent): this stop's (_brk_a / _brk_j, _choose_brake_limits), the
+        RTI limits given back to Ruckig after the tick. The controlled stop's step. The stop stays clear of the soft
+        limits (the seed's check (c)); the clamp is the backstop."""
         self._effective_limits()
         inp = self._rk_in
         inp.control_interface = ControlInterface.Velocity
         inp.synchronization = Synchronization.No
         inp.minimum_duration = 0.0
+        inp.max_acceleration = self._brk_a
+        inp.max_jerk = self._brk_j
         inp.current_position = self._rl_q
         inp.current_velocity = self._rl_v
         inp.current_acceleration = self._rl_a
@@ -2079,6 +2132,8 @@ class RTIModeHandler:
             failed = False
         except Exception:
             failed = True
+        inp.max_acceleration = self.accel_limit
+        inp.max_jerk = self.jerk_limit
         inp.control_interface = ControlInterface.Position
         self._pt_rk_cfg = True                         # the next planner / pass-through tick resets its own settings
         self._pt_restore_rk()

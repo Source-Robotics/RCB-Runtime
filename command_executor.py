@@ -771,6 +771,7 @@ RTI_ANSWER_CODES = {
     "identify_arm": ("RTI_REFUSED",),
     "jog": ("RTI_REFUSED",),                    # a malformed jog or one outside JOG (review C20 / F10, 2026-11-22)
     "joint_test": ("JOINT_TEST_REFUSED",),
+    "pause": ("RTI_REFUSED",),                  # an unknown stop kind (2026-12-11; the executor checks it first)
     "play_sound": ("RTI_REFUSED",),
     "play_tune": ("RTI_REFUSED",),
     "read_drive_parameters": ("RTI_REFUSED",),
@@ -2506,20 +2507,57 @@ def _on_exec_exit(reason):
 
 
 # A Stop in EXEC (2026-10-14, user: the arm stays in EXEC, holding): RTI brakes along the path, drops the program up
-# to the planner's fence and confirms through rti['exec_stop_seq'] — within ~0.2 s. Not confirmed in this time (an RTI
-# from before 2026-10-14, a lost fence): the old stop, IDLE at once.
+# to the planner's fence and confirms through rti['exec_stop_seq'] — PAR6 from full speed within ~0.7 s (the smooth
+# stop, 2026-12-11). Not confirmed in STOP_CONFIRM_S (an RTI from before 2026-10-14, a lost fence): the old stop, IDLE.
+# While RTI still reports braking (exec_stopping, a slower stop than PAR6's) it is waited for, up to STOP_CONFIRM_MAX_S —
+# below the client's 5 s answer time.
 STOP_CONFIRM_S = 1.5
+STOP_CONFIRM_MAX_S = 4.0
+# The stop kinds a client may ask for (2026-12-11, TODO/smooth_stop_plan.md D4): stop() / pause() with no kind take
+# system.xml's <stop_kind>.
+STOP_KIND_WORDS = ("smooth", "quick")
+
+
+def _stop_kind_arg(args, command):
+    """stop / pause's optional argument: [] -> None (system.xml's <stop_kind>), ["smooth"] / ["quick"] -> the word; a
+    ValueError with the message for BAD_ARGS otherwise."""
+    if not args:
+        return None
+    word = str(args[0]).strip().lower() if len(args) == 1 else None
+    if word not in STOP_KIND_WORDS:
+        raise ValueError(f"{command}: the stop kind must be one of {', '.join(STOP_KIND_WORDS)} (or none for the "
+                         f"robot's default); got {', '.join(repr(a) for a in args)}")
+    return word
 
 
 def _handle_stop(args, cid, conn):
-    answers = [_rti_answer(w) for w in _stop_motion(cid, ask=True)]       # every waiter collected
+    """stop [kind]. A stop is never refused (2026-12-11): an unknown kind stops with system.xml's <stop_kind>, and the
+    answer is BAD_ARGS once the stop is sent."""
+    try:
+        kind, bad = _stop_kind_arg(args, "stop"), None
+    except ValueError as exc:
+        kind, bad = None, f"{exc} — the arm stopped with the robot's default kind"
+    answers = [_rti_answer(w) for w in _stop_motion(cid, ask=True, kind=kind)]       # every waiter collected
+    if bad is not None:
+        return _bad_args(cid, conn, "stop", bad)
     _reply_answer(conn, cid, "stop", next((a for a in answers if a is not None), None))
 
 
-def _stop_motion(cid, ask=False):
+def _handle_pause(args, cid, conn):
+    """pause [kind] -> exec_pause[:kind] (2026-12-11): RTI's ExecHandler brakes along the path, smooth or quick."""
+    try:
+        kind = _stop_kind_arg(args, "pause")
+    except ValueError as exc:
+        return _bad_args(cid, conn, "pause", str(exc))
+    _answered(conn, cid, "pause" if kind is None else f"pause {kind}",
+              "exec_pause" if kind is None else f"exec_pause:{kind}")
+
+
+def _stop_motion(cid, ask=False, kind=None):
     """stop()'s work: the queued motion dropped and failed STOPPED, the gripper held, the arm braked (EXEC: along the
-    path, then held; elsewhere IDLE). Also a disconnect's (_stop_if_left_moving). With `ask` (stop()) RTI answers each
-    message: -> their waiters (_rti_answer), sent inside the abort gate, waited for by the caller outside it."""
+    path, smooth or quick — `kind`, None = system.xml's <stop_kind> —, then held; elsewhere IDLE). Also a disconnect's
+    (_stop_if_left_moving). With `ask` (stop()) RTI answers each message: -> their waiters (_rti_answer), sent inside
+    the abort gate, waited for by the caller outside it."""
     in_exec = shared_data.robot_mode.get() == "EXEC"
     waiters = []
     with _abort_gate():                    # a command being queued right now lands before this, never after
@@ -2529,7 +2567,8 @@ def _stop_motion(cid, ask=False):
         # The gripper stops too (2026-10-24, user: a stop "should freeze it also"): RTI holds the jaws where they are.
         # In EXEC: brake along the path, drop the program up to the fence, hold there (still in EXEC). Elsewhere
         # (JOG, RTI, ...): IDLE as before.
-        for message in ("gripper_hold", f"exec_stop:{epoch}" if in_exec else "set_mode:IDLE"):
+        exec_stop = f"exec_stop:{epoch}" if kind is None else f"exec_stop:{epoch}:{kind}"
+        for message in ("gripper_hold", exec_stop if in_exec else "set_mode:IDLE"):
             if ask:
                 waiters.append(_ask_rti(message, cid))
             else:
@@ -2578,17 +2617,21 @@ def _keepalive(sock):
 def _confirm_exec_stop(epoch, cid):
     """Wait (outside abort_gate: a disable / another Stop must not wait on it) until RTI reports the stop of `epoch`
     complete, then start the next move from the commanded point the arm holds. True when it completed or the robot
-    left EXEC meanwhile (an error took the program with it); False after the fallback to IDLE."""
-    deadline = time.monotonic() + STOP_CONFIRM_S
-    while time.monotonic() < deadline:
+    left EXEC meanwhile (an error took the program with it); False after the fallback to IDLE. STOP_CONFIRM_S, longer
+    while RTI still reports braking (exec_stopping), never past STOP_CONFIRM_MAX_S."""
+    start = time.monotonic()
+    while True:
         if shared_data.rti['exec_stop_seq'][0] >= epoch:
             _planner.set_hold_start(shared_data.joint['joint_position_commanded'][:JOINT_NUM])
             return True
         if shared_data.robot_mode.get() != "EXEC":
             return True
+        waited = time.monotonic() - start
+        if waited >= STOP_CONFIRM_MAX_S or (waited >= STOP_CONFIRM_S and not shared_data.rti['exec_stopping'][0]):
+            break
         time.sleep(0.004)
-    msg = (f"RTI did not confirm the stop within {STOP_CONFIRM_S:.1f} s (an RTI started before 2026-10-14, or its "
-           f"fence was lost) — switched to IDLE instead")
+    msg = (f"RTI did not confirm the stop within {waited:.1f} s (an RTI started before 2026-10-14, or its fence was "
+           f"lost) — switched to IDLE instead")
     log_stop.error(f"{msg}")
     log_activity(_exec_activity_logger, "EXEC", "error", "STOP_FALLBACK", id=cid, message=msg)
     send_to_rti("set_mode:IDLE", cid, "TCP")
@@ -3654,7 +3697,7 @@ IMMEDIATE_HANDLERS = {
     # pause/resume route to exec_pause/exec_resume: straight to the ExecHandler
     # instance (RTI.py MODE_HANDLERS lookup), not a mode transition or a generic
     # "pause" RTI never actually handled.
-    "pause":            _forward_to_rti("exec_pause", "pause"),
+    "pause":            _handle_pause,          # + an optional stop kind (2026-12-11)
     "resume":           _forward_to_rti("exec_resume", "resume"),
     "set_digital_output": _handle_set_digital_output,
     "get_digital_input":  _handle_get_digital_input,

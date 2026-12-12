@@ -66,6 +66,7 @@ from queue import Queue, Empty
 from utility.logger_setup import setup_logging, apply_log_level
 from utility.fault_details import fault_detail
 import config.xml_parser as read_XML2
+from config.xml_parser.system import STOP_KINDS
 from utility.selfcheck import run_selfcheck
 from utility.state_machine import RobotMode, request_mode_change, request_enable, MAINTENANCE_MODES
 from utility.error_checks import (
@@ -1495,13 +1496,17 @@ def main():
             'motor_signs':     motor_signs,
         },
         shared_data=shared_data,
-        # EXEC's controlled pause / stop (motion/exec_handler.py, 2026-10-13): brake along the planned path at the joints'
-        # stop accelerations (<exec_limits><stop_acceleration>, 2026-12-08; without it the hardware ceiling), speed back
-        # up at EXEC's own acceleration.
+        # EXEC's controlled pause / stop (motion/exec_handler.py, 2026-10-13): brake along the planned path with a jerk
+        # ramp, smooth or quick (the robot XML's <stop_limits>, 2026-12-11; TODO/smooth_stop_plan.md), the default kind
+        # system.xml's <stop_kind>; speed back up at EXEC's own acceleration and jerk.
         exec_limits={
-            'stop_accel':   cfg['exec_stop_acceleration_limit'],
-            'stop_jerk':    cfg['joint_jerk_limit'],
+            'smooth_accel': cfg['stop_smooth_acceleration_limit'],
+            'smooth_jerk':  cfg['stop_smooth_jerk_limit'],
+            'quick_accel':  cfg['stop_quick_acceleration_limit'],
+            'quick_jerk':   cfg['stop_quick_jerk_limit'],
             'resume_accel': cfg['exec_acceleration_limit'],
+            'resume_jerk':  cfg['exec_jerk_limit'],
+            'stop_kind':    _sys['stop_kind'],
             # the continuity check at a batch swap (2026-11-19, review S9): a batch may start one tick's travel away
             'jump_speed':   cfg['joint_velocity_limit'],
         },
@@ -1539,6 +1544,13 @@ def main():
         # Operator's ceiling on how far a streaming PC may widen the SOFT_RTI watchdog, from
         # <safety><max_soft_rti_timeout>. Hard RTI ignores it: its 40 ms can only be tightened.
         soft_timeout_ceiling=cfg['safety']['max_soft_rti_timeout'],
+        # The controlled stop's limits (2026-12-11, the robot XML's <stop_limits>): a clean stop brakes smooth, an
+        # error stop (link lost, a refused command) quick; a joint falls back to the RTI limits where the softer stop
+        # would overspeed or pass its soft limit (rti_handler._choose_brake_limits).
+        smooth_accel=cfg['stop_smooth_acceleration_limit'],
+        smooth_jerk=cfg['stop_smooth_jerk_limit'],
+        quick_accel=cfg['stop_quick_acceleration_limit'],
+        quick_jerk=cfg['stop_quick_jerk_limit'],
         # RTI policy from <rti_defaults> in config/system.xml — see _parse_rti_defaults.
         # Robot-INDEPENDENT tuning; the per-joint physical limits above come from the robot XML.
         **{k: _sys['rti_defaults'][k] for k in (
@@ -2549,9 +2561,10 @@ def main():
             return
         if parts[1].strip().upper() == "IDLE" and st.current_mode == RobotMode.EXEC:
             # IDLE while EXEC plays (the client's enter_idle_mode(); the stop's fallback): brake along the planned
-            # path at the joints' ceilings first; the EXEC handler asks for IDLE itself once the arm is at rest
-            # (2026-10-13, user's choice: braked along the path, as industrial arms commonly do — IDLE at speed was
-            # freedrive: the arm coasted). A stop itself is exec_stop and stays in EXEC (2026-10-14).
+            # path first, system.xml's <stop_kind> (2026-12-11; a stop already braking keeps its kind or gets
+            # harder); the EXEC handler asks for IDLE itself once the arm is at rest (2026-10-13, user's choice:
+            # braked along the path, as industrial arms commonly do — IDLE at speed was freedrive: the arm coasted).
+            # A stop itself is exec_stop and stays in EXEC (2026-10-14).
             _exec = MODE_HANDLERS.get(RobotMode.EXEC)
             if _exec is not None:
                 _exec.begin_stop()
@@ -2659,10 +2672,23 @@ def main():
                     _refused(logger, "jog_control_mode: %s", exc)
 
 
+    def _stop_kind_field(cmd_msg, index):
+        """The stop kind in field <index> of a pause / stop command (2026-12-11, TODO/smooth_stop_plan.md D4): None
+        when the field is missing or empty (system.xml's <stop_kind>), the word otherwise — checked by the handler."""
+        parts = cmd_msg.split(":")
+        if len(parts) <= index:
+            return None
+        return parts[index].strip().lower() or None
+
     def _handle_exec_pause(cmd_msg, cmd_dict):
+        """exec_pause[:<kind>] — the client's pause(): brake along the planned path, smooth or quick (none = system.xml's
+        <stop_kind>), and hold. Another kind word is refused and nothing changes."""
         _exec = MODE_HANDLERS.get(RobotMode.EXEC)
         if _exec is not None:
-            _exec.pause()
+            try:
+                _exec.pause(_stop_kind_field(cmd_msg, 1))
+            except ValueError as exc:
+                _refused(log_exec, "exec_pause: %s", exc)
 
 
     def _handle_exec_resume(cmd_msg, cmd_dict):
@@ -2672,18 +2698,25 @@ def main():
 
 
     def _handle_exec_stop(cmd_msg, cmd_dict):
-        """exec_stop:<epoch> — the client's stop() (2026-10-14, user: the arm stays in EXEC, holding): brake along the
-        planned path, drop the program up to the planner's fence of <epoch>, hold. Not in EXEC (the mode changed
-        since the executor looked): IDLE, as a stop always did there."""
+        """exec_stop:<epoch>[:<kind>] — the client's stop() (2026-10-14, user: the arm stays in EXEC, holding): brake
+        along the planned path, smooth or quick (no kind = system.xml's <stop_kind>, 2026-12-11), drop the program up
+        to the planner's fence of <epoch>, hold. Not in EXEC (the mode changed since the executor looked): IDLE, as a
+        stop always did there. A stop is never refused: another kind word stops with the default kind, answered
+        RTI_REFUSED (the executor checks the word first)."""
         parts = cmd_msg.split(":")
         try:
             epoch = int(parts[1])
         except (IndexError, ValueError):
             _refused(log_exec, "exec_stop without a valid epoch: %r", cmd_msg)
             return
+        kind = _stop_kind_field(cmd_msg, 2)
+        if kind is not None and kind not in STOP_KINDS:
+            _refused(log_exec, "exec_stop: unknown stop kind %r (expected one of %s) — stopped with the default",
+                     kind, ", ".join(STOP_KINDS))
+            kind = None
         _exec = MODE_HANDLERS.get(RobotMode.EXEC)
         if st.current_mode == RobotMode.EXEC and _exec is not None:
-            _exec.begin_stop(epoch)
+            _exec.begin_stop(epoch, kind)
         else:
             _handle_set_mode("set_mode:IDLE", cmd_dict)
 

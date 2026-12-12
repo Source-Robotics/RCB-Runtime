@@ -31,10 +31,18 @@ What changed in each version of the RCB runtime. The newest version is at the to
   one way, the other way and back is a new error, `JOINT_SWING` (1210): the robot is disabled and every joint holds at zero
   speed, which ends the swing. A stop harder than a joint can brake, or a knock, can start one, most easily with a heavy
   payload. `<safety_monitor><joint_swing>` in system.xml: `stop` (as shipped), `warn` (`JOINT_SWING_WARNING`) or `off`.
-- Robot XML: `<exec_limits><stop_acceleration>`, how hard `stop()` and `pause()` brake a joint in EXEC mode. A joint without it
-  brakes at its `<joint_acceleration_limit>`, as before, and none is softer than the joint's own moves. A PAR6's joints all
-  have one (see Changed): J1 10 rad/s² (it braked at 32), the others as hard as their moves; from full speed a Stop takes
-  at most about 0.5 s (J5). Errors and the E-stop stop the arm at once, as before.
+- **Smooth stops, and a choice of two stop kinds.** `stop()`, `pause()`, IDLE during a move and RTI's controlled
+  stops now brake with a ramp: the braking builds up and fades out again, so the arm and a held part get no jolt (a
+  stop used to switch full braking on in one step). `stop(kind=...)` and `pause(kind=...)` take `"smooth"` (the normal
+  stop) or `"quick"` (the shortest distance, still under control: full braking in about 30 ms); without a kind, the
+  default in system.xml's new `<stop_kind>` (`smooth` as shipped). RTI's clean stop is smooth; a lost link or a
+  refused stream stops quick. A stop is never refused: with an unknown kind the arm still stops (the default kind) and
+  the command then answers `BAD_ARGS`. How each joint brakes is the robot XML's new `<stop_limits>` block
+  (`<smooth_acceleration>`, `<smooth_jerk>`, `<quick_acceleration>`, `<quick_jerk>`); a robot XML without it brakes
+  smooth at its `<exec_limits><stop_acceleration>` (else its acceleration ceiling) and `<exec_limits><jerk>`. PAR6's
+  smooth stop ramps at a quarter of its move jerk (four times longer, gentler to watch); from full speed: J1 1.25 s /
+  113° smooth, 0.34 s / 31° quick (it was 0.31 s / 28° with no ramp). Errors and the
+  E-stop stop the arm at once, as before.
 - Dashboard, Mastering tab: **Motor angle**, for drives with firmware 111. A drive whose stored motor angle is off runs its
   motor weak and rough. The card shows which drives are calibrated and with which value; its Calibrate button measures
   one drive by moving its joint, corrects the value, and asks before the drive saves it. A drive that later holds another value
@@ -150,7 +158,7 @@ What changed in each version of the RCB runtime. The newest version is at the to
   | Jerk, rad/s³ (was) | 32 (28.8) | 40 (9.0) | 60 (10.2) | 200 (46.2) | 150 (46.2) | 450 (18.6) |
 
   RTI streaming has the same top speeds and accelerations (its accelerations were 2-5 times higher, values never
-  tested). A Stop brakes each joint as hard as its moves, J1 at 10 rad/s²: at most about 0.5 s from full speed. A jog
+  tested). A Stop brakes each joint as hard as its moves, J1 at 10 rad/s² (how it ramps: the smooth stops, Added). A jog
   at 100 % runs at these top speeds (J1 at 180 deg/s, was 275). J4's and J5's current limit is 2.5 A (was 2.1). Each
   drive's own speed cap is now 25 % above its joint's top speed (it was at the top speed for J2-J6, so J4 could not run
   its full speed). The joints' loop gains are the ones tuned with the payload. The overspeed warning comes at 1.2 times

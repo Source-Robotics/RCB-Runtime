@@ -62,8 +62,8 @@
             <voltage_limit>20000</voltage_limit>  <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 20000 again; 180 deg/s takes ~9 V. 22000 from 2026-12-05 for the exploration (J1's 309 deg/s run peaked at 86 % of 20 V). 2026-12-02: was 6000. On the arm (no payload): full speed 266 deg/s with 12.7 V at the peak; 6 V capped it at ~150 deg/s --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
             <Velocity_limit>66000</Velocity_limit>  <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 25 % above joint_velocity_limit (180 deg/s = 52 429 ticks/s): room for the position loop to catch up at full speed, and the drive's own last cap (it clips the speed asked for in speed and position mode; no error). Was 132000 (the 12-05 exploration), 88000 (2026-10-09), 80000 --> <!-- (Motor) Velocity limit in ticks/s -->
             <joint_velocity_limit>3.1416</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 180 deg/s, the top speed confirmed with 0.5 kg; EXEC and RTI the same, the jog's 100 %. Was 7.19 (the 12-05 exploration), 4.8 (80k motor ticks/s) -->
-            <joint_acceleration_limit>10.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2: the ceiling of EXEC (moves and Stop), RTI and the jog. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 10 = J1's Stop braking (<exec_limits><stop_acceleration>; its moves 8), confirmed with 0.5 kg. Was 32.0 (a LIBERAL TEST VALUE from 2026-08-06, raised to explore RTI), 9.6 before. -->
-            <joint_jerk_limit>16000.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. **LIBERAL TEST VALUE 2026-08-06 — was 480.0.** Raised from 50x acceleration to 500x. READ THIS: jerk only binds while it is below acceleration_limit/dt, which is 8000.0 rad/s^3 here at 250 Hz — 16000.0 is ABOVE that, so THE JERK LIMIT NO LONGER BINDS AT ALL and acceleration can step to full scale in a single 4 ms tick. That is deliberate: jerk was the sole cause of the RTI tracking lag (0.5-3 deg on smooth streams). It also means jerk limiting is effectively OFF, so gearbox-friendly torque ramping is no longer enforced here. Read by RTI and by EXEC's controlled pause / stop (its braking jerk, RTI.py exec_limits stop_jerk); nothing else in EXEC or JOG reads it. Revert with robots/PAR6.xml.conservative-backup. -->
+            <joint_acceleration_limit>10.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2: the ceiling of EXEC (moves and Stop), RTI and the jog. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 10 = J1's Stop braking (<stop_limits>, until 2026-12-11 <exec_limits><stop_acceleration>; its moves 8), confirmed with 0.5 kg. Was 32.0 (a LIBERAL TEST VALUE from 2026-08-06, raised to explore RTI), 9.6 before. -->
+            <joint_jerk_limit>16000.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. **LIBERAL TEST VALUE 2026-08-06 — was 480.0.** Raised from 50x acceleration to 500x. READ THIS: jerk only binds while it is below acceleration_limit/dt, which is 8000.0 rad/s^3 here at 250 Hz — 16000.0 is ABOVE that, so THE JERK LIMIT NO LONGER BINDS AT ALL and acceleration can step to full scale in a single 4 ms tick. That is deliberate: jerk was the sole cause of the RTI tracking lag (0.5-3 deg on smooth streams). It also means jerk limiting is effectively OFF, so gearbox-friendly torque ramping is no longer enforced here. 2026-12-11 (TODO/smooth_stop_plan.md D5, the user: as recommended): this is an INTERFACE GUARD, as real-time robot interfaces commonly set it (~500 x acceleration): the ceiling RTI streams are checked against and every per-mode jerk is clamped to. It does not make anything smooth: the smoothness is in the jerks below it — <exec_limits><jerk> (moves) and <stop_limits> (how the joint stops: smooth / quick). Read by RTI (its streams, its rate limiter) and as the clamp of those blocks; EXEC's pause / stop no longer brakes at it. Revert with robots/PAR6.xml.conservative-backup. -->
             <torque_rate_limit>364.0</torque_rate_limit> <!-- (Joint) Max rate of change of commanded torque in Nm/s. **LIBERAL TEST VALUE 2026-08-06 — was 36.4.** Raised 10x (11.5x -> 115x peak joint torque). Still far below the electrical ceiling (V/L * kt * gear ~ 3500 Nm/s here), so this remains a motion-smoothness limit rather than a driver limit. RTI-only field. Revert with robots/PAR6.xml.conservative-backup. -->
 
             <!-- ================= PER-MODE MOTION LIMITS =================
@@ -82,20 +82,42 @@
             ============================================================ -->
             <!-- Queued motion (command_executor / trajectory planner, RTI's ExecHandler). The limits confirmed with
                  0.5 kg (2026-12-08 / 12-10, TODO/top_speed_accel_plan.md): velocity, acceleration and jerk (the jerk
-                 binds with profile='ruckig' only); stop_acceleration = how hard a Stop / a Pause brakes the joint
-                 (never softer than its moves: the loader raises it). Until 2026-12-08: acceleration = velocity/0.5s. -->
+                 binds with profile='ruckig' only). How a Stop / a Pause brakes: <stop_limits> below (since 2026-12-11;
+                 an <exec_limits><stop_acceleration> is still read as the smooth stop's acceleration when that block is
+                 missing). Until 2026-12-08: acceleration = velocity/0.5s. -->
             <exec_limits>
                 <velocity>3.1416</velocity> <!-- 2026-12-08, the user: 180 deg/s with 0.5 kg (was 4.8) -->
                 <acceleration>8</acceleration> <!-- 2026-12-08, the user, with 0.5 kg (was 9.6) -->
-                <stop_acceleration>10</stop_acceleration> <!-- rad/s^2: how hard a Stop / a Pause brakes J1 (2026-12-08). With 0.5 kg J1 can
-                     brake ~20: at 32 (its ceiling then) it slid 7 deg past and its drive then swung it without end. From 180 deg/s:
-                     0.31 s, 28 deg. Errors and the E-stop stay instant. -->
                 <jerk>32</jerk> <!-- Jerk in rad/s^3. 2026-12-08, the user, with 0.5 kg (was 28.8 = 3 x the old 9.6).
                      Stated here, never derived in code (it once was RUCKIG_JERK_FACTOR 3.0 x the acceleration in
                      motion/planner_pipeline.py: a limit computed from another limit in consumer code, the pattern
                      CLAUDE.md forbids). Only profile='ruckig' bounds jerk at all — trapezoid and toppra STEP
                      acceleration, quintic/s_curve have a fixed shape. -->
             </exec_limits>
+            <!-- ================= HOW THE JOINT STOPS (2026-12-11, TODO/smooth_stop_plan.md) =================
+                 Every controlled stop brakes with a jerk ramp: EXEC along its planned path (Stop, Pause, IDLE while
+                 moving, a refused batch), RTI / SOFT_RTI each joint to rest. Two kinds:
+                   smooth — the normal stop: stop() / pause() (unless a program asks for quick), IDLE while moving,
+                            RTI's clean stop. The ramp: a QUARTER of the move jerk (the user, judged by eye on the arm
+                            with 0.5 kg: 2026-12-11 the move jerk "too harsh" -> a quarter; 2026-12-12 a sixth tried,
+                            then "lets go with x4"): from top speed J1's braking builds up over ~0.6 s and fades out
+                            over ~0.6 s.
+                   quick  — the shortest distance UNDER CONTROL (not instant): RTI's link lost or a refused command,
+                            stop(kind="quick"). The same acceleration with a ~30 ms ramp.
+                 Clamped to the ceilings above; an acceleration below <exec_limits><acceleration> is raised to it.
+                 From J1's top speed 180 deg/s (by calculation): smooth 1.25 s / 113 deg (0.63 s / 56 deg at the
+                 move jerk), quick 0.34 s / 31 deg (until 2026-12-11 a Stop switched full braking on in one tick:
+                 0.31 s / 28 deg).
+                 Missing fields: smooth_acceleration <- <exec_limits><stop_acceleration> (<- the ceiling), smooth_jerk
+                 <- <exec_limits><jerk>, quick_acceleration <- smooth_acceleration, quick_jerk <- quick_acceleration /
+                 0.030 s. The default kind of stop() / pause(): config/system.xml <stop_kind>. -->
+            <stop_limits>
+                <smooth_acceleration>10</smooth_acceleration> <!-- rad/s^2. 2026-12-08 as <exec_limits><stop_acceleration>: with 0.5 kg J1
+                     can brake ~20: at 32 (its ceiling then) it slid 7 deg past and its drive then swung it without end -->
+                <smooth_jerk>8</smooth_jerk> <!-- rad/s^3: J1's move jerk (32) / 4 (the user, by eye: 2026-12-11 32 "too harsh"; 2026-12-12 / 6 tried, / 4 kept) -->
+                <quick_acceleration>10</quick_acceleration> <!-- rad/s^2 -->
+                <quick_jerk>333</quick_jerk> <!-- rad/s^3: full braking in 30 ms -->
+            </stop_limits>
             <!-- Streamed external control (RTI / SOFT_RTI). 2026-12-10 (the user, stage 4): speed and acceleration =
                  the ceiling (= EXEC's top speed; the acceleration = the Stop's braking, the most the joint is asked
                  for). The jerk stays the liberal ceiling: it shapes RTI's limiter (a lower one lags a smooth stream);
@@ -183,8 +205,13 @@
                 <velocity>1.571</velocity> <!-- 2026-12-08, the user: 90 deg/s with 0.5 kg (was 1.2) --> <!-- 2026-11-19: was 1.5 (K3, see joint_velocity_limit) -->
                 <acceleration>6</acceleration> <!-- 2026-12-08, the user, with 0.5 kg (was 3.0) -->
                 <jerk>40</jerk> <!-- 2026-12-08, the user, with 0.5 kg (was 9.0) --> <!-- Jerk in rad/s^3 — see joint 0. -->
-                <stop_acceleration>6</stop_acceleration> <!-- 2026-12-10 (the user): a Stop / a Pause brakes as hard as J2's moves (see joint 0); not yet tested as a Stop. From 90 deg/s: 0.26 s, 12 deg. Was the ceiling, 10 -->
             </exec_limits>
+            <stop_limits> <!-- How J2 stops: see joint 0. From 90 deg/s (by calculation): smooth 0.79 s / 36 deg, quick 0.29 s / 13 deg -->
+                <smooth_acceleration>6</smooth_acceleration> <!-- 2026-12-10 (the user), as <exec_limits><stop_acceleration>: as hard as J2's moves. Was the ceiling, 10 -->
+                <smooth_jerk>10</smooth_jerk> <!-- J2's move jerk (40) / 4 (the user, see joint 0) -->
+                <quick_acceleration>6</quick_acceleration>
+                <quick_jerk>200</quick_jerk> <!-- full braking in 30 ms -->
+            </stop_limits>
             <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
                 <velocity>1.571</velocity> <!-- 2026-12-10: was 1.2 (2026-11-19: was 1.5, K3) -->
@@ -264,8 +291,13 @@
                 <velocity>1.745</velocity> <!-- 2026-12-08, the user: 100 deg/s with 0.5 kg (was 1.7) -->
                 <acceleration>8</acceleration> <!-- 2026-12-08, the user, with 0.5 kg (was 3.4) -->
                 <jerk>60</jerk> <!-- 2026-12-08, with 0.5 kg (was 10.2) --> <!-- Jerk in rad/s^3 — see joint 0. -->
-                <stop_acceleration>8</stop_acceleration> <!-- 2026-12-10 (the user): a Stop / a Pause brakes as hard as J3's moves (see joint 0); not yet tested as a Stop. From 100 deg/s: 0.22 s, 11 deg. Was the ceiling, 11.3 -->
             </exec_limits>
+            <stop_limits> <!-- How J3 stops: see joint 0. From 100 deg/s (by calculation): smooth 0.68 s / 34 deg, quick 0.25 s / 12.4 deg -->
+                <smooth_acceleration>8</smooth_acceleration> <!-- 2026-12-10 (the user), as <exec_limits><stop_acceleration>: as hard as J3's moves. Was the ceiling, 11.3 -->
+                <smooth_jerk>15</smooth_jerk> <!-- J3's move jerk (60) / 4 -->
+                <quick_acceleration>8</quick_acceleration>
+                <quick_jerk>267</quick_jerk> <!-- full braking in 30 ms -->
+            </stop_limits>
             <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
                 <velocity>1.745</velocity> <!-- 2026-12-10: was 1.7 -->
@@ -346,8 +378,13 @@
                 <velocity>7.7</velocity>
                 <acceleration>20.0</acceleration> <!-- 2026-12-08, the user's choice: was 15.4. With 0.5 kg at J5 -40, up from level: 10 to 30 tested, at 20 the current peaks at 74 % of 2500 mA; at J5 -75 (the most gravity) 15.4 ran out of current (TODO/top_speed_accel_plan.md) -->
                 <jerk>200.0</jerk> <!-- 2026-12-08, the user's choice: was 46.2. 200 and 400 tested with 0.5 kg at 20 rad/s^2 --> <!-- Jerk in rad/s^3 — see joint 0. -->
-                <stop_acceleration>20</stop_acceleration> <!-- 2026-12-10 (the user): a Stop / a Pause brakes as hard as J4's moves (see joint 0); not yet tested as a Stop. From 441 deg/s: 0.39 s, 85 deg. Was the ceiling, 51.3 (never tried with the weight) -->
             </exec_limits>
+            <stop_limits> <!-- How J4 stops: see joint 0. From 441 deg/s (by calculation): smooth 0.78 s / 173 deg, quick 0.41 s / 92 deg -->
+                <smooth_acceleration>20</smooth_acceleration> <!-- 2026-12-10 (the user), as <exec_limits><stop_acceleration>: as hard as J4's moves. Was the ceiling, 51.3 (never tried with the weight) -->
+                <smooth_jerk>50</smooth_jerk> <!-- J4's move jerk (200) / 4 -->
+                <quick_acceleration>20</quick_acceleration>
+                <quick_jerk>667</quick_jerk> <!-- full braking in 30 ms -->
+            </stop_limits>
             <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
                 <velocity>7.7</velocity>
@@ -427,8 +464,13 @@
                 <velocity>7.7</velocity>
                 <acceleration>15.0</acceleration> <!-- 2026-12-08, the user's choice: was 15.4. With 0.5 kg, lifting from J5 17 (the most gravity): 10 and 15 passed (84 / 93 % of the current), 20 ran out of current -->
                 <jerk>150.0</jerk> <!-- 2026-12-08, the user's choice: was 46.2. Tested with 0.5 kg at 15 rad/s^2 --> <!-- Jerk in rad/s^3 — see joint 0. -->
-                <stop_acceleration>15</stop_acceleration> <!-- 2026-12-10 (the user): a Stop / a Pause brakes as hard as J5's moves (see joint 0); not yet tested as a Stop. From 441 deg/s: 0.51 s, 113 deg. Was the ceiling, 51.3 (never tried with the weight) -->
             </exec_limits>
+            <stop_limits> <!-- How J5 stops: see joint 0. From 441 deg/s (by calculation): smooth 0.91 s / 201 deg, quick 0.54 s / 120 deg -->
+                <smooth_acceleration>15</smooth_acceleration> <!-- 2026-12-10 (the user), as <exec_limits><stop_acceleration>: as hard as J5's moves. Was the ceiling, 51.3 (never tried with the weight) -->
+                <smooth_jerk>37.5</smooth_jerk> <!-- J5's move jerk (150) / 4 -->
+                <quick_acceleration>15</quick_acceleration>
+                <quick_jerk>500</quick_jerk> <!-- full braking in 30 ms -->
+            </stop_limits>
             <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
                 <velocity>7.7</velocity>
@@ -512,8 +554,13 @@
                 <velocity>3.927</velocity> <!-- 2026-12-09, the user: 225 deg/s. Was 4.61 (264 deg/s, 2026-12-08, decided with 0.5 kg): the EMPTY arm rings up at 264 in the - direction (8 per motor turn, ~59 Hz; guard stop), clean at 198 / 225 / 243 on the second arm (TODO/top_speed_accel_plan.md). Before 12-08: 3.1 -->
                 <acceleration>45.0</acceleration> <!-- 2026-12-08 (the user, with 0.5 kg): was 6.2 -->
                 <jerk>450.0</jerk> <!-- 2026-12-08 (the user, with 0.5 kg): was 18.6 --> <!-- Jerk in rad/s^3 — see joint 0. -->
-                <stop_acceleration>45</stop_acceleration> <!-- 2026-12-10 (the user): as hard as J6's moves (see joint 0). Tested as a Stop with 0.5 kg (2026-12-08): from 264 deg/s 0.12 deg past, settled in 0.13 s. From 225 deg/s: 0.09 s, 10 deg -->
             </exec_limits>
+            <stop_limits> <!-- How J6 stops: see joint 0. From 225 deg/s (by calculation): smooth 0.37 s / 42 deg, quick 0.12 s / 13 deg -->
+                <smooth_acceleration>45</smooth_acceleration> <!-- 2026-12-10 (the user), as <exec_limits><stop_acceleration>: as hard as J6's moves. Tested as a Stop with 0.5 kg (2026-12-08, no ramp): from 264 deg/s 0.12 deg past, settled in 0.13 s -->
+                <smooth_jerk>112.5</smooth_jerk> <!-- J6's move jerk (450) / 4 -->
+                <quick_acceleration>45</quick_acceleration>
+                <quick_jerk>1500</quick_jerk> <!-- full braking in 30 ms -->
+            </stop_limits>
             <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
                 <velocity>3.927</velocity> <!-- 2026-12-10: was 3.1 -->
