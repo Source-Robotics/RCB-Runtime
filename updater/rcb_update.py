@@ -27,7 +27,8 @@ Saving and restoring a box (2026-12-10, the user: "lets do it"; a new card means
 
   save             one file (.tar.gz) with what belongs to this box and not to the release: every file the release
                    does not have (calibration, programs, measurements; not logs, caches or files over SAVE_MAX_FILE)
-                   and every release file the box changed, with the release's untouched copy next to it.
+                   and every release file the box changed, with the release's untouched copy next to it. Measured
+                   first: refused, with nothing written, if it would leave less than SAVE_KEEP_FREE on the disk.
   restore SAVE     checks a save and shows what putting it back would do. At the next start (at-start) the runtime
                    folder is copied, the save's files are put into the copy (settings merged onto the INSTALLED
                    release's files, as an update does), the folders are swapped and the watcher checks the start, as
@@ -49,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
 import hashlib
 import io
 import json
@@ -91,6 +93,10 @@ HOOK_MARK = "rcb_update.py"   # an autorun.sh with this in it runs the updater's
 SAVE_KIND = "rcb-box-save"
 SAVE_MAX_FILE = 50 << 20      # a box file larger than this is left out of a save, and listed (captures, big measurements)
 SAVE_KEEP = 3                 # saves kept on the box in the store's saves/
+# A save never leaves less than this free on its disk: the running robot writes its logs and captures there. Measured
+# before anything is written (2026-12-12: a save of a development robot, its git checkout full of untracked files,
+# filled its card and stopped with "No space left on device" while the robot ran).
+SAVE_KEEP_FREE = 512 << 20
 RESTORE_MAX_UNPACKED = 4 << 30
 # What a restore may write: the runtime's data folders (project_paths: temp_data/, config/, robots/, grippers/,
 # data_recipe/; blockly/programs.py: programs/). A save holds more (notes, a developer's scripts): listed, not put back.
@@ -635,6 +641,20 @@ def _save_skip(rel: str, size: int) -> str | None:
     return None
 
 
+def _mb(n: int) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB" if n >= 1e6 else f"{max(1, round(n / 1e3))} kB"
+
+
+def _biggest_folders(todo: list, count: int = 8) -> list[tuple[str, int]]:
+    """The folders (two levels deep) that make a save big, largest first."""
+    sizes: dict[str, int] = {}
+    for rel, _, _, size in todo:
+        parts = rel.split("/")[:-1][:2]
+        key = "/".join(parts) + "/" if parts else rel
+        sizes[key] = sizes.get(key, 0) + size
+    return sorted(sizes.items(), key=lambda kv: (-kv[1], kv[0]))[:count]
+
+
 def _not_restored(rel: str, entry: dict, release_files: dict) -> str | None:
     """Why a file of a save is not put back (None: it is)."""
     parts = rel.split("/")
@@ -1036,23 +1056,40 @@ def cmd_save(args, p: Paths, out: Out) -> int:
         saves.mkdir(parents=True, exist_ok=True)
         name = f"rcb-box_{host}_{stamp}.tar.gz"
         tmp = saves / (name + ".part")
-        files, skipped = {}, []
+        files, skipped, todo = {}, [], []
+        # First what goes in, and whether the disk has room for it: nothing is written before that is known.
+        for rel, path in walk_files(p.repo).items():
+            if path.is_symlink():
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            changed = rel in base_files
+            if changed and sha256_file(path) == base_files[rel]:
+                continue                                     # the release's file, untouched
+            why = _save_skip(rel, size)
+            if why:
+                skipped.append((rel, why))
+                continue
+            base_size = (base_root / rel).stat().st_size if changed else 0
+            todo.append((rel, path, changed, size + base_size))
+        need = sum(t[3] for t in todo)                       # before compression: the most the file can take
+        free = shutil.disk_usage(saves).free
+        if need + SAVE_KEEP_FREE > free:
+            biggest = _biggest_folders(todo)
+            raise UpdateError(
+                f"not enough room on this box's disk for the save: its {len(todo)} files are {_mb(need)} before "
+                f"compression, the disk has {_mb(free)} free, and a save always leaves {_mb(SAVE_KEEP_FREE)} for the "
+                f"running robot. Nothing was written. The largest folders in it: "
+                + ", ".join(f"{d} {_mb(n)}" for d, n in biggest)
+                + ". Copy off and delete what this box does not need, then save again.",
+                {"need": need, "free": free, "keep_free": SAVE_KEEP_FREE, "files": len(todo),
+                 "biggest": [[d, n] for d, n in biggest]})
+        out.progress("save", f"{len(todo)} files, {_mb(need)} before compression ({_mb(free)} free on the disk)")
         try:
             with tarfile.open(tmp, "w:gz", compresslevel=6) as tf:
-                for rel, path in walk_files(p.repo).items():
-                    if path.is_symlink():
-                        continue
-                    try:
-                        size = path.stat().st_size
-                    except OSError:
-                        continue
-                    changed = rel in base_files
-                    if changed and sha256_file(path) == base_files[rel]:
-                        continue                             # the release's file, untouched
-                    why = _save_skip(rel, size)
-                    if why:
-                        skipped.append((rel, why))
-                        continue
+                for rel, path, changed, _ in todo:
                     try:
                         data = path.read_bytes()
                     except OSError as e:
@@ -1076,8 +1113,11 @@ def cmd_save(args, p: Paths, out: Out) -> int:
                 text = save_text(meta)
                 _tar_add(tf, "README.txt", text.encode())
                 _tar_add(tf, "save.json", (json.dumps(meta, indent=1, sort_keys=True) + "\n").encode())
-        except BaseException:
+        except BaseException as e:
             tmp.unlink(missing_ok=True)
+            if isinstance(e, OSError) and e.errno == errno.ENOSPC:   # something else filled the disk meanwhile
+                raise UpdateError("the disk filled up while saving: the unfinished save was deleted, the space is "
+                                  "free again. Make room on the box, then save again.", {"no_space": True}) from e
             raise
         target = saves / name
         os.replace(tmp, target)

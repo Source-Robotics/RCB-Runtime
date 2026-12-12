@@ -2,6 +2,7 @@
 """Tests of rcb_update.py on folders made here (Linux: symlinks, openssl).   python3 -m unittest -v test_rcb_update
 (from this folder). No Python environment is built: the store gets a ready-made one for the bundle's requirements."""
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -352,6 +353,38 @@ class WholeCycle(unittest.TestCase):
         self.assertNotIn("updater/rcb_update.py", skipped, "a large release file that is untouched is not listed")
         self.assertEqual([x["uid"] for x in meta["arms"]], ["PAR6-AAAA"])
         self.assertIn("PAR6-AAAA 'grey'", res["data"]["summary"])
+
+        # Not enough room (2026-12-12: a save filled a development robot's card): refused before anything is written,
+        # with the folders that make it big. A disk that fills meanwhile: the unfinished file deleted, a plain message.
+        saves = store_a / "saves"
+        listed = sorted(f.name for f in saves.iterdir())
+
+        def save_a():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = ru.main(["--store", str(store_a), "--json", "save", "--repo", str(a)])
+            return code, json.loads(out.getvalue().strip().splitlines()[-1])
+        old_keep, old_add = ru.SAVE_KEEP_FREE, ru._tar_add
+        self.addCleanup(setattr, ru, "SAVE_KEEP_FREE", old_keep)
+        self.addCleanup(setattr, ru, "_tar_add", old_add)
+        ru.SAVE_KEEP_FREE = 1 << 62
+        code, res = save_a()
+        self.assertEqual(code, 2)
+        self.assertIn("not enough room", res["message"])
+        self.assertIn("Nothing was written", res["message"])
+        self.assertGreater(res["data"]["need"], 0)
+        self.assertIn("temp_data/", [d for d, _ in res["data"]["biggest"]])
+        self.assertEqual(sorted(f.name for f in saves.iterdir()), listed)
+        ru.SAVE_KEEP_FREE = old_keep
+
+        def disk_full(*_args, **_kw):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        ru._tar_add = disk_full
+        code, res = save_a()
+        self.assertEqual((code, res["data"]), (2, {"no_space": True}))
+        self.assertIn("the unfinished save was deleted", res["message"])
+        self.assertEqual(sorted(f.name for f in saves.iterdir()), listed)
+        ru._tar_add = old_add
 
         # Box B: a new card with a NEWER release (the default for joint 1 changed), used a little since.
         bx, store_b = self.tmp / "b" / "Desktop" / "RCB-Runtime", self.tmp / "store-b"
