@@ -7143,7 +7143,9 @@ class RobotClient:
         between commands, the overcurrent error and the speed limit in torque
         and PD modes (these four from drive firmware 111), the d current
         that follows the load (parameter 104, in mA per A of the torque
-        current, 0 to 500, 0 = off; a drive firmware 112 build), Rstint, the
+        current, 0 to 500, 0 = off; a drive firmware 112 build), the speed
+        loop's anti-windup (parameter 105, 0 = off, 1 = on; drive firmware
+        112), Rstint, the
         thermistor, the watchdog fallback, the heartbeat, the sound limit,
         and the anti-cogging, encoder-table and switching-zero switches
         (`get_drive_parameters()` lists their numbers).

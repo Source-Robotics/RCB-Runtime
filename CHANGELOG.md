@@ -30,6 +30,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - Dashboard, Drive parameters tab, and `write_drive_parameter()`: parameter 104 of a firmware 112 build, a d current
   that follows the load (in mA per A of the torque current, 0 to 500, 0 = off), is shown by name and can be written
   into a drive's working memory with the arm disabled. A drive without it ignores the write.
+- Dashboard, Drive parameters tab, and `write_drive_parameter()`: parameter 105 of drive firmware 112, the speed loop's
+  anti-windup (0 = off, 1 = on), is shown by name and can be written the same way. With it on, a joint that a hand
+  pushed off its held position no longer swings past that position when let go.
 - **A joint that keeps swinging is stopped by the robot.** A joint commanded to stand still whose motor pushes at full current
   one way, the other way and back is a new error, `JOINT_SWING` (1210): the robot is disabled and every joint holds at zero
   speed, which ends the swing. A stop harder than a joint can brake, or a knock, can start one, most easily with a heavy
