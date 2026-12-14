@@ -14,15 +14,26 @@ What is shown, per joint (firmware 110, parameter numbers of the joint firmware'
                                the drive holds another; with the delay the estimate adds at 10 Hz of motion
   setpoint and integral        74 the position input filter (Hz), 75 the speed integral's deadband (ticks), 90 the
                                integrators zeroed at every packet (0 / 1) — drive-only, saved in the drive's flash;
-                               the user's decision (2026-12-04): 0 on every drive, flagged otherwise
+                               the user's decision (2026-12-04): 0 on every drive, flagged otherwise; 94 the setpoint's
+                               run-on between commands (ms, firmware 111; RTI sends the robot XML's, flagged when the
+                               drive holds another); 105 the speed loop's anti-windup (0 / 1, firmware 112; the user's
+                               decision 2026-12-13: 1 on every joint, saved in the drive, flagged otherwise)
   current loop                 its bandwidth (Hz) from KPIQ (11) and the motor's R (76) and L (77), as the firmware
                                computes it; 64 the commutation delay compensation (us, the firmware's default 166,
-                               flagged otherwise); 58 the d-axis current (mA, 0: it makes heat, no torque)
+                               flagged otherwise); 58 the d-axis current (mA, 0: it makes heat, no torque); 104 the d
+                               current that follows the load (mA per A, firmware 112; per joint, no reference: J5 200
+                               where its grip is lost); 46 the current-sense zero in use (measured switching or not)
   anti-cogging and encoder     37 the anti-cogging mode (0 off, 1 harmonics, 2 table; velocity and position modes
-                               only in firmware 110), 38 its scale (%), 45 the identified cogging current; 53 the
-                               encoder table in use, 54 its error peak to peak; plus what 79 says is in RAM / saved
-  motor and timing             20 Kt (Nm/A), 78 pole pairs; the control interrupt's time (66-70, us) of the 160 us
-                               loop; 79 decoded
+                               only in firmware 110), 38 its scale (%), 45 the identified cogging current; 95 the
+                               anti-cogging in PD and torque modes too (firmware 111); 53 the encoder table in use,
+                               54 its error peak to peak, 102 a table written by the host (firmware 112: 0 none, 1 in
+                               RAM, 10-13 the last write refused — flagged); plus what 79 says is in RAM / saved
+  the drive's own trips        96 the overcurrent error (mA), 101 the speed limit in torque and PD modes, 103 the
+                               overspeed cut-off (ticks/s and deg/s at the joint; 0 = off) — firmware 111 / 112, drive-
+                               only; 103: the user's decision 2026-12-13, off (0) on every joint, flagged otherwise
+  motor and timing             20 Kt (Nm/A), 78 pole pairs; the code's fast paths (71 reading, 72 PWM, 65 sin/cos);
+                               the control interrupt's time (66-70, us) of the 160 us loop; 79 decoded (every bit the
+                               joint firmware names up to 112, but 16-17: parameter 56's value)
 and the host's own switches that add to the drive's loops (RTI's feedforwards, shared memory rti[]): gravity, inertia,
 Coriolis, friction feedforward, friction compensation in freedrive.
 """
@@ -36,13 +47,16 @@ from utility.loop_analysis import LOOP_S, current_bandwidth
 
 # The drive-only values the user decided (2026-12-04, TODO/loop_tuning_reevaluation_2026-12-02.md): 0 on every drive.
 # 58, the d-axis current: 0 in normal running (a d current makes heat, no torque).
-EXPECTED = {74: 0.0, 75: 0.0, 90: 0.0, 58: 0.0}
+# 105 = 1 and 103 = 0 on every joint: the user's decisions for firmware 112 (2026-12-13,
+# TODO/firmware_112_rollout_plan.md §7), saved in each drive.
+EXPECTED = {74: 0.0, 75: 0.0, 90: 0.0, 58: 0.0, 105: 1.0, 103: 0.0}
 COMM_DELAY_DEFAULT_US = 166.0       # the joint firmware's COMM_DELAY_DEFAULT_US (constants.h, bench 2026-11-08)
 AVERAGE_LOOPS = 20                  # the speed estimate kind 0: the moving average of 20 control loops
 DELAY_AT_HZ = 10.0                  # the motion frequency the estimate's delay is quoted at
 COGGING_MODES = {0: "off", 1: "harmonics", 2: "table"}
 
-# Parameter 79's bits (the joint firmware's FEAT_*), the ones that say what shapes the loops.
+# Parameter 79's bits (the joint firmware's FEAT_*): every one it names up to firmware 112 (the motor driver library
+# 1.24's FEATURES), but 16-17, which hold parameter 56's value, not a switch.
 FEATURE_BITS = (
     (0, "calibrated"),
     (1, "encoder table measured"),
@@ -55,11 +69,25 @@ FEATURE_BITS = (
     (8, "current-sense zero measured switching"),
     (9, "commutation delay compensation"),
     (10, "speed estimate is a PLL"),
+    (11, "fast reading"),
+    (12, "fast PWM"),
+    (13, "fast sin/cos"),
     (14, "input filter on"),
     (15, "integral deadband on"),
+    (18, "setpoint runs on between commands"),
+    (19, "anti-cogging in PD and torque modes"),
     (20, "a calibration is running"),
     (21, "the encoder table is being measured"),
     (22, "the anti-cogging is being identified"),
+    (23, "runs after the calibration pending"),
+    (24, "a sound is playing"),
+    (25, "overcurrent error armed"),
+    (26, "the offset check is running"),
+    (27, "speed limit in torque and PD modes"),
+    (28, "encoder table written by the host"),
+    (29, "speed error threshold set"),
+    (30, "d current follows the load"),
+    (31, "speed loop anti-windup"),
 )
 
 # The host's switches (rti[] keys) that add to what the drives' loops do, with what each adds.
@@ -152,9 +180,21 @@ def _speed_rows(add, got, val, text, joint: int, xml_cfg: dict):
         "the PLL's natural frequency: lower = less noise and more delay (kind 0 ignores it)", flag)
 
 
-def _setpoint_rows(add, got, val, text):
-    """The setpoint and the integral: 74 / 75 / 90, drive-only (saved in the drive)."""
-    g = "Setpoint and integral (drive-only)"
+def _deg_s(xml_cfg: dict, joint: int, ticks_s: float) -> str:
+    """' = N deg/s at the joint' for a motor speed in ticks/s (the robot XML's encoder bits and gear ratio), or ''."""
+    try:
+        bits, ratio = float(xml_cfg["motor_encoder"][joint]), float(xml_cfg["gear_ratio"][joint])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return ""
+    if not (bits > 0.0 and ratio > 0.0):                    # NaN fails too
+        return ""
+    return f" = {ticks_s / 2.0 ** bits * 360.0 / ratio:.0f} deg/s at the joint"
+
+
+def _setpoint_rows(add, got, val, text, joint: int, xml_cfg: dict):
+    """The setpoint and the integral: 74 / 75 / 90, drive-only (saved in the drive); 94, which RTI sends from the
+    robot XML; 105, drive-only (saved in the drive)."""
+    g = "Setpoint and integral"
     for n, name, unit, what in (
             (74, "position input filter (74)", " Hz",
              "smooths the position setpoint between RTI's 4 ms packets (position and PD modes); 0 = off. On J1, "
@@ -166,6 +206,21 @@ def _setpoint_rows(add, got, val, text):
              "0 = off")):
         flag = "" if not got(n) or _same(val(n), EXPECTED[n]) else "not 0, the decided value on every drive"
         add(g, name, text(n, lambda v, u=unit: f"{v:g}{u}"), f"expected {EXPECTED[n]:g}{unit}", what, flag)
+    run_on = _xml(xml_cfg, "setpoint_run_on_ms", joint)
+    flag = ""
+    if got(94) and run_on is not None and not _same(val(94), run_on):
+        flag = "the drive holds another time than the robot XML"
+    add(g, "setpoint run-on (94)", text(94, lambda v: "0 = off" if v == 0 else f"{v:g} ms"),
+        "XML not sent (the drive keeps its own)" if run_on is None else f"XML {run_on:g} ms",
+        "for how long, at most, the position setpoint runs on at the commanded speed between two of RTI's commands, "
+        "so the setpoint is no staircase (its steps were a 250 Hz line in the current); 0 = it stands still "
+        "(firmware 111; in RAM only, RTI sends it at every start and reconnect)", flag)
+    flag = "" if not got(105) or _same(val(105), EXPECTED[105]) else "not 1, the decided value on every joint"
+    add(g, "speed loop anti-windup (105)", text(105, lambda v: {0: "0 off", 1: "1 on"}.get(int(v), f"{v:g}")),
+        "expected 1 on",
+        "the speed integral stops growing while the loop's output sits at the current limit, so a joint pushed off "
+        "its position (or held at the limit) goes less far past it when let go; what the integral gathered before "
+        "the limit stays (firmware 112; saved in the drive)", flag)
 
 
 def _current_rows(add, got, val, text):
@@ -187,6 +242,13 @@ def _current_rows(add, got, val, text):
     flag = "" if not got(58) or _same(val(58), EXPECTED[58]) else "not 0: a d-axis current only heats the motor"
     add(g, "d-axis current (58)", text(58, lambda v: f"{v:g} mA"), "expected 0 mA",
         "a current that makes no torque (field weakening / tests only)", flag)
+    add(g, "d current that follows the load (104)",
+        text(104, lambda v: "0 = off" if v == 0 else f"{v:g} mA per A of the torque current"), "",
+        "a d current that grows with the torque current, so the rotor keeps its grip at speed (J5: 200 where it lost "
+        "it); 0-500, low-passed 5 ms, taken back near the voltage limit (firmware 112; per joint, saved in the drive)")
+    add(g, "current-sense zero in use (46)",
+        text(46, lambda v: {0: "0 the bridge-off zero", 1: "1 the zero measured switching"}.get(int(v), f"{v:g}")), "",
+        "which measured zero the current readings subtract")
 
 
 def _cogging_rows(add, got, val, text):
@@ -201,12 +263,45 @@ def _cogging_rows(add, got, val, text):
     add(g, "anti-cogging scale (38)", text(38, lambda v: f"{v:g} %"), "", "how much of the identified set is applied")
     add(g, "identified cogging current (45)", text(45, lambda v: f"{v / 10:g} mA rms"), "",
         "what the last identification found (0 = none since power-up)")
+    add(g, "anti-cogging in PD and torque modes (95)", text(95, lambda v: {0: "0 off", 1: "1 on"}.get(int(v), f"{v:g}")),
+        "", "1 adds the anti-cogging in PD and torque modes too (firmware 111)")
     measured = (" — a table measured" if "encoder table measured" in feats else " — no table measured") if got(79) \
         else ""
     add(g, "encoder table in use (53)", text(53, lambda v: f"{int(v)}{measured}"), "",
         "1 corrects the encoder with its measured table (less speed-estimate noise)")
     add(g, "encoder error peak to peak (54)", text(54, lambda v: f"{v / 100:g} deg of the shaft"), "",
         "what the measured table corrects")
+    flag = "" if not got(102) or val(102) < 10 else "the last table write was refused"
+    add(g, "encoder table from the host (102)", text(102, _host_table_text), "",
+        "a table the host measured and wrote (the robot's encoder-table tool); taking it switches the anti-cogging "
+        "off (firmware 112; saved by a save)", flag)
+
+
+def _host_table_text(v: float) -> str:
+    """102: 0 none, 1 a host's table in RAM, 10-13 the last write refused (the drive's code)."""
+    if v == 0:
+        return "0 none"
+    if v == 1:
+        return "1 a host's table in RAM"
+    return f"{v:g} the last write refused" if v >= 10 else f"{v:g}"
+
+
+def _trip_rows(add, got, val, text, joint: int, xml_cfg: dict):
+    """The drive's own limits and trips: 96 / 101 / 103 (firmware 111 / 112), drive-only."""
+    g = "The drive's own limits and trips"
+
+    def speed(v):
+        return "0 = off" if v == 0 else f"{v:g} ticks/s{_deg_s(xml_cfg, joint, v)}"
+
+    add(g, "overcurrent error (96)", text(96, lambda v: "0 = off" if v == 0 else f"{v:g} mA"), "",
+        "the drive stops with an error when its current goes over this (firmware 111; in RAM only)")
+    add(g, "speed limit in torque and PD modes (101)", text(101, speed), "",
+        "a speed limit the drive applies in torque and PD modes (firmware 111)")
+    flag = "" if not got(103) or _same(val(103), EXPECTED[103]) else "not 0, off on every joint (decided)"
+    add(g, "overspeed cut-off (103)", text(103, speed), "expected 0 = off",
+        "the drive stops driving with an error when its speed stays above this for 1 ms while it drives (not in "
+        "idle); it then brakes or coasts and does not hold, so never as a test on J2 / J3 (firmware 112; saved by "
+        "a save)", flag)
 
 
 def _motor_rows(add, got, val, text, angle):
@@ -217,6 +312,15 @@ def _motor_rows(add, got, val, text, angle):
     add(g, "motor angle offset (61)", text(61, lambda v: f"{v:g} ({v / 10:.1f} deg electrical)"), angle[0],
         "the angle between the encoder and the motor; wrong = a weak, rough motor. Calibrated in the Mastering tab",
         angle[1])
+    fast = [(71, "reading"), (72, "PWM"), (65, "sin/cos")]
+    if any(got(n) for n, _ in fast):
+        shown = ", ".join(f"{name} {'on' if val(n) else 'off'}" if got(n) else f"{name} {text(n)}" for n, name in fast)
+    else:
+        shown = text(71)
+    add(g, "fast paths (71, 72, 65)", shown, "",
+        "how the drive's code reaches the hardware: 71 the ADC and the encoder's SPI by register, 72 the PWM registers "
+        "written directly (both 1 by default), 65 sin/cos from an integer table (0 by default); on = less interrupt "
+        "time")
     parts = (66, 67, 68, 69, 70)
     if all(got(n) for n in parts):
         us = sum(val(n) for n in parts) / 10.0
@@ -241,9 +345,10 @@ def drive_rows(joint: int, values, states, xml_cfg: dict, slots: int = 256, angl
                      "flag": flag})
 
     _speed_rows(add, got, val, text, joint, xml_cfg)
-    _setpoint_rows(add, got, val, text)
+    _setpoint_rows(add, got, val, text, joint, xml_cfg)
     _current_rows(add, got, val, text)
     _cogging_rows(add, got, val, text)
+    _trip_rows(add, got, val, text, joint, xml_cfg)
     _motor_rows(add, got, val, text, angle)
     return rows
 

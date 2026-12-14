@@ -21,8 +21,8 @@ COLUMNS = [
     {"name": "flag", "label": "", "field": "flag", "align": "left"},
     {"name": "what", "label": "What it does", "field": "what", "align": "left"},
 ]
-GROUPS = ("The speed the loops use", "Setpoint and integral (drive-only)", "Current loop", "Anti-cogging and encoder",
-          "Motor and timing", "Host (RTI's feedforwards)")
+GROUPS = ("The speed the loops use", "Setpoint and integral", "Current loop", "Anti-cogging and encoder",
+          "The drive's own limits and trips", "Motor and timing", "Host (RTI's feedforwards)")
 
 
 def read_age(times, node: int, now: float | None = None) -> str:

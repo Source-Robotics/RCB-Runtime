@@ -41,6 +41,14 @@ What changed in each version of the RCB runtime. The newest version is at the to
   safety monitor publishes these values in five new shared-memory arrays (`rti['safety_value']`, `['safety_limit']`,
   `['safety_peak']`, `['safety_mode']`, `['safety_peak_reset']`). Updating needs a full service restart, not only a
   restart of RTI.
+- Dashboard, PID Config: the card "What else shapes Jn's loops" shows the drive settings of drive firmware 111 and 112
+  as well. New rows: the setpoint run-on (94, red when it differs from the robot XML), the speed loop's anti-windup
+  (105, red when not 1), the d current that follows the load (104), the current-sense zero in use (46), anti-cogging in
+  PD and torque modes (95), the encoder table written by the host (102, red when its last write was refused), and the
+  fast-path switches (71, 72, 65). A new group, "The drive's own limits and trips", shows the overcurrent error (96),
+  the speed limit in torque and PD modes (101) and the overspeed cut-off (103, red when not 0); its speeds are given
+  in ticks/s and in deg/s at the joint. The "in force" row now decodes every status bit up to firmware 112. The group
+  "Setpoint and integral (drive-only)" is now called "Setpoint and integral". Updating needs a dashboard restart.
 - **A joint that keeps swinging is stopped by the robot.** A joint commanded to stand still whose motor pushes at full current
   one way, the other way and back is a new error, `JOINT_SWING` (1210): the robot is disabled and every joint holds at zero
   speed, which ends the swing. A stop harder than a joint can brake, or a knock, can start one, most easily with a heavy
