@@ -49,6 +49,14 @@ What changed in each version of the RCB runtime. The newest version is at the to
   the speed limit in torque and PD modes (101) and the overspeed cut-off (103, red when not 0); its speeds are given
   in ticks/s and in deg/s at the joint. The "in force" row now decodes every status bit up to firmware 112. The group
   "Setpoint and integral (drive-only)" is now called "Setpoint and integral". Updating needs a dashboard restart.
+- Dashboard, Mastering tab, Motor angle card: a **Table…** button per joint (drive firmware 112) measures how far the
+  joint's encoder reads wrong within one motor turn and gives its drive a table that corrects it. With the motion the
+  Calibrate button uses, it takes one to four records (about 2 minutes): when the first shows the table in force is
+  good already (1° electrical rms or less) it stops there; otherwise it tries up to three new tables and keeps the best
+  one, then asks to Save it to the drive or Discard it (which puts back the drive's own table). A new "Encoder table"
+  column shows each joint's result, and the record is kept in `temp_data/encoder_table.json`. The motor angle's record
+  is now placed on the motor's turn about 10 ms earlier, where it belongs; a calibration's result moves by less than
+  0.1°. Updating needs a dashboard restart.
 - **A joint that keeps swinging is stopped by the robot.** A joint commanded to stand still whose motor pushes at full current
   one way, the other way and back is a new error, `JOINT_SWING` (1210): the robot is disabled and every joint holds at zero
   speed, which ends the swing. A stop harder than a joint can brake, or a knock, can start one, most easily with a heavy

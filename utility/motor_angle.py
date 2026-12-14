@@ -61,6 +61,7 @@ TRIGGER_SHARE = 0.9            # the record starts as the motor passes this shar
 LIMIT_MARGIN_DEG = 3.0         # room kept from the soft limits
 STEADY, STEADY_WIDE, SPAN_MAX = 0.05, 0.15, 0.20
 SMOOTH_S = 0.02
+MIN_PER_SLICE = 8              # error_by_angle: samples of each leg a slice of the turn needs (~31 at 25 slices)
 
 GRIPPER_SIGNALS_A, GRIPPER_SIGNALS_B = JOINT_SIGNALS, ("velocity_16", "iq", "position")
 GRIPPER_DIVIDER = 8
@@ -190,26 +191,63 @@ def analyse_joint(legs, r_ohm: float, l_h: float) -> dict:
     -> {"eps" deg electrical, "psi" Wb, "shared_ma"}. ValueError (for the user) when the run is no good."""
     means = []
     for n, g in enumerate(legs):
-        what = "the way out" if n == 0 else "the way back"
-        t, vel = np.asarray(g["t"], dtype=float), np.asarray(g["vel"], dtype=float)
-        sl = _whole_turns(vel, float(np.median(np.diff(t))), what)
-        tr = np.asarray(g["trace"], dtype=float)
-        # the trace's row where the motor passed the trigger's speed (over 5 rows = 20 ms), then by time
-        slope = np.zeros(len(tr))
-        if len(tr) > 5:
-            slope[5:] = (tr[5:, 1] - tr[:-5, 1]) / np.maximum(tr[5:, 2] - tr[:-5, 2], 1e-4)
-        hit = np.flatnonzero(slope * g["motor_sign"] >= TRIGGER_SHARE * REV_S * TICKS)
-        if not len(hit):
-            raise ValueError(f"{what}: RTI's trace does not show the motor reaching its speed")
-        t0 = tr[hit[0], 2]
+        t, vel, sl, tr, t0 = _aligned(g, "the way out" if n == 0 else "the way back")
         sel = (tr[:, 2] >= t0 + t[sl.start]) & (tr[:, 2] <= t0 + t[sl.stop - 1])
-        if not sel.any():
-            raise ValueError(f"{what}: RTI's trace ends before the record")
         means.append({"we": float(np.mean(vel[sl])) / TICKS * 2 * math.pi * POLE_PAIRS,
                       "ud": float(np.mean(np.asarray(g["ud"], dtype=float)[sl])) / 1e3,
                       "uq": float(np.mean(np.asarray(g["uq"], dtype=float)[sl])) / 1e3,
                       "iq": float(np.mean(tr[sel, 0])) / 1e3})
     return _angle_error(means, r_ohm, l_h)
+
+
+def _aligned(g, what) -> tuple:
+    """One leg's record cut to whole turns, and when it started on RTI's trace's clock: (t, vel, the slice, the trace's
+    rows, t0). ValueError (for the user) when the run is no good."""
+    t, vel = np.asarray(g["t"], dtype=float), np.asarray(g["vel"], dtype=float)
+    sl = _whole_turns(vel, float(np.median(np.diff(t))), what)
+    tr = np.asarray(g["trace"], dtype=float)
+    # When the motor passed the trigger's speed on RTI's trace: its position's slope CENTRED on a row (over 4 rows =
+    # 16 ms), the crossing interpolated between two rows. Until 2026-12-13 the slope over the 5 rows BEFORE a row: that
+    # lags ~10 ms, and the day's records (the drive's speed against the trace's position, cross-correlated) put the
+    # record 9-20 ms late on the trace with it, within +-5 ms with this. The offset's mean never noticed (whole turns);
+    # an error per angle does: 12 ms at a motor turn a second blurs harmonic 8 to ~0.8 of itself, 12 to ~0.6.
+    slope = np.full(len(tr), np.nan)
+    if len(tr) > 4:
+        slope[2:-2] = (tr[4:, 1] - tr[:-4, 1]) / np.maximum(tr[4:, 2] - tr[:-4, 2], 1e-4)
+    level, x = TRIGGER_SHARE * REV_S * TICKS, slope * g["motor_sign"]
+    hit = np.flatnonzero(x >= level)
+    if not len(hit):
+        raise ValueError(f"{what}: RTI's trace does not show the motor reaching its speed")
+    i = int(hit[0])                                    # >= 2: the first two slopes are not known
+    t0 = tr[i, 2]
+    if np.isfinite(x[i - 1]) and x[i] > x[i - 1]:
+        t0 = tr[i - 1, 2] + (level - x[i - 1]) / (x[i] - x[i - 1]) * (tr[i, 2] - tr[i - 1, 2])
+    if not ((tr[:, 2] >= t0 + t[sl.start]) & (tr[:, 2] <= t0 + t[sl.stop - 1])).any():
+        raise ValueError(f"{what}: RTI's trace ends before the record")
+    return t, vel, sl, tr, t0
+
+
+def error_by_angle(legs, r_ohm: float, l_h: float, bins: int = 25) -> np.ndarray:
+    """The error per slice of the motor's turn, from the same two legs as analyse_joint: `bins` values in deg
+    electrical, value k from the samples whose motor position (RTI's trace, modulo a turn) was in k / bins ..
+    (k + 1) / bins of the turn; NaN where either leg has fewer than MIN_PER_SLICE samples there. Their mean is the
+    offset's error (analyse_joint's eps); how they vary over the turn is the encoder's own error, which a drive's
+    encoder table corrects (utility/encoder_table.py). ValueError (for the user) when the run is no good."""
+    per = []
+    for n, g in enumerate(legs):
+        t, vel, sl, tr, t0 = _aligned(g, "the way out" if n == 0 else "the way back")
+        at = t0 + t[sl]
+        pos = np.interp(at, tr[:, 2], tr[:, 1])
+        per.append({"slice": np.minimum((((pos / TICKS) % 1.0) * bins).astype(int), bins - 1),
+                    "we": vel[sl] / TICKS * 2 * math.pi * POLE_PAIRS, "ud": np.asarray(g["ud"], dtype=float)[sl] / 1e3,
+                    "uq": np.asarray(g["uq"], dtype=float)[sl] / 1e3, "iq": np.interp(at, tr[:, 2], tr[:, 0]) / 1e3})
+    eps = np.full(bins, np.nan)
+    for k in range(bins):
+        sel = [p["slice"] == k for p in per]
+        if min(int(s.sum()) for s in sel) >= MIN_PER_SLICE:
+            eps[k] = _angle_error([{q: float(np.mean(p[q][s])) for q in ("we", "ud", "uq", "iq")}
+                                   for p, s in zip(per, sel)], r_ohm, l_h)["eps"]
+    return eps
 
 
 # ---- the gripper's measurement -------------------------------------------------------------------------------------------

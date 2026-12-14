@@ -30,10 +30,17 @@ whole buffer, which the drive would send back to back. A write takes about 1 s. 
   rti['encoder_table_meta']  float64 [8]    seq (raised last, when a job ends), state (STATES), the request's number,
                                             node, 1 a write / 0 a read, parameter 102 as read at the end (-1 not read),
                                             parameter 53 (-1 not read), the Unix time it ended
+
+A table measured on the arm (2026-12-13, the Motor angle card's Table… button in gui_motor_angle.py): the error per
+slice of the motor turn (motor_angle.error_by_angle) -> its harmonics (measured) -> added to the table in force
+(of_table, added) -> the entries the drive takes (fitted) -> a second pass (refined) -> the best one kept. Which drive
+got which: the record (load_record / record / state_of, temp_data/encoder_table.json).
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import time
 from collections import deque
 
@@ -136,6 +143,135 @@ def to_degrees(entries, pole_pairs: int = POLE_PAIRS) -> list:
     """The entries as deg electrical."""
     scale = units_per_deg(pole_pairs)
     return [float(v) / scale for v in entries]
+
+
+# ---- a table measured on the arm (the Motor angle card's Table… button, gui_motor_angle.py; 2026-12-13) ----------------
+# The way the six tables of the first arm were made by hand on 2026-12-13 (TODO/firmware_112_rollout_plan.md §5b): a
+# record with the table in force; what it shows added to that table (table 1); a record; what that one still shows
+# added (table 2); a record; where a harmonic GREW from the second record to the third, table 2 with those harmonics back
+# at the start's (table 3) and a record; the best of them kept. The reading shows only ~90 % of an error (the firmware's
+# bench: a 10 deg change read as 9.0), so table 1 falls a little short and table 2 closes most of the rest. A harmonic
+# that did not shrink is NOT dropped after table 1: J6's 8th read 1.65 (no table) -> 2.17 with table 1 -> 1.61 with
+# table 2; J3's grew 0.61 -> 0.81 -> 1.16, and table 3 without it read 0.35 (0.44 deg rms; table 2: 0.84).
+BINS, HARMONICS = 25, 12        # slices of the motor turn a record is cut into; harmonics a table holds (the bench: no
+#                                 more than 12 helped)
+GOOD_RMS_DEG = 1.0              # a record this smooth (deg electrical rms over the turn) needs no new table. The first
+#                                 arm's six saved tables read 0.29-1.46; no table 2.9-8.4; the drive's own table 0.9 on
+#                                 the bench
+GREW_DEG = 0.2                  # a harmonic "grew" by more than this (what a good table leaves reads 0.1-0.4 a harmonic)
+MIN_SCALE = 0.90                # a table is scaled down at most this far to pass the drive's checks (J6 2026-12-13: 0.99)
+KEEP_SHARE = 0.9                # a new table is kept only when its record reads at most this share of the start's (a
+#                                 table no better than the drive's own, to within a record's scatter, is not written)
+
+
+def measured(eps) -> tuple:
+    """The harmonics a record shows: `eps` is the error (deg electrical) per slice of the motor turn, slice k centred at
+    (k + 0.5) / len(eps) of the turn. -> (mean, [(a_k, b_k)] k = 1..HARMONICS). ValueError when a slice is empty."""
+    e = np.asarray(eps, dtype=float)
+    if not np.isfinite(e).all():
+        raise ValueError(f"{int(np.sum(~np.isfinite(e)))} of the {len(e)} slices of the motor turn have no reading: the "
+                         "record does not cover the whole turn")
+    n = len(e)
+    return harmonics_of((np.arange(n) + 0.5) / n, e, count=HARMONICS, slice_turns=1.0 / n)
+
+
+def of_table(entries, pole_pairs: int = POLE_PAIRS) -> tuple:
+    """A table's mean and harmonics: (mean deg electrical, [(a_k, b_k)] k = 1..HARMONICS)."""
+    return harmonics_of(np.arange(ENTRIES) / ENTRIES, to_degrees(entries, pole_pairs), count=HARMONICS)
+
+
+def spread(eps) -> dict:
+    """How far a record's error swings over the turn: {"rms": the standard deviation, "swing": highest minus lowest,
+    "mean": the mean (the electrical offset's part, parameter 61)}, deg electrical."""
+    e = np.asarray(eps, dtype=float)
+    return {"rms": float(np.std(e)), "swing": float(np.max(e) - np.min(e)), "mean": float(np.mean(e))}
+
+
+def added(harmonics, more) -> list:
+    """Two lists of harmonics added, harmonic by harmonic."""
+    return [(a + c, b + d) for (a, b), (c, d) in zip(harmonics, more)]
+
+
+def scaled(harmonics, scale: float) -> list:
+    """Every harmonic times `scale`."""
+    return [(a * scale, b * scale) for a, b in harmonics]
+
+
+def grown(seen_before, seen_after) -> list:
+    """The harmonics (1-based) that a record shows larger than the record before it did, by more than GREW_DEG."""
+    return [k + 1 for k, (a, b) in enumerate(zip(seen_before, seen_after)) if math.hypot(*b) > math.hypot(*a) + GREW_DEG]
+
+
+def put_back(start, table, ks) -> list:
+    """`table` with the harmonics `ks` (1-based) back at the start table's."""
+    return [tuple(s) if k + 1 in ks else tuple(t) for k, (s, t) in enumerate(zip(start, table))]
+
+
+def fitted(harmonics, mean_deg: float = 0.0, pole_pairs: int = POLE_PAIRS) -> tuple:
+    """The entries for `harmonics` plus a mean (deg electrical; the start table's, so that the electrical offset stays
+    where it was), the harmonics scaled down 1 % at a time until the drive takes them. -> (entries, scale), or
+    (None, why) when not even MIN_SCALE passes."""
+    mean = int(round(mean_deg * units_per_deg(pole_pairs)))
+    why = None
+    for pct in range(100, int(round(MIN_SCALE * 100)) - 1, -1):
+        entries = [v + mean for v in from_harmonics(scaled(harmonics, pct / 100.0), pole_pairs)]
+        why = problem(entries, pole_pairs)
+        if why is None:
+            return entries, pct / 100.0
+    return None, why
+
+
+def load_record(path) -> dict:
+    """The record of the tables measured on this arm (temp_data/encoder_table.json, machine-specific), keyed by the
+    drive's board id: {"version": 1, "drives": {board: {"where", "kept", "table", "rms_before", "rms_left",
+    "swing_before", "swing_left", "scale", "records", "saved", "utc"}}}. An empty one when there is none or it cannot
+    be read (never raises)."""
+    try:
+        with open(path) as fh:
+            s = json.load(fh)
+        if not isinstance(s.get("drives"), dict):
+            raise ValueError("no 'drives'")
+        s["drives"] = {b: r for b, r in s["drives"].items() if isinstance(r, dict) and isinstance(r.get("where"), str)
+                       and isinstance(r.get("rms_left"), (int, float))}
+        return s
+    except (OSError, ValueError, AttributeError):
+        return {"version": 1, "drives": {}}
+
+
+def record(path, board: str, entry: dict) -> None:
+    """One drive's table into the record. A file that could not be read is kept beside it (.unreadable)."""
+    from robotics.homing_arms import save_text
+    store = load_record(path)
+    if not store["drives"] and os.path.exists(path):
+        os.replace(path, f"{path}.unreadable")
+    store["drives"][str(board)] = dict(entry)
+    save_text(path, json.dumps(store, indent=1))
+
+
+def state_of(store: dict, where: str, board, firmware, take, use) -> tuple:
+    """One joint's table, from the record and what its drive reports (board id text, firmware, parameters 102 and 53
+    as last read; None = not known): (state, text), state one of "measured", "changed", "not measured",
+    "needs firmware", "unknown"."""
+    if not firmware or not board:
+        return "unknown", "the drive has not answered yet"
+    if int(firmware) < MIN_FIRMWARE:
+        return "needs firmware", f"needs drive firmware {MIN_FIRMWARE} (it has {int(firmware)})"
+    rec = store["drives"].get(str(board))
+    off = use is not None and int(use) != 1
+    host = take is not None and int(take) == TAKE_HOST
+    if rec is not None and rec["where"] == where:
+        left = f"{rec['rms_left']:.1f}° el rms left ({str(rec.get('utc', ''))[:16].replace('T', ' ')})"
+        if rec.get("table", True) and (off or (take is not None and not host)):
+            return "changed", (f"CHANGED: measured with a table, {left}; the drive "
+                               + ("has it switched off (53 = 0)" if off else "holds no host's table now"))
+        return "measured", left
+    if rec is not None:
+        return "not measured", f"not measured here (this drive was measured as {rec['where']})"
+    if take is None or use is None:
+        return "not measured", "not measured here"
+    if off:
+        return "not measured", "not measured here; the table is switched off (53 = 0)"
+    return "not measured", "not measured here; " + ("a host's table in force" if host else "no host's table")
 
 
 def frames(entries) -> list:
@@ -241,7 +377,8 @@ class TableJob:
         m = motors[item[1]]
         what = item[0]
         if what == "put":
-            m._send_buffer_frame(KIND_STAGED, item[2], item[3])     # the library has no call of its own for buffer 5
+            m._send_buffer_frame(KIND_STAGED, item[2], item[3])     # one frame per step (the library's own
+            #   Send_Encoder_Table, from 1.24, sends the whole table at once)
         elif what == "ask":
             m.Send_Buffer_Read(item[2], item[3], item[4])
         elif what == "par":
