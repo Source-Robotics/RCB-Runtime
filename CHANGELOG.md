@@ -197,6 +197,14 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Changed
 
+- **A PAR6's friction model is now one standard for every arm**: the median of three arms measured on drive firmware
+  112 (`api_tests/77` in its thorough mode, each joint at 2-40 deg/s in several poses). At each speed the middle arm's
+  friction counts, so one arm with a stiff joint does not move everyone's value. The gravity-model margin is the
+  largest of the three arms. Robot XML, per joint: `<friction_coulomb_nm>` 0.202 / 0.547 / 0.591 / 0.091 / 0.104 /
+  0.081 Nm, `<friction_viscous_nm_s>` 0.081 / 0.618 / 0.442 / 0.072 / 0.041 / 0.082, J2's `<friction_load_per_nm>`
+  0.029, `<gravity_error_nm>` 0.074 / 0.200 / 0.457 / 0.154 / 0.130 / 0.106 (were one arm's values from 2026-10-17).
+  The model feeds the external-torque estimate (contact and collision detection) and freedrive's friction
+  compensation; the friction feedforward stays off. `robots/PAR6_actuators.json` is regenerated from it.
 - The motor driver library `Spectral_BLDC` is pinned at 1.24 (was 1.22), the version released with drive firmware 112:
   it knows parameters 102-105 and the encoder table written by a computer by name. Nothing else changes, and it needs
   no other package. Update an existing robot with `pip install -r requirements.txt` in its `.venv`.
