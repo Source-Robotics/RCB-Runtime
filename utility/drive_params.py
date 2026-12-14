@@ -2,8 +2,9 @@
 TODO/driver_110_rtb15_plan.md, 110 feature 2).
 
 Firmware 109+ answers a parameter request (CAN command 37 -> reply 38: [number][value i32], or [number] alone for a
-number it does not know). The catalogue here is the installed library's (Spectral_BLDC.PARAMETER_NAMES + the STEPFOC loop
-profile + FIRMWARE_111 + FIRMWARE_112, 100 numbers), grouped for the dashboard, with the robot XML key of the ten values RTI itself sends every drive at
+number it does not know). The catalogue here is the installed library's (Spectral_BLDC.PARAMETER_NAMES without LEFT_OUT
++ the STEPFOC loop profile + FIRMWARE_111 + FIRMWARE_112 under this module's own labels, 100 numbers; the same with
+library 1.22 and 1.24), grouped for the dashboard, with the robot XML key of the ten values RTI itself sends every drive at
 its start and after a reconnect (gains and limits) — shown next to what the drive holds.
 
 ParamRead is RTI's side: a read is started on demand (read_params:<node>, the executor's read_drive_parameters) and runs
@@ -35,8 +36,11 @@ def _library():
     return Spectral.SpectralCAN
 
 
-# Firmware 111's settings that the installed library does not name yet (2026-12-07); a drive on 110 answers "unknown".
-# Its 97-100 (the calibration and the offset check, started over CAN) are left out on purpose: see NEVER_WRITTEN.
+# Firmware 111's settings (2026-12-07); a drive on 110 answers "unknown". Library 1.22 did not name them; 1.24
+# (2026-12-13) does, but the catalogue keeps these labels (the dashboard and the nets read them).
+# Its 97-100 (the calibration and the offset check, started over CAN) are left out on purpose, even where the library
+# names them (1.24): see NEVER_WRITTEN.
+LEFT_OUT = frozenset({97, 98, 99, 100})
 FIRMWARE_111 = {94: "setpoint runs on between commands, ms (0 = off; joints: the robot XML's at every start)",
                 95: "anti-cogging in PD and torque modes (0/1)",
                 96: "overcurrent error mA (0 = off)",
@@ -58,16 +62,14 @@ FIRMWARE_112 = {102: "encoder table from a host (0 none, 1 in RAM, 10-13 the las
 
 
 def catalogue() -> dict:
-    """{number: name} of every parameter the installed library names (+ the STEPFOC loop profile, FIRMWARE_111,
-    FIRMWARE_112)."""
+    """{number: name} of every parameter the installed library names but LEFT_OUT (+ the STEPFOC loop profile), and
+    FIRMWARE_111 / FIRMWARE_112 under this module's labels whether or not the library names them."""
     m = _library()
-    names = dict(getattr(m, "PARAMETER_NAMES", {}))
+    names = {n: label for n, label in dict(getattr(m, "PARAMETER_NAMES", {})).items() if n not in LEFT_OUT}
     for n, label in dict(getattr(m, "PARAM_PROFILE", {})).items():
         names.setdefault(n, f"loop profile: {label} (us)")
-    for n, label in FIRMWARE_111.items():
-        names.setdefault(n, label)
-    for n, label in FIRMWARE_112.items():
-        names.setdefault(n, label)
+    names.update(FIRMWARE_111)
+    names.update(FIRMWARE_112)
     return dict(sorted(names.items()))
 
 

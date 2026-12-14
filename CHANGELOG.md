@@ -173,6 +173,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Changed
 
+- The motor driver library `Spectral_BLDC` is pinned at 1.24 (was 1.22), the version released with drive firmware 112:
+  it knows parameters 102-105 and the encoder table written by a computer by name. Nothing else changes, and it needs
+  no other package. Update an existing robot with `pip install -r requirements.txt` in its `.venv`.
 - **A PAR6's speed and acceleration limits are now measured values.** Each joint has one top speed and one acceleration,
   confirmed with a 0.5 kg payload in the joint's worst pose; queued moves, RTI streaming and jogging all use them (a
   program asks for less with `speed` / `accel`). Queued moves:

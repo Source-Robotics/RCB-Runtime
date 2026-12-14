@@ -966,8 +966,8 @@ def receive_and_process_can_messages(communication, Motor, Motor_data, Gripper_d
             (message, (node, command, error_bit)) contract; option B passes hardware/can_hardware.FastCanReader's
             (2026-10-12)
         buffer_frame (callable): if given, called with (node, the frame's data) for every buffer answer (command 42):
-            the encoder table a host writes is buffer 5, which the library does not decode
-            (utility/encoder_table.py TableJob.on_frame, 2026-12-10)
+            the encoder table a host writes is buffer 5, decoded here whatever the library's version (1.24 decodes
+            it too, into encoder_staged; 1.22 did not) (utility/encoder_table.py TableJob.on_frame, 2026-12-10)
 
     Returns:
         tuple: (Hall_index, received_ids, latest_commands_id)

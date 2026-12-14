@@ -1,6 +1,8 @@
 # RCB Control Runtime Python dependencies
-# Created: 2026-06-29 UTC; last reviewed: 2026-11-27 UTC (+ mcap / zstandard / lz4: the PC recorder's MCAP files,
-#   robotclient/recording — see the last section). 2026-10-06 UTC: pinokin 0.1.6 -> 0.1.8: adds CollisionChecker for
+# Created: 2026-06-29 UTC; last reviewed: 2026-12-13 UTC (the motor driver library 1.22 -> 1.24, released with drive
+#   firmware 112: it only adds the names of parameters 94-105, buffer 5 and the encoder-table helpers; its dependencies
+#   are unchanged). 2026-11-27 UTC: + mcap / zstandard / lz4: the PC recorder's MCAP files,
+#   robotclient/recording — see the last section. 2026-10-06 UTC: pinokin 0.1.6 -> 0.1.8: adds CollisionChecker for
 #   the self-collision tools; nothing in the runtime imports pinokin any more — motion/cartesian_paths.py uses
 #   spatialmath.
 #
@@ -27,9 +29,11 @@
 # Versions are pinned (==) for reproducible installs. Bump deliberately.
 
 # ── Robot core (custom Source Robotics libraries, on PyPI) ───────────────────
-Spectral_BLDC==1.22                              # Spectral BLDC motor driver (CAN). 1.21+ reports the gripper's
+Spectral_BLDC==1.24                              # Spectral BLDC motor driver (CAN). 1.21+ reports the gripper's
                                                  # object codes as the firmware sends them (1.20 swapped 1 and 2):
-                                                 # 1 = object while closing, 2 = while opening (2026-11-15)
+                                                 # 1 = object while closing, 2 = while opening (2026-11-15).
+                                                 # 1.24 (2026-12-13): drive firmware 112's parameters 102-105 and
+                                                 # the host encoder table (buffer 5) by name
 SourceRoboticsToolbox==1.3                       # Source Robotics Toolbox
 
 # ── Robotics / kinematics / dynamics ─────────────────────────────────────────
