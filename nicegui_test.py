@@ -950,6 +950,7 @@ with ui.tabs().classes("w-full") as tabs:
     tab_io      = ui.tab('I/O',            icon='device_hub')
     tab_sysinfo = ui.tab('System Info',    icon='computer')
     tab_errors  = ui.tab('Errors',         icon='error')
+    tab_safety  = ui.tab('Safety',         icon='health_and_safety')  # checks + live margins (gui_safety_tab.py)
     tab_activity = ui.tab('Activity Log',  icon='history')
     tab_logs    = ui.tab('Logs',           icon='article')     # the log files + support bundle (gui_logs_tab.py)
     tab_incidents = ui.tab('Recordings',   icon='video_library')  # captures + incident dumps (gui_incidents_tab.py)
@@ -2190,6 +2191,16 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
         except Exception:
             logger.exception("Walls tab unavailable")
             ui.label("Walls tab unavailable — see logs/gui.log").classes("text-negative")
+
+    # ─── Safety (2026-12-13: every check's reaction, switchable ones switched; per joint now / peak / limit) ───
+    with ui.tab_panel(tab_safety):
+        try:
+            from gui_safety_tab import add_safety_tab
+            add_safety_tab(shared_data, exec_fn=_exec, is_visible=lambda: _active_tab_name(tabs.value) == 'Safety',
+                           fmt_time=display_time.fmt_precise)
+        except Exception:
+            logger.exception("Safety tab unavailable")
+            ui.label("Safety tab unavailable — see logs/gui.log").classes("text-negative")
 
     # ─── J5 test (TEMPORARY, 2026-12-10: 104 / 58 / the hold / three safety checks + a live push count) ───
     with ui.tab_panel(tab_j5_test):

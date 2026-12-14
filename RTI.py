@@ -1674,6 +1674,10 @@ def main():
         acc_ceiling=cfg['joint_acceleration_limit'], cmd_valid=shared_data.rti['command_valid'],
         # a joint swinging at full current (2026-12-08): against the current limit its drive holds now
         i_limit=shared_data.motor_config['cfg_Ilim'][:joint_num],
+        # the dashboard's Safety tab (2026-12-13, utility/safety_publish.py): what each check compares, acts at, peaked at
+        publish={"value": shared_data.rti['safety_value'], "limit": shared_data.rti['safety_limit'],
+                 "peak": shared_data.rti['safety_peak'], "mode": shared_data.rti['safety_mode'],
+                 "reset": shared_data.rti['safety_peak_reset']},
     )
     sound.on_q_tune = safety_monitor.mute_hold_osc     # a q tune is no buzzing joint (review C19, 2026-11-22)
     # The supervisor's hang check (review I4, 2026-11-22; supervisor/hang_check.py): rti['process_hung'] [0] how many,

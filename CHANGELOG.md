@@ -33,6 +33,14 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - Dashboard, Drive parameters tab, and `write_drive_parameter()`: parameter 105 of drive firmware 112, the speed loop's
   anti-windup (0 = off, 1 = on), is shown by name and can be written the same way. With it on, a joint that a hand
   pushed off its held position no longer swings past that position when let go.
+- Dashboard, a Safety tab. It lists every safety check with its reaction now (stop, warn or off). OVERSPEED,
+  OUT_OF_RANGE, JOINT_SWING and COLLISION can be switched there until RTI restarts. For each joint it shows the value
+  each check compares, its peak and the limit at which the check acts: speed, tracking error, external torque, the hold
+  current's ripple, swing reversals and the command check. It also lists the latest safety lines from RTI.log, and,
+  greyed out as text only, six stop checks that the robot does not have yet but that the limit tests used. RTI's
+  safety monitor publishes these values in five new shared-memory arrays (`rti['safety_value']`, `['safety_limit']`,
+  `['safety_peak']`, `['safety_mode']`, `['safety_peak_reset']`). Updating needs a full service restart, not only a
+  restart of RTI.
 - **A joint that keeps swinging is stopped by the robot.** A joint commanded to stand still whose motor pushes at full current
   one way, the other way and back is a new error, `JOINT_SWING` (1210): the robot is disabled and every joint holds at zero
   speed, which ends the swing. A stop harder than a joint can brake, or a knock, can start one, most easily with a heavy

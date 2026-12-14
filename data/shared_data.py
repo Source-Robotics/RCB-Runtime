@@ -19,6 +19,8 @@ import json
 import argparse
 import os
 
+from utility import safety_publish as _safety_publish   # the Safety tab's layout (imports nothing of the runtime)
+
 # Test namespace (2026-10-02, TODO/refactor_plan.md Phase 0.2). Segment names are fixed, so any process that calls
 # setup() on the robot attaches to RTI's LIVE memory — including an offline test net, which then reads or WRITES
 # the running robot's state (test_kt_source.py wrote motor_Kt_source[:] = 9). With RCB_SHM_PREFIX set, every
@@ -909,7 +911,15 @@ def setup(joints: int = 6, force_reinit: bool = False):
                         # the arm joints' drive board ids (parameter 86) RTI STARTED with, 0 = none read (2026-11-28,
                         # utility/runtime_restart.py): the dashboard compares them with motor['motor_board_id'] (the
                         # drives connected now) and asks for a restart when another arm is plugged in
-                        ("start_board_id", joint_num)]:
+                        ("start_board_id", joint_num),
+                        # the dashboard's Safety tab (utility/safety_publish.py, 2026-12-13): per check row and joint
+                        # [row * joints + j] the value the safety monitor compares this tick (NaN = not judged), the
+                        # value it acts at, the largest since the last reset; every check's mode (0 off, 1 warn,
+                        # 2 stop); the reset counter the dashboard adds 1 to
+                        ("safety_value", len(_safety_publish.ROWS) * joint_num),
+                        ("safety_limit", len(_safety_publish.ROWS) * joint_num),
+                        ("safety_peak", len(_safety_publish.ROWS) * joint_num),
+                        ("safety_mode", len(_safety_publish.MODES)), ("safety_peak_reset", 1)]:
         shm, arr = _attach_or_create(name, np.float64, count)
         rti_shms[name] = shm
         rti[name] = arr

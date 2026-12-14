@@ -159,6 +159,7 @@ import math
 
 import numpy as np
 
+from utility import safety_publish as sp
 from utility.state_machine import RobotMode
 from utility.zones import ZONE_VIOLATION, ZONE_WARNING, penetration_at, robot_spheres, sphere_centres, zone_key
 
@@ -245,9 +246,10 @@ class SafetyMonitor:
                  tcp_pose=None, zones=(), tool_spheres=(), haptic=None, joint_walls=None,
                  i_meas=None, v_cmd=None, hold_osc_ma=None, sc=None, sc_policy=None,
                  t_ext=None, contact_nm=None, collision_nm=None, ext_observer=None,
-                 acc_ceiling=None, cmd_valid=None, i_limit=None):
+                 acc_ceiling=None, cmd_valid=None, i_limit=None, publish=None):
         n = int(joint_num)
         self.n = n
+        self._pub = False                                  # publish= (the Safety tab) is set up at the end
         # Fixed VIEWS of the live shared-memory arrays: reading them allocates nothing.
         self._q = q_meas
         self._qc = q_cmd
@@ -489,6 +491,54 @@ class SafetyMonitor:
         self.set_zones(zones, tool_spheres, log=False, haptic=haptic)
         self.set_joint_walls(joint_walls, log=False)
         self._warn_config()
+        # The dashboard's Safety tab (2026-12-13, utility/safety_publish.py): publish = {"value", "limit", "peak": the
+        # rti arrays of len(sp.ROWS) * joints, "mode": len(sp.MODES), "reset": [1]}; None = nothing published (a test's
+        # own monitor). Fixed (row, joint) views, made once; each check copies the value it compares into its row.
+        if publish is not None:
+            k = len(sp.ROWS)
+            v, lim, pk = (np.asarray(publish[name])[:k * n].reshape(k, n) for name in ("value", "limit", "peak"))
+            self._pv, self._pk, self._pm, self._p_rst = v, pk, np.asarray(publish["mode"]), np.asarray(publish["reset"])
+            row = sp.ROWS.index
+            self._pv_spd, self._pv_trk = v[row("overspeed")], v[row("tracking")]
+            self._pv_cn, self._pv_co = v[row("contact")], v[row("collision")]
+            self._pv_ho, self._pv_sw, self._pv_cc = v[row("hold_oscillation")], v[row("joint_swing")], v[row("command_check")]
+            lim[row("overspeed")] = self._v_trip
+            lim[row("tracking")] = self._trk
+            lim[row("contact")] = self._cn_thr
+            lim[row("collision")] = self._co_thr
+            lim[row("hold_oscillation")] = self._ho_thr
+            lim[row("joint_swing")] = float(SWING_REVERSALS)
+            lim[row("command_check")] = 1.0
+            v.fill(np.nan)
+            pk.fill(np.nan)
+            self._p_seq = np.array(self._p_rst[:1], dtype=np.float64)   # the reset counter last seen
+            self._p_new = np.zeros(1, dtype=bool)
+            self._pub = True
+            self._publish_modes()
+
+    def _publish_modes(self):
+        """Every check's reaction in force -> rti['safety_mode'] (sp.MODES' order; 0 off, 1 warn, 2 stop). Cold: at the
+        start and whenever a check is switched or the zones change."""
+        if not self._pub:
+            return
+        on = self.enabled
+        now = {
+            "overspeed": self.speed_mode,
+            "overspeed_freedrive": self.speed_mode_passive,
+            "joint_limit": self.check_modes()["joint_limit"],
+            "endstop": "stop" if self.check_endstop else "off",
+            "joint_swing": self.swing_mode,
+            "tracking": self.tracking_mode if self.check_tracking else "off",
+            "contact": "warn" if self.check_collision else "off",          # a contact is always a warning
+            "collision": self.collision_mode if self.check_collision else "off",
+            "hold_oscillation": self.hold_osc_mode if self.check_hold_osc else "off",
+            "command_check": self.command_mode,
+            "tcp_speed": self.tcp_mode if self.check_tcp else "off",
+            "self_collision": self.sc_mode if self.check_self_collision else "off",
+            "zones": "stop" if self.check_zones else "off",
+        }
+        for i, key in enumerate(sp.MODES):
+            self._pm[i] = sp.MODE_CODES[now[key] if on else "off"]
 
     def set_zones(self, zones, tool_spheres, log=True, haptic=None):
         """Install the active cell's zones (startup, and RTI's reload_zones command). Cold path: builds
@@ -524,6 +574,7 @@ class SafetyMonitor:
         for k in [k for k in self.warnings if k.startswith("Z_")]:
             self.warnings.discard(k)                     # the soft-limit warnings stay
         self.check_zones = self._zones_on and nz > 0
+        self._publish_modes()
         if log:
             logger.info(f"zones reloaded: {nz} enabled, {len(self._spheres)} robot sphere(s), "
                          f"zone checks {'ON' if self.check_zones else 'OFF'}")
@@ -690,7 +741,15 @@ class SafetyMonitor:
         np.equal(self._homing, 2.0, out=self._bh)
         if mode in EXEMPT_MODES or not self._bh.all():
             self._disarm()
+            if self._pub:
+                self._pv.fill(np.nan)                        # nothing judged
             return _NONE
+        if self._pub:                                        # the Safety tab: every row "not judged" until its check runs
+            np.not_equal(self._p_rst, self._p_seq, out=self._p_new)
+            if self._p_new[0]:                               # the dashboard's "Reset peaks"
+                np.copyto(self._p_seq, self._p_rst)
+                self._pk.fill(np.nan)
+            self._pv.fill(np.nan)
         fired = None
         q = self._q
 
@@ -732,6 +791,8 @@ class SafetyMonitor:
                                    "position", self._end_in_lo, self._end_in_hi, "endstops", tol=self.end_tol)
         if self.check_speed:
             np.abs(self._v, out=self._f1)
+            if self._pub:
+                np.copyto(self._pv_spd, self._f1)
             hit = self._band(self._f1, -np.inf, self._v_trip, 0.0, self._v_ceiling,
                              self._c_spd, self._a_spd, self._n_spd)
             # the reaction by mode (2026-12-01): the band itself runs in every mode, so an excursion that began in one
@@ -752,6 +813,8 @@ class SafetyMonitor:
             if mode in TRACKING_MODES:
                 np.subtract(self._qc, q, out=self._f1)
                 np.abs(self._f1, out=self._f1)
+                if self._pub:
+                    np.copyto(self._pv_trk, self._f1)
                 hit = self._band(self._f1, -np.inf, self._trk, 0.0, self._trk_rearm,
                                  self._c_trk, self._a_trk, self._n_trk)
                 if hit is not None and self.tracking_mode == "warn":
@@ -775,6 +838,8 @@ class SafetyMonitor:
         if self.check_swing:
             if mode in COMMAND_MODES:
                 fired = self._swing_step(fired)
+                if self._pub:
+                    np.copyto(self._pv_sw, self._sw_rev)
             elif self._sw_counting:
                 self._swing_idle()
         if self.check_self_collision:
@@ -821,6 +886,8 @@ class SafetyMonitor:
                     self._pk_tcp = 0.0
         if self.check_zones:
             fired = self._step_zones(fired, mode in PASSIVE_MODES)
+        if self._pub:
+            np.fmax(self._pk, self._pv, out=self._pk)       # the peaks (NaN = not judged is skipped)
         return tuple(fired) if fired else _NONE
 
     def _command_step(self, fired):
@@ -891,6 +958,8 @@ class SafetyMonitor:
         else:
             self._cc_ra.fill(0.0)
             self._cc_vhave = 0
+        if self._pub:
+            np.copyto(self._pv_cc, r)
         np.greater(r, 1.0, out=self._cc_hit)                # beyond ...
         np.logical_and(self._cc_hit, self._a_cc, out=self._b5)
         if self._b5.any():                                  # ... and armed: fire
@@ -982,6 +1051,8 @@ class SafetyMonitor:
             over[j] = False
             hp[j] = 0.0                                      # the filter starts afresh once the tune is over
             ms[j] = 0.0
+        if self._pub:
+            np.sqrt(ms, out=self._pv_ho)                     # the ripple's rms, mA
         if not over.any() and not self._ho_any:              # the common tick: every joint quiet, nothing live
             if self._ho_counting:
                 self._ho_c.fill(0)
@@ -1188,6 +1259,7 @@ class SafetyMonitor:
         if self._cl_any:
             self._collision_clear_all("the check was switched")
         self._collision_reset()
+        self._publish_modes()
         return self.collision_mode if self._cl_possible else "off"
 
     def set_check_mode(self, check, mode):
@@ -1197,6 +1269,12 @@ class SafetyMonitor:
         the check on when system.xml has it off); joint_swing = JOINT_SWING. Cold. Returns the mode now in force:
         "off" for joint_swing when this monitor cannot see a swing (no current limits); None for a check or a mode it
         does not know (nothing changes)."""
+        result = self._set_check_mode(check, mode)
+        if result is not None:
+            self._publish_modes()
+        return result
+
+    def _set_check_mode(self, check, mode):
         if check not in SWITCHABLE_CHECKS or mode not in ("warn", "stop"):
             return None
         if check == "overspeed":
@@ -1281,6 +1359,9 @@ class SafetyMonitor:
                 self._cl_counting = False
             return fired
         np.abs(d, out=d)                                    # d = |estimate - baseline|
+        if self._pub:
+            np.copyto(self._pv_cn, d)
+            np.copyto(self._pv_co, d)
         np.greater(d, self._cl_lo, out=b)
         if not b.any() and not self._cl_any:                # the common tick: every joint under both thresholds
             if self._cl_counting:
