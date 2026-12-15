@@ -10,6 +10,11 @@
   J<n>:GAINS_MISMATCH_WARNING, with both values in the log. A check only — the tick-50 / 150 / 300 re-send block stays
   exactly as it is; a joint found coasting is sent brake again, one without its speed estimate or current gains is
   sent those again, one without its setpoint run-on time is sent that again (RTI).
+- Kept settings (2026-12-15): what a drive keeps in its own flash and RTI never sends: 105, the speed loop's
+  anti-windup, 104, the d current that follows the load, and 102, an encoder table in force (drive firmware 112). The
+  robot XML says what it expects per joint (<drive_anti_windup>, <drive_load_d_current>, <drive_encoder_table>; none =
+  not checked). A new or replaced drive starts without them: J<n>:DRIVE_SETTING_WARNING, the log names each value. A
+  check only: nothing is written to a drive.
 - Product: the identity reply's product (1 STEPFOC, 2 Spectral Micro) against the robot / gripper XML's <driver_type>.
   A drive that is not the product the XML describes runs other gains in other units: J<n>:DRIVE_PRODUCT_MISMATCH, a
   hard error re-raised every tick — the arm cannot be enabled until the drive or the XML is fixed and RTI restarts.
@@ -52,6 +57,13 @@ SINCE_FIRMWARE_111 = frozenset({SETPOINT_RUN_ON})
 # approach and the stall, RTI's back after each joint, sent with RTI's own velocity limit). A gripper's firmware
 # calibration pushes with a limit of its own and leaves 16 alone (drive firmware 110, Calibrate_gripper).
 CURRENT_LIMIT = 16
+
+
+# The settings a drive keeps itself (firmware 112): {parameter: (the robot XML's config key, its name in the log)}
+ENCODER_TABLE = 102
+KEPT = {105: ("motor_drive_anti_windup", "speed loop anti-windup"),
+        104: ("motor_drive_load_d_current", "d current with the load"),
+        ENCODER_TABLE: ("motor_drive_encoder_table", "encoder table")}
 
 
 def held_voltage_limit(sent_mv: float) -> float:
@@ -109,6 +121,26 @@ def gains_mismatches(sent: dict, held: dict) -> list:
         if not math.isclose(float(h), s, rel_tol=1e-5, abs_tol=1e-9):
             out.append((num, s, float(h)))
     return out
+
+
+def kept_values(cfg: dict, joint: int) -> dict:
+    """{parameter number: the value} the robot XML expects this joint's drive to keep itself (KEPT). Not in it: a
+    value the XML does not give, and an encoder table it does not ask for (0) — a drive that has one is fine."""
+    out = {}
+    for n, (key, _name) in KEPT.items():
+        values = cfg.get(key)
+        v = float(values[joint]) if values is not None else float("nan")
+        if math.isfinite(v) and not (n == ENCODER_TABLE and v == 0):
+            out[n] = v
+    return out
+
+
+def kept_mismatches(kept: dict, held: dict) -> list:
+    """What this drive holds otherwise, in words, one text per setting; a value not read (not in `held`) is not
+    judged. The encoder table counts only as 1, a table in force (0 none, 10-13 the last write was refused)."""
+    return [(f"no encoder table in force (reads {held[n]:g})" if n == ENCODER_TABLE else
+             f"{KEPT[n][1]} {held[n]:g} (expected {v:g})")
+            for n, v in kept.items() if n in held and float(held[n]) != v]
 
 
 def product_mismatch(driver_type, product_id) -> str | None:

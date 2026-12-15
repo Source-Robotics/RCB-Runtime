@@ -374,6 +374,20 @@ def _setpoint_run_on_ms(values: Iterable[float | None]) -> list[float]:
     return out
 
 
+def _drive_kept(values: Iterable[float | None], tag: str, highest: int) -> list[float]:
+    """A setting each joint's drive keeps in its own flash (2026-12-15): what the robot XML expects to find there.
+    RTI never sends it, it compares it with the start-up read (utility/drive_checks.kept_values). A whole number
+    0-`highest`; missing -> NaN: not checked; anything else -> NaN with a warning."""
+    out = []
+    for i, v in enumerate(values):
+        v = float(v) if v is not None else float("nan")
+        if math.isfinite(v) and not (v == int(v) and 0 <= v <= highest):
+            logger.warning("robot XML joint %d <%s> = %s is not a whole number 0-%d — not checked", i, tag, v, highest)
+            v = float("nan")
+        out.append(v if math.isfinite(v) else float("nan"))
+    return out
+
+
 def _hold_osc_ma(values: Iterable[float | None]) -> list[float]:
     """<hold_oscillation_ma> per joint: missing -> HOLD_OSC_DEFAULT_MA (a robot XML from before the check still gets
     it), 0 -> that joint unchecked, outside [0, 5000] -> the default with a warning."""
@@ -729,6 +743,13 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
         'motor_speed_estimate_kind': _speed_estimate_kind(get_all_values(joints, 'speed_estimate_kind')),
         # How long the drive's setpoint runs on between commands, ms (parameter 94; 2026-12-10); NaN = not sent
         'motor_setpoint_run_on_ms': _setpoint_run_on_ms(get_all_values(joints, 'setpoint_run_on_ms')),
+        # What each joint's drive keeps itself (parameters 105, 104, 102; firmware 112; 2026-12-15): checked at RTI's
+        # start, never sent; NaN = not checked
+        'motor_drive_anti_windup': _drive_kept(get_all_values(joints, 'drive_anti_windup'), 'drive_anti_windup', 1),
+        'motor_drive_load_d_current': _drive_kept(get_all_values(joints, 'drive_load_d_current'),
+                                                  'drive_load_d_current', 500),
+        'motor_drive_encoder_table': _drive_kept(get_all_values(joints, 'drive_encoder_table'),
+                                                 'drive_encoder_table', 1),
         'motor_encoder':          get_all_values(joints, 'encoder'),
         'joint_limit_negative':             get_all_values(joints, 'joint_limit_negative'),
         'joint_limit_positive':             get_all_values(joints, 'joint_limit_positive'),

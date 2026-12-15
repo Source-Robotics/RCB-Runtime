@@ -1008,12 +1008,12 @@ def main():
     def _drive_checks_at_start():
         """The start's drive checks (utility/drive_checks.py, 2026-11-17, user): each drive holds the gains and limits
         RTI sent (from the start-up read; when a homing ran meanwhile, all but the current limit — the homing sets its
-        own; 2026-12-12, before: none), and each is the product its XML's <driver_type> declares. Once, at
-        DRIVE_CHECKS_TICK. A gains mismatch is a warning; a product mismatch a hard error re-raised every tick (the arm
-        cannot be enabled)."""
-        from utility.drive_checks import (BRAKE, BRAKE_ON_IDLE, GAIN_NAMES, SETPOINT_RUN_ON, SPEED_AND_CURRENT,
-                                          gains_mismatches, product_mismatch, sent_values,
-                                          without_homing_limit, without_missing_in_firmware)
+        own; 2026-12-12, before: none), keeps the settings the robot XML expects in its own flash (2026-12-15), and
+        is the product its XML's <driver_type> declares. Once, at DRIVE_CHECKS_TICK. A gains or settings mismatch is a
+        warning; a product mismatch a hard error re-raised every tick (the arm cannot be enabled)."""
+        from utility.drive_checks import (BRAKE, BRAKE_ON_IDLE, GAIN_NAMES, KEPT, SETPOINT_RUN_ON, SPEED_AND_CURRENT,
+                                          gains_mismatches, kept_mismatches, kept_values, product_mismatch,
+                                          sent_values, without_homing_limit, without_missing_in_firmware)
         from utility.drive_params import READ, SLOTS, UNKNOWN
         vals, states = shared_data.rti["drive_params"], shared_data.rti["drive_params_state"]
         nodes = [(f"J{j + 1}", j, sent_values(motor_KPP[j], motor_KPV[j], motor_KIV[j], motor_KPIQ[j], motor_KIIQ[j],
@@ -1036,6 +1036,7 @@ def main():
         # summary said it "holds what RTI sent" — now named as not checked
         unread, unnamed = [], []
         older = []                       # the drives whose firmware has no parameter 94 (before 111): not judged on it
+        unkept = []                      # (2026-12-15) settings a drive keeps itself that it did not tell: not judged
         for label, node, sent, driver_type in nodes:
             if read_done:
                 if homing_ran:                   # Home pressed in the first 12 s: the current limit may be the homing's
@@ -1061,6 +1062,15 @@ def main():
                     if node < joint_num and any(n == SETPOINT_RUN_ON for n, _v, _h in bad):
                         _queue_setpoint_run_on((node,))                    # parameter 94: its drive powered up late
                         log_startup.warning("%s: the setpoint run-on time sent again", label)
+                # What the drive keeps in its own flash (firmware 112; 2026-12-15): compared, never written
+                kept = kept_values(cfg, node) if node < joint_num else {}
+                held = {n: float(vals[node * SLOTS + n]) for n in kept if int(states[node * SLOTS + n]) == READ}
+                unkept.extend(f"{label} {KEPT[n][1]}" for n in kept if n not in held)
+                bad = kept_mismatches(kept, held)
+                if bad:
+                    found.append(f"{label}:DRIVE_SETTING_WARNING")
+                    log_startup.warning("%s: its drive does not keep what the robot XML expects: %s — a new or replaced "
+                                        "drive? Set it and save it to the drive", label, "; ".join(bad))
             at = node * SLOTS + motor_angle.OFFSET               # its motor angle (2026-12-07, utility/motor_angle.py)
             moved = motor_angle.changed_at_start(_motor_angles, "gripper" if label == "GRIPPER" else label, _boards[node],
                                                  int(vals[at]) if read_done and int(states[at]) == READ else None)
@@ -1079,6 +1089,9 @@ def main():
         if unread:
             log_startup.warning("not checked, the drive did not answer the start-up read of what RTI sent it: %s",
                                 ", ".join(unread))
+        if unkept:
+            log_startup.info("not checked, the drive gave no answer or its firmware is older than 112: %s",
+                             ", ".join(unkept))
         if unnamed:
             log_startup.warning("product not checked, the drive sent no identity reply: %s", ", ".join(unnamed))
         if older:

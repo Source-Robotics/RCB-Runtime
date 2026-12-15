@@ -16,18 +16,19 @@ What is shown, per joint (firmware 110, parameter numbers of the joint firmware'
                                integrators zeroed at every packet (0 / 1) — drive-only, saved in the drive's flash;
                                the user's decision (2026-12-04): 0 on every drive, flagged otherwise; 94 the setpoint's
                                run-on between commands (ms, firmware 111; RTI sends the robot XML's, flagged when the
-                               drive holds another); 105 the speed loop's anti-windup (0 / 1, firmware 112; the user's
-                               decision 2026-12-13: 1 on every joint, saved in the drive, flagged otherwise)
+                               drive holds another); 105 the speed loop's anti-windup (0 / 1, firmware 112; saved in the
+                               drive, flagged when not the robot XML's <drive_anti_windup>)
   current loop                 its bandwidth (Hz) from KPIQ (11) and the motor's R (76) and L (77), as the firmware
                                computes it; 64 the commutation delay compensation (us, the firmware's default 166,
                                flagged otherwise); 58 the d-axis current (mA, 0: it makes heat, no torque); 104 the d
-                               current that follows the load (mA per A, firmware 112; per joint, no reference: J5 200
-                               where its grip is lost); 46 the current-sense zero in use (measured switching or not)
+                               current that follows the load (mA per A, firmware 112; saved in the drive, flagged when
+                               not the robot XML's <drive_load_d_current>: J5 200, where its grip is lost); 46 the current-sense zero in use (measured switching or not)
   anti-cogging and encoder     37 the anti-cogging mode (0 off, 1 harmonics, 2 table; velocity and position modes
                                only in firmware 110), 38 its scale (%), 45 the identified cogging current; 95 the
                                anti-cogging in PD and torque modes too (firmware 111); 53 the encoder table in use,
                                54 its error peak to peak, 102 a table written by the host (firmware 112: 0 none, 1 in
-                               RAM, 10-13 the last write refused — flagged); plus what 79 says is in RAM / saved
+                               RAM, 10-13 the last write refused — flagged, and 0 where the robot XML's
+                               <drive_encoder_table> expects one); plus what 79 says is in RAM / saved
   the drive's own trips        96 the overcurrent error (mA), 101 the speed limit in torque and PD modes, 103 the
                                overspeed cut-off (ticks/s and deg/s at the joint; 0 = off) — firmware 111 / 112, drive-
                                only; 103: the user's decision 2026-12-13, off (0) on every joint, flagged otherwise
@@ -47,9 +48,9 @@ from utility.loop_analysis import LOOP_S, current_bandwidth
 
 # The drive-only values the user decided (2026-12-04, TODO/loop_tuning_reevaluation_2026-12-02.md): 0 on every drive.
 # 58, the d-axis current: 0 in normal running (a d current makes heat, no torque).
-# 105 = 1 and 103 = 0 on every joint: the user's decisions for firmware 112 (2026-12-13,
-# TODO/firmware_112_rollout_plan.md §7), saved in each drive.
-EXPECTED = {74: 0.0, 75: 0.0, 90: 0.0, 58: 0.0, 105: 1.0, 103: 0.0}
+# 103 = 0 on every joint: the user's decision for firmware 112 (2026-12-13, TODO/firmware_112_rollout_plan.md §7). 105,
+# 104 and 102 are the robot XML's since 2026-12-15 (utility/drive_checks.KEPT; RTI checks them at its start).
+EXPECTED = {74: 0.0, 75: 0.0, 90: 0.0, 58: 0.0, 103: 0.0}
 COMM_DELAY_DEFAULT_US = 166.0       # the joint firmware's COMM_DELAY_DEFAULT_US (constants.h, bench 2026-11-08)
 AVERAGE_LOOPS = 20                  # the speed estimate kind 0: the moving average of 20 control loops
 DELAY_AT_HZ = 10.0                  # the motion frequency the estimate's delay is quoted at
@@ -193,7 +194,7 @@ def _deg_s(xml_cfg: dict, joint: int, ticks_s: float) -> str:
 
 def _setpoint_rows(add, got, val, text, joint: int, xml_cfg: dict):
     """The setpoint and the integral: 74 / 75 / 90, drive-only (saved in the drive); 94, which RTI sends from the
-    robot XML; 105, drive-only (saved in the drive)."""
+    robot XML; 105, which the drive keeps itself (the robot XML says what it expects)."""
     g = "Setpoint and integral"
     for n, name, unit, what in (
             (74, "position input filter (74)", " Hz",
@@ -215,16 +216,17 @@ def _setpoint_rows(add, got, val, text, joint: int, xml_cfg: dict):
         "for how long, at most, the position setpoint runs on at the commanded speed between two of RTI's commands, "
         "so the setpoint is no staircase (its steps were a 250 Hz line in the current); 0 = it stands still "
         "(firmware 111; in RAM only, RTI sends it at every start and reconnect)", flag)
-    flag = "" if not got(105) or _same(val(105), EXPECTED[105]) else "not 1, the decided value on every joint"
+    want = _xml(xml_cfg, "drive_anti_windup", joint)
+    flag = "" if not got(105) or want is None or _same(val(105), want) else "not what the robot XML expects"
     add(g, "speed loop anti-windup (105)", text(105, lambda v: {0: "0 off", 1: "1 on"}.get(int(v), f"{v:g}")),
-        "expected 1 on",
+        "" if want is None else f"XML {'1 on' if want else '0 off'}",
         "the speed integral stops growing while the loop's output sits at the current limit, so a joint pushed off "
         "its position (or held at the limit) goes less far past it when let go; what the integral gathered before "
         "the limit stays (firmware 112; saved in the drive)", flag)
 
 
-def _current_rows(add, got, val, text):
-    """The current loop: its bandwidth (11, 76, 77), 64, 58."""
+def _current_rows(add, got, val, text, joint: int, xml_cfg: dict):
+    """The current loop: its bandwidth (11, 76, 77), 64, 58, 104 (the robot XML says what it expects), 46."""
     g = "Current loop"
     if got(11) and got(76) and got(77) and val(76) > 0 and val(77) > 0:
         r_ohm, l_h = val(76) / 1000.0, val(77) / 1e6
@@ -242,17 +244,21 @@ def _current_rows(add, got, val, text):
     flag = "" if not got(58) or _same(val(58), EXPECTED[58]) else "not 0: a d-axis current only heats the motor"
     add(g, "d-axis current (58)", text(58, lambda v: f"{v:g} mA"), "expected 0 mA",
         "a current that makes no torque (field weakening / tests only)", flag)
+    want = _xml(xml_cfg, "drive_load_d_current", joint)
+    flag = "" if not got(104) or want is None or _same(val(104), want) else "not what the robot XML expects"
     add(g, "d current that follows the load (104)",
-        text(104, lambda v: "0 = off" if v == 0 else f"{v:g} mA per A of the torque current"), "",
+        text(104, lambda v: "0 = off" if v == 0 else f"{v:g} mA per A of the torque current"),
+        "" if want is None else f"XML {want:g}",
         "a d current that grows with the torque current, so the rotor keeps its grip at speed (J5: 200 where it lost "
-        "it); 0-500, low-passed 5 ms, taken back near the voltage limit (firmware 112; per joint, saved in the drive)")
+        "it); 0-500, low-passed 5 ms, taken back near the voltage limit (firmware 112; per joint, saved in the drive)",
+        flag)
     add(g, "current-sense zero in use (46)",
         text(46, lambda v: {0: "0 the bridge-off zero", 1: "1 the zero measured switching"}.get(int(v), f"{v:g}")), "",
         "which measured zero the current readings subtract")
 
 
-def _cogging_rows(add, got, val, text):
-    """Anti-cogging and the encoder table: 37 / 38 / 45 / 53 / 54, with what 79 says."""
+def _cogging_rows(add, got, val, text, joint: int, xml_cfg: dict):
+    """Anti-cogging and the encoder table: 37 / 38 / 45 / 53 / 54 / 102, with what 79 says."""
     g = "Anti-cogging and encoder"
     feats = set(features(val(79))) if got(79) else set()
     have = (" — a set in RAM" + (", saved" if "anti-cogging set saved" in feats else ", NOT saved")
@@ -271,8 +277,13 @@ def _cogging_rows(add, got, val, text):
         "1 corrects the encoder with its measured table (less speed-estimate noise)")
     add(g, "encoder error peak to peak (54)", text(54, lambda v: f"{v / 100:g} deg of the shaft"), "",
         "what the measured table corrects")
-    flag = "" if not got(102) or val(102) < 10 else "the last table write was refused"
-    add(g, "encoder table from the host (102)", text(102, _host_table_text), "",
+    want = _xml(xml_cfg, "drive_encoder_table", joint)
+    flag = ""
+    if got(102) and val(102) >= 10:
+        flag = "the last table write was refused"
+    elif got(102) and want and not _same(val(102), 1.0):
+        flag = "no table, the robot XML expects one"
+    add(g, "encoder table from the host (102)", text(102, _host_table_text), "XML 1 a table" if want else "",
         "a table the host measured and wrote (the robot's encoder-table tool); taking it switches the anti-cogging "
         "off (firmware 112; saved by a save)", flag)
 
@@ -346,8 +357,8 @@ def drive_rows(joint: int, values, states, xml_cfg: dict, slots: int = 256, angl
 
     _speed_rows(add, got, val, text, joint, xml_cfg)
     _setpoint_rows(add, got, val, text, joint, xml_cfg)
-    _current_rows(add, got, val, text)
-    _cogging_rows(add, got, val, text)
+    _current_rows(add, got, val, text, joint, xml_cfg)
+    _cogging_rows(add, got, val, text, joint, xml_cfg)
     _trip_rows(add, got, val, text, joint, xml_cfg)
     _motor_rows(add, got, val, text, angle)
     return rows

@@ -27,6 +27,11 @@ What changed in each version of the RCB runtime. The newest version is at the to
   drive forgets it at every power-off, so the robot sends it at every start and whenever a drive comes back, and the
   start-up drive check warns about a joint that does not hold it (`GAINS_MISMATCH_WARNING`). A PAR6's joints all have
   6 ms. A robot XML without the tag sends nothing; a drive with older firmware ignores it, which the log says.
+- Robot XML: `<drive_anti_windup>`, `<drive_load_d_current>` and `<drive_encoder_table>` per joint, for joint drives with
+  firmware 112: what each drive should have saved itself (its parameters 105, 104 and 102). The robot never writes them;
+  the start-up drive check compares them, and a joint whose drive differs shows the new warning `DRIVE_SETTING_WARNING`
+  (2118), with each value in RTI.log. So a new or replaced drive that was never set up is noticed. A robot XML without
+  the tags checks nothing, and a drive with older firmware is named in the log and not judged.
 - Dashboard, Drive parameters tab, and `write_drive_parameter()`: parameter 104 of a firmware 112 build, a d current
   that follows the load (in mA per A of the torque current, 0 to 500, 0 = off), is shown by name and can be written
   into a drive's working memory with the arm disabled. A drive without it ignores the write.
@@ -42,10 +47,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
   `['safety_peak']`, `['safety_mode']`, `['safety_peak_reset']`). Updating needs a full service restart, not only a
   restart of RTI.
 - Dashboard, PID Config: the card "What else shapes Jn's loops" shows the drive settings of drive firmware 111 and 112
-  as well. New rows: the setpoint run-on (94, red when it differs from the robot XML), the speed loop's anti-windup
-  (105, red when not 1), the d current that follows the load (104), the current-sense zero in use (46), anti-cogging in
-  PD and torque modes (95), the encoder table written by the host (102, red when its last write was refused), and the
-  fast-path switches (71, 72, 65). A new group, "The drive's own limits and trips", shows the overcurrent error (96),
+  as well. New rows: the setpoint run-on (94), the speed loop's anti-windup (105) and the d current that follows the
+  load (104), each red when it differs from the robot XML, the current-sense zero in use (46), anti-cogging in PD and
+  torque modes (95), the encoder table written by the host (102, red when its last write was refused or when the robot
+  XML expects a table and the drive has none), and the fast-path switches (71, 72, 65). A new group, "The drive's own limits and trips", shows the overcurrent error (96),
   the speed limit in torque and PD modes (101) and the overspeed cut-off (103, red when not 0); its speeds are given
   in ticks/s and in deg/s at the joint. The "in force" row now decodes every status bit up to firmware 112. The group
   "Setpoint and integral (drive-only)" is now called "Setpoint and integral". Updating needs a dashboard restart.
@@ -213,6 +218,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
   0.75 / 0.96 / 0.52 (were one arm's 0.60 / 2.97 / 1.49 / 0.49 / 0.30 / 0.34 and 0.90 / 4.47 / 2.23 / 0.74 / 0.44 /
   0.51). J1, J3 and J5 need more because one arm's joint has more friction than the standard, so a contact there must
   be firmer to be reported; J2 reports smaller contacts than before. Both checks still only warn as shipped.
+- A PAR6's J1, J2 and J3 show the tracking warning (`TRACKING_WARNING`, a joint behind its planned path in EXEC) from 2°
+  (was a provisional 5°): in the limit tests they were at most 0.8° behind at full speed. J4 (3°), J5 (2.5°)
+  and J6 (2°) are unchanged. It stays a warning.
 - The motor driver library `Spectral_BLDC` is pinned at 1.24 (was 1.22), the version released with drive firmware 112:
   it knows parameters 102-105 and the encoder table written by a computer by name. Nothing else changes, and it needs
   no other package. Update an existing robot with `pip install -r requirements.txt` in its `.venv`.

@@ -303,6 +303,17 @@ CATALOG = {
                                       "warning stays until the robot service restarts.",
                                       "Calibrate that motor's angle again (the dashboard's Mastering tab), then restart "
                                       "the robot service."),
+    "DRIVE_SETTING_WARNING": _e(2118, "Drive lacks a setting the robot file expects",
+                                "After the start-up read of the drives' parameters, this joint's drive did not hold a "
+                                "setting that it keeps itself and the robot XML expects: the speed loop's anti-windup, "
+                                "the d current with the load, or an encoder table. A new or replaced drive starts "
+                                "without them. The start-up log names each value.",
+                                "Warning only: the robot runs as usual, but that joint may lose its grip under load, "
+                                "overshoot more after a push, or run rougher. The warning stays until the robot "
+                                "service restarts.",
+                                "With the arm disabled, write the value in the dashboard's Drive parameters tab (the "
+                                "encoder table: Mastering tab, Motor angle, Table…), save it to the drive, then restart "
+                                "the robot service."),
     "KT_MISMATCH_WARNING": _e(2110, "Drive's torque constant far from the robot file",
                               "At start a drive reported a torque constant (Kt) further from the robot XML's <kt> "
                               "than <kt_tolerance> in config/system.xml allows. The start-up log names both values.",
