@@ -323,6 +323,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- Logging out of the Pi no longer deletes the running robot's shared memory. By default Ubuntu deletes a user's shared
+  memory when that user's last login session (SSH, VS Code) ends, and the robot software runs as that user. It kept
+  working, but the dashboard said that the recorder was not responding, and a program restarted alone (for example with
+  "Restart the runtime…") then got new, empty memory that the other programs did not see. `scripts/setup_system.sh` now
+  turns this off (`RemoveIPC=no` for systemd-logind) and its `--check` reports it. On an existing robot, run
+  `sudo bash scripts/setup_system.sh` once, then restart the service with the arm parked.
 - The start-up drive check (about 12 s after the robot software starts) no longer skips the drives' gains when a
   homing is started before it: it checks every value except the current limit, which the homing changes on purpose.
   Before, Home pressed in the first 12 s left the gains unchecked until the next start.

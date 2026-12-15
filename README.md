@@ -26,7 +26,8 @@ The order that reproduces the reference robot (2026-10-16). Each step names the 
 6. **The system part**: `sudo bash scripts/setup_system.sh` — user groups, the password-free sudo rule, the
    real-time capability on the robot's Python, `autorun.service` (+ `LimitMEMLOCK=infinity`, `LimitRTPRIO=99`), the
    journal / syslog limits, the SD card at DDR50 without periodic re-tuning (the Pi 5 device trees: Linux re-tuned
-   the card every 16 s, ~41 ms that could land on the CAN core; reboot after it). Add `--allowed-ips "IP,IP"` for
+   the card every 16 s, ~41 ms that could land on the CAN core; reboot after it), and `RemoveIPC=no`, so that a
+   logout does not delete the running robot's shared memory (*Systemd Service*). Add `--allowed-ips "IP,IP"` for
    the PCs that may send commands (`*` = any: isolated networks only).
 7. **Check everything**: `bash scripts/setup_system.sh --check` (exit 0 = nothing missing; run it with the arm
    disabled — it starts a Python that imports the runtime's packages). Run it again after every `apt upgrade`: an
@@ -282,6 +283,13 @@ journalctl -u autorun.service -f
 `autorun.service` is the only service (2026-11-21: the older `rcb-runtime.service` template and its installer are
 gone; the setup script's check names a leftover one). One supervisor per robot: it takes a lock at its start
 (`/dev/shm/rcb-supervisor.lock`), and a second one — started by hand next to the service — refuses to start.
+
+**Logging out must not delete the robot's shared memory.** The service runs as the login user, and Ubuntu by default
+deletes all shared memory of a user when that user's last session (SSH, VS Code) ends. The running programs keep
+working on their old copies, but a program restarted alone then gets new, empty memory and no longer sees the others.
+`scripts/setup_system.sh` turns this off (`RemoveIPC=no` in `/etc/systemd/logind.conf.d/rcb.conf`, since 2026-12-15).
+On a Pi without it, `/dev/shm` is almost empty after a logout and the dashboard says the recorder is not responding:
+run the setup script, then restart the whole service (park the arm first).
 
 ## Manual Run
 

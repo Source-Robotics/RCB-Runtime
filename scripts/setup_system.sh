@@ -20,6 +20,8 @@
 #                --allowed-ips, allowed-ips.conf (RCB_ALLOWED_IPS); an existing unit or autorun.sh is checked, never
 #                overwritten
 #     logs       tools/system_log_limits.sh: the journal 200 MB, syslog 50 MB, logrotate hourly
+#     logout     logind.conf.d/rcb.conf (RemoveIPC=no): by default the end of the user's last login session (SSH, VS
+#                Code) deletes all of that user's shared memory, the running robot's included (2026-12-15)
 #     sd card    the Pi 5 device trees (/boot/firmware/bcm2712*-rpi-5-b.dtb): the SD card's periodic re-tuning off
 #                (the re-tuning timer bits 0x0f00 set in sdhci-caps-mask) and the card at DDR50 (no sd-uhs-sdr104 /
 #                sd-uhs-sdr50) (2026-11-19): the re-tuning ran every 16.4 s, ~41 ms of kernel work that could land on
@@ -33,7 +35,7 @@
 # The package check starts a python3 that imports the runtime's packages (~3 s of CPU): run it with the arm DISABLED
 # (another process's start-up slows RTI's ticks on this Pi). Idempotent: a second run changes nothing.
 # RCB_SYS_ROOT=<folder>: test mode — every file is read and written under that folder, no system command runs, the
-# items that need the real system (python, groups, sudo, the capability, systemctl) are skipped
+# items that need the real system (python, groups, sudo, the capability, systemctl, logind) are skipped
 # (dummy_test_scripts/test_setup_system.py).
 set -uo pipefail
 
@@ -47,7 +49,7 @@ while [ $# -gt 0 ]; do
         --check) MODE="check" ;;
         --user) RUN_USER="$2"; shift ;;
         --allowed-ips) ALLOWED_IPS="$2"; shift ;;
-        -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,39p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (--check, --user NAME, --allowed-ips LIST)" >&2; exit 2 ;;
     esac
     shift
@@ -452,6 +454,40 @@ elif apply; then
 else
     miss "the journal / syslog limits"
     fix "sudo bash tools/system_log_limits.sh"
+fi
+
+# ------------------------------------------------------------------ logout
+# 2026-12-15: the runtime runs as the login user, and logind's default (RemoveIPC=yes) deletes every shared memory
+# segment of a user when the user's last session ends. The running programs kept their old copies, but a program
+# restarted alone then got new, empty memory: not the memory RTI reads (the dashboard's software E-stop included).
+echo "logout"
+LOGIND="$ROOT/etc/systemd/logind.conf.d/rcb.conf"
+KEEP_IPC="[Login]
+RemoveIPC=no"
+remove_ipc() {     # what the running logind does: "b true" / "b false"; empty when it cannot be asked
+    busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager RemoveIPC 2>/dev/null
+}
+if [ -f "$LOGIND" ] && [ "$(cat "$LOGIND")" = "$KEEP_IPC" ]; then
+    ok "RemoveIPC=no (logind.conf.d/rcb.conf: a logout leaves the robot's shared memory alone)"
+elif apply; then
+    write_if_changed "$LOGIND" "$KEEP_IPC" 0644 && did "logind.conf.d/rcb.conf (RemoveIPC=no)"
+else
+    miss "no logind.conf.d/rcb.conf: the end of the last login session deletes the running robot's shared memory"
+    fix "sudo bash scripts/setup_system.sh"
+fi
+if real; then
+    if apply && [ "$(remove_ipc)" = "b true" ]; then
+        systemctl reload systemd-logind && did "systemd-logind reloaded (login sessions stay)"
+    fi
+    case "$(remove_ipc)" in
+        "b false") ok "the running logind keeps the shared memory at a logout" ;;
+        "b true")
+            miss "the running logind still deletes the shared memory at the last logout"
+            fix "sudo systemctl reload systemd-logind; if it stays: systemd-analyze cat-config systemd/logind.conf" ;;
+        *) note "logind did not say whether it deletes the shared memory at a logout" ;;
+    esac
+else
+    skip "the running logind (reload, the setting in force)"
 fi
 
 # ------------------------------------------------------------------ not in git
