@@ -95,6 +95,9 @@ def check_config(ctx, ui):
                      "hall_joint": hall[0] if hall else None, "pcb_version": int(sysc["pcb_version"]),
                      "positive_direction": list(cfg.get("positive_direction") or []),
                      "first_run_move": list(cfg.get("first_run_move") or []),
+                     # stage 5's friction move: the robot's standard friction (Nm, Nm per rad/s)
+                     "friction_coulomb_nm": list(cfg.get("friction_coulomb_nm") or []),
+                     "friction_viscous_nm_s": list(cfg.get("friction_viscous_nm_s") or []),
                      # the Hall check (2026-11-20): the way the Hall joint homes into its trigger, +1 / -1
                      "hall_approach": (hall_approach(_at(cfg.get("homing_direction"), hall[0]),
                                                      _at(cfg.get("motor_dir"), hall[0])) if hall else None)}

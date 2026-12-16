@@ -15,6 +15,11 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Added
 
+- The first-run check finds a joint that is too tight (stage 5, "Joints too tight"): on the homed arm all joints turn a
+  little together (5 to 22.5 deg on a PAR6) and back, twice, about 10 seconds. A joint whose friction is more than 1.5
+  times the standard in the robot's XML file gets a warning with what to check: its belt, a cable, a bearing. How far each
+  joint turns is the new optional `friction_deg` of `<first_run_move>` in the robot's XML file; a robot without it skips
+  the step.
 - Telemetry tag `m_pd`, also in every recording and capture: whether the drives were told to run PD control (1) or PID
   (0) in that tick, NaN while homing. The `record` recipe has it, and the Recordings tab plots it. Updating needs a
   full service restart.

@@ -7,10 +7,14 @@ self-collision checks guard it.
 
     S5.gripper  open, close (the user confirms each), the jaws left open.
     S5.stop     J1 starts a slow move, a Stop comes mid-move: it must stop short, stay in EXEC and hold; then back.
+    S5.tight    every joint turns a little and back, together, twice (2026-12-16, the user: "a really quick check ... if
+                the joints are too tight"): one whose friction is over 1.5 x the robot's standard is named.
 """
 from __future__ import annotations
 
 import math
+
+import numpy as np
 
 from first_run import shm_files
 from first_run.core import FAIL, PASS, SKIP, WARN, Aborted, Cancelled, claim, result, step
@@ -32,6 +36,20 @@ EXEC_SETTLE_S = 0.5          # the stop test's move starts this long after EXEC 
 #                              not the cause — the move's slow jerk-limited start was, see STOP_WAIT_S)
 FOLLOW_STOP_DEG = 2.0        # the command moved this much more than the measured J1 at the stop: J1 did not follow
 GRIPPER_TIMEOUT_S = 30.0
+# S5.tight (TODO/first_run_plan.md, the 2026-12-16 block: the recordings of three arms behind these numbers)
+TIGHT_SPEED_PCT = 30.0       # ~6-26 deg/s: at 10 % a healthy J1 read 1.49 x the standard, at 30 % 1.22
+TIGHT_ROUNDS = 2             # out and back this often; a joint's friction = the mean of them
+TIGHT_RATIO = 1.5            # over this x the standard = too tight (healthy joints 0.8-1.2, the two stiff ones 1.7-2.0)
+TIGHT_STEADY = 0.97          # only samples commanded at this share of the leg's top speed: nothing accelerates there
+TIGHT_MIN_SAMPLES = 8        # fewer in a leg: no number
+TIGHT_MIN_OVERLAP_DEG = 0.3  # the way out and the way back must share this much travel: no number otherwise
+TIGHT_SAMPLE_S = 0.005
+STANDBY_NEAR_DEG = 0.5       # further than this from the standby pose: the arm goes there first
+TIGHT_HINTS = ["the joint's belt too tight: loosen it a little",
+               "a cable pulled tight or rubbing when the joint turns",
+               "a bearing or gear pressed together too hard, or a screw that rubs on the part next to it",
+               "on a cold or brand-new arm: let it move for ten minutes and run this stage again; a joint that stays this "
+               "stiff needs a look"]
 
 
 def _shm(ctx):
@@ -243,8 +261,152 @@ def check_stop(ctx, ui):
         _leave_exec(robot)
 
 
+def _live(ctx, n):
+    """(angles rad, commanded speeds rad/s, torques Nm) of the n joints now, or None (not on the robot's Pi)."""
+    shm = _shm(ctx)
+    now = tuple(shm.floats(name, n) for name in ("joint_position", "joint_speed_commanded", "joint_torque"))
+    return None if any(v is None or len(v) < n for v in now) else now
+
+
+def _leg(ctx, ui, robot, target, n, prompt):
+    """One move of every joint to `target`, sampled while it runs -> its samples (_live()). A move the robot refuses or
+    ends raises its CommandRejected after the wait, one that never ends a RobotTimeout; a skip, Cancelled."""
+    robot.move_joints(*target, speed=TIGHT_SPEED_PCT)
+    samples: list = []
+    failed: list = []
+
+    def poll():
+        try:
+            robot.wait_motion_complete(timeout=0)
+            return True
+        except RobotTimeout:
+            now = _live(ctx, n)
+            if now is not None:
+                samples.append(now)
+            return None
+        except CommandRejected as e:
+            failed.append(e)
+            return True
+
+    if ui.wait(prompt, poll, LEG_TIMEOUT_S, TIGHT_SAMPLE_S) is None:
+        raise RobotTimeout(f"the move did not finish within {LEG_TIMEOUT_S:.0f} s")
+    if failed:
+        raise failed[0]
+    return samples
+
+
+def joint_friction(out, back, j):
+    """(friction Nm, speed rad/s) of joint j (0-based) from a move out and the same move back (_leg()'s samples), or None.
+    Half the difference between the torques of the two ways, angle by angle, at a steady speed: gravity, the payload and
+    the model's errors are the same both ways and drop out."""
+    ways = []
+    for samples in (out, back):
+        top = max((abs(v[j]) for _, v, _ in samples), default=0.0)
+        rows = sorted((q[j], t[j], v[j]) for q, v, t in samples if top > 0.0 and abs(v[j]) >= TIGHT_STEADY * top)
+        if len(rows) < TIGHT_MIN_SAMPLES:
+            return None
+        ways.append((np.array(rows), math.copysign(top, rows[0][2])))
+    (a, va), (b, vb) = ways
+    lo, hi = max(a[0, 0], b[0, 0]), min(a[-1, 0], b[-1, 0])
+    if hi - lo < math.radians(TIGHT_MIN_OVERLAP_DEG) or va * vb >= 0.0:
+        return None
+    at = np.linspace(lo, hi, 50)
+    apart = np.interp(at, a[:, 0], a[:, 1]) - np.interp(at, b[:, 0], b[:, 1])
+    return math.copysign(1.0, va) * float(apart.mean()) / 2.0, abs(va)
+
+
+def judge_tight(legs, turns, coulomb, viscous):
+    """The step's numbers from its legs (out, back, out, back ...): {joint number: {"ratio", "friction_nm",
+    "standard_nm", "speed_dps"}, None when it could not be measured} for every joint that turns and has a standard."""
+    res: dict = {}
+    for j, turn in enumerate(turns):
+        if turn <= 0.0 or coulomb[j] <= 0.0:
+            continue
+        got = [joint_friction(a, b, j) for a, b in zip(legs[0::2], legs[1::2])]
+        if not got or None in got:
+            res[j + 1] = None
+            continue
+        friction = sum(f for f, _ in got) / len(got)
+        speed = sum(v for _, v in got) / len(got)
+        standard = coulomb[j] + viscous[j] * speed
+        res[j + 1] = {"ratio": round(friction / standard, 2), "friction_nm": round(friction, 3),
+                      "standard_nm": round(standard, 3), "speed_dps": round(math.degrees(speed), 1)}
+    return res
+
+
+def _tight_result(st, res):
+    tight = [j for j, r in res.items() if r and r["ratio"] > TIGHT_RATIO]
+    missing = [j for j, r in res.items() if r is None]
+    fine = ", ".join(f"J{j} {r['ratio']:.1f}" for j, r in res.items() if r and j not in tight)
+    value, expected = {f"J{j}": r["ratio"] if r else None for j, r in res.items()}, f"at most {TIGHT_RATIO:g}"
+    if not tight and not missing:
+        return result(st, PASS, f"every joint turns freely: {fine} times the usual friction", value=value,
+                      expected=expected, details={"joints": res})
+    said = [f"J{j} is too tight: {res[j]['ratio']:.1f} times the usual friction ({res[j]['friction_nm']:.2f} Nm, "
+            f"usually {res[j]['standard_nm']:.2f})" for j in tight]
+    said += [f"J{j} could not be measured (it did not turn evenly)" for j in missing]
+    if fine:
+        said.append(f"the others: {fine}")
+    return result(st, WARN, "; ".join(said), value=value, expected=expected, hints=TIGHT_HINTS, details={"joints": res})
+
+
+def check_tight(ctx, ui):
+    st, cfg = TIGHT, ctx.get("config") or {}
+    n = int(cfg.get("joint_num") or 0)
+    turns = [float((m or {}).get("friction_deg", 0.0)) for m in cfg.get("first_run_move") or []][:n]
+    coulomb = [float(c) for c in cfg.get("friction_coulomb_nm") or []][:n]
+    viscous = [float(v) for v in cfg.get("friction_viscous_nm_s") or []][:n]
+    if not n or not len(turns) == len(coulomb) == len(viscous) == n or not any(
+            t > 0.0 and c > 0.0 for t, c in zip(turns, coulomb)):
+        return result(st, SKIP, "the robot's XML does not say how far to turn the joints, or their usual friction "
+                                "(friction_deg, friction_coulomb_nm)")
+    if _live(ctx, n) is None:
+        return result(st, SKIP, "the joints' live torques cannot be read here: run the check on the robot itself")
+    stop = _homed_exec(ctx, ui, st, "The arm goes to its standby pose; then all joints turn a little together "
+                                    f"(up to {max(turns):g} deg) and back, twice. Clear the space around the arm and keep a "
+                                    "hand on the E-stop.")
+    if stop is not None:
+        return stop
+    robot, legs = ctx["robot"], []
+    q0 = _joints_deg(robot)
+    try:
+        standby = (robot.get_named_poses() or {}).get("standby")
+        if standby and max(abs(a - b) for a, b in zip(q0, standby)) > STANDBY_NEAR_DEG:
+            robot.move_to_named_pose("standby", speed=SPEED_PCT)
+            robot.wait_motion_complete(timeout=LEG_TIMEOUT_S)
+            q0 = _joints_deg(robot)
+        _pause(ui, "EXEC settles before the move", EXEC_SETTLE_S)
+        for sign in (1, -1):
+            away = [q + sign * turn for q, turn in zip(q0, turns)]
+            try:
+                for k in range(2 * TIGHT_ROUNDS):
+                    legs.append(_leg(ctx, ui, robot, q0 if k % 2 else away, n,
+                                     f"All joints turn together ({k // 2 + 1} of {TIGHT_ROUNDS}, {'back' if k % 2 else 'out'})"))
+                break
+            except CommandRejected as e:
+                if e.code not in NOT_PLANNED or legs or sign < 0:
+                    raise
+                _clear_refusal(robot)         # no room the + way: the other way
+    except Cancelled:
+        robot.stop(wait=True)
+        return result(st, SKIP, "skipped by the user (the arm stopped where it was; not judged)")
+    except (CommandRejected, RobotTimeout) as e:
+        moved = max(abs(a - b) for a, b in zip(_joints_deg(robot), q0))
+        if isinstance(e, RobotTimeout):
+            robot.stop(wait=True)
+        if not legs and moved < STOP_MIN_MOVED_DEG:
+            return result(st, SKIP, f"the move was not possible: {e}")
+        return result(st, FAIL, f"the move did not finish: {e}", value=getattr(e, "code", None),
+                      hints=["the dashboard's Errors tab: what stopped the arm", *TIGHT_HINTS])
+    finally:
+        _leave_exec(robot)
+    return _tight_result(st, judge_tight(legs, turns, coulomb, viscous))
+
+
 GRIPPER = step("S5.gripper", 5, "The gripper", check_gripper, needs=("robot", "enabled"),
                about="the gripper closes and opens; you say whether it did")
 STOP = step("S5.stop", 5, "A stop mid-move", check_stop, needs=("robot", "enabled"),
             about="J1 is stopped part-way through a slow move; it must stop and hold")
-STEPS = [GRIPPER, STOP]
+TIGHT = step("S5.tight", 5, "Joints too tight", check_tight, needs=("robot", "enabled"),
+             about="all joints turn a little together and back, twice; a joint much harder to turn than usual is named")
+STEPS = [GRIPPER, STOP, TIGHT]

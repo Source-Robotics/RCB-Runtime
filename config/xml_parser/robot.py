@@ -495,7 +495,8 @@ def _first_run_moves(joints) -> list:
     "current_ma", "from_rest"} (floats); None where the element is missing or a value is not a positive number (the check
     then skips that joint's powered move rather than guess a force). from_rest (2026-11-19, the user): the way the joint
     is free to move from the arm's REST pose (folded, as it lies switched off), "+" (the default) or "-" — on an arm not
-    homed yet, where nothing else says where it stands, the check moves it only that way: +1.0 / -1.0."""
+    homed yet, where nothing else says where it stands, the check moves it only that way: +1.0 / -1.0. friction_deg
+    (2026-12-16, optional): how far the joint turns in stage 5's friction move; the key is there only when it is given."""
     out: list = []
     for joint in joints.findall("joint"):
         el = joint.find("first_run_move")
@@ -505,6 +506,12 @@ def _first_run_moves(joints) -> list:
             d = None
         if d is not None and all(v == v and v > 0 for v in d.values()):
             d["from_rest"] = -1.0 if (el.get("from_rest") or "+").strip().startswith("-") else 1.0
+            try:
+                turn = float(el.get("friction_deg") or 0.0)
+            except ValueError:
+                turn = 0.0
+            if 0.0 < turn < float("inf"):
+                d["friction_deg"] = turn
             out.append(d)
         else:
             out.append(None)
