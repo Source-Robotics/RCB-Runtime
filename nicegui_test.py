@@ -837,6 +837,11 @@ with ui.card().classes("w-full mb-2") as _jog_card:
         ui.label("Control:").classes("text-sm text-gray-500")
 
         def _on_jog_control_mode(e):
+            if e.value == 'pd' and not (shared_data.rti["gravity_comp_enabled"][0] > 0.5):
+                # RTI refuses it too (robotics/jog.py); here so that the toggle does not stay on 'pd' (2026-12-15)
+                ui.notify("PD needs gravity compensation: switch Grav Comp on first", type="warning")
+                e.sender.set_value('pid')
+                return
             _jog_state['control_mode'] = e.value
             _exec(lambda r: r.set_jog_control_mode(e.value), "jog_control_mode")
         ui.toggle(['pid', 'pd'], value=_initial_control_mode, on_change=_on_jog_control_mode)

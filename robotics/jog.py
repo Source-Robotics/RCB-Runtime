@@ -314,9 +314,14 @@ class JogHandler:
             self._shared_data.rti['jog_jerk_factor'][0] = self._jerk_factor
 
     def set_control_mode(self, mode: str):
-        """Switch jog control mode. Options: 'pid' (Send_data_pack_1), 'pd' (Send_data_pack_PD)."""
+        """Switch jog control mode. Options: 'pid' (Send_data_pack_1), 'pd' (Send_data_pack_PD; only with gravity
+        compensation on). Raises ValueError with the reason."""
         if mode not in ("pid", "pd"):
             raise ValueError(f"Unknown jog control mode {mode!r}. Choose from: 'pid', 'pd'")
+        if mode == "pd" and self._shared_data is not None and not self._shared_data.rti['gravity_comp_enabled'][0]:
+            # PD has no integral: without gravity compensation nothing but its soft spring holds the arm's weight, and
+            # it sags by degrees (2026-12-15, TODO/pd_mode_plan.md). RTI's gravity_comp handler refuses the other order.
+            raise ValueError("PD needs gravity compensation, which is off: the arm would sag. Switch it on first")
         self._control_mode = mode
         if self._shared_data is not None:
             self._shared_data.rti['jog_control_mode'][0] = _CONTROL_TO_IDX[mode]

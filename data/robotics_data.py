@@ -111,6 +111,9 @@ TAGS = {
     "m_pc":      {"src": "trace",   "prec": 0, "desc": "motor position sent to each drive (encoder ticks; NaN = none)"},
     "m_sc":      {"src": "trace",   "prec": 0, "desc": "motor speed sent to each drive (raw; NaN = none)"},
     "m_cc":      {"src": "trace",   "prec": 0, "desc": "motor current sent to each drive (mA; NaN = none)"},
+    # Which law the drives were told to run this tick, for all joints at once (one value): without it a recording
+    # cannot tell a PD jog from a PID one (2026-12-15).
+    "m_pd":      {"src": "trace",   "prec": 0, "desc": "1 = PD command sent, 0 = PID command, NaN = none (homing)"},
     # The gripper (one value each)
     "g_js_f":    {"src": "trace",   "prec": 3, "desc": "gripper joint speed, filtered (m/s, motor mode)"},
     "g_pt":      {"src": "trace",   "prec": 0, "desc": "gripper position asked for (0-255, firmware mode; NaN otherwise)"},

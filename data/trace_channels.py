@@ -61,6 +61,7 @@ FAST = (
     ("g_ct", "gripper", "gripper_current_target"), ("g_at", "gripper", "gripper_action_target"),
     ("g_rx", "gripper", "gripper_reply_time"),
     ("io", "gpio", None),
+    ("m_pd", "rti", "motor_pack_mode_sent"),     # 2026-12-15: which law the drives ran, PD or the cascade
 )
 
 SLOW = (

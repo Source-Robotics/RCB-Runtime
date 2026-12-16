@@ -799,6 +799,7 @@ RTI_ANSWER_CODES = {
     "set_collision_detection": ("RTI_REFUSED",),
     "set_safety_check": ("RTI_REFUSED",),
     "set_completion_policy":("RTI_REFUSED",),
+    "set_gravity_comp": ("RTI_REFUSED",),       # off while jogs are in PD (2026-12-15)
     "set_gripper": ("RTI_REFUSED",),
     "set_gripper_ctrl_mode": ("RTI_REFUSED",),
     "set_jog_accel": ("RTI_REFUSED",),          # not one number (review C20 / F10, 2026-11-22)

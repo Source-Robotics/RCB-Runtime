@@ -57,6 +57,7 @@
     <field tag="m_pc"/>
     <field tag="m_sc"/>
     <field tag="m_cc"/>
+    <field tag="m_pd"/>
     <field tag="g_js_f"/>
     <field tag="g_pt"/>
     <field tag="g_st"/>

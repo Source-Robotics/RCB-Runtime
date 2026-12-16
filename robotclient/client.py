@@ -1203,6 +1203,8 @@ class RobotClient:
                 rest, and in a session use `rti_set_gravity_comp()`.
             BAD_ARGS: The value was not true or false (1 / 0); this client always
                 sends one of them.
+            RTI_REFUSED: Switching it off while jogs are set to PD control
+                (`set_jog_control_mode()`): PD needs it to hold the arm's weight.
             RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
                 responding. The command may still have taken effect.
 
@@ -4183,7 +4185,8 @@ class RobotClient:
         - `"pid"`: each drive runs its own position and speed loops, with an
           integral term, toward the jog's position and speed.
         - `"pd"`: each drive turns its position and speed errors into torque with
-          its own two gains, without an integral term.
+          its own two gains, without an integral term. It needs gravity
+          compensation (`set_gravity_comp()`), which then cannot be switched off.
 
         The gains are the drives' own (`set_pid_gains()`). It applies in JOG mode
         only, from the next control tick, also to a jog in progress. Letter case
@@ -4209,12 +4212,13 @@ class RobotClient:
 
         Errors:
             BAD_ARGS: `mode` is neither `"pid"` nor `"pd"`.
-            RTI_REFUSED: RTI could not use the name. The message says why.
+            RTI_REFUSED: `"pd"` while gravity compensation is off: the arm would sag.
+                The message says why.
             RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
                 responding. The command may still have taken effect.
 
         See also:
-            `set_pid_gains()`, `set_jog_profile()`, `jog()`
+            `set_pid_gains()`, `set_gravity_comp()`, `set_jog_profile()`, `jog()`
 
         Examples:
             >>> robot.set_jog_control_mode("pd")

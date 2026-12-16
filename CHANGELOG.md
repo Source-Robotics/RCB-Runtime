@@ -15,6 +15,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Added
 
+- Telemetry tag `m_pd`, also in every recording and capture: whether the drives were told to run PD control (1) or PID
+  (0) in that tick, NaN while homing. The `record` recipe has it, and the Recordings tab plots it. Updating needs a
+  full service restart.
+- `tools/swing_report.py`: reads from a telemetry capture how each joint swings after a stop, or after a pushed joint is
+  let go: how far past its rest, how often, at which frequency and with how much damping. For choosing PD gains; it only
+  reads files.
 - `write_encoder_table(drive, entries)`, `read_encoder_table(drive)` and `get_encoder_table()`, for joint drives with
   firmware 112. A drive's angle sensor is a little wrong within each turn of its motor, which makes the motor weaker and
   rougher at high current. The table corrects it: 128 numbers measured on the assembled arm. The robot writes the table,
@@ -202,6 +208,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Changed
 
+- `set_jog_control_mode("pd")` is refused (`RTI_REFUSED`) while gravity compensation is off, and `set_gravity_comp(False)`
+  while jogs are set to PD: PD control has no integral term, so without gravity compensation the arm sagged by degrees.
+  The dashboard's PID / PD switch says so and stays on PID.
 - **A PAR6's friction model is now one standard for every arm**: the median of three arms measured on drive firmware
   112 (`api_tests/77` in its thorough mode, each joint at 2-40 deg/s in several poses). At each speed the middle arm's
   friction counts, so one arm with a stiff joint does not move everyone's value. The gravity-model margin is the

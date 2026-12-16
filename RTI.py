@@ -1949,6 +1949,10 @@ def main():
             return
         val = parts[1].strip()
         new_val = 1.0 if val == "1" else 0.0
+        if new_val == 0.0 and shared_data.rti['jog_control_mode'][0] == 1:      # PD: robotics/jog.set_control_mode
+            _refused(logger, "gravity_comp: jogs are set to PD control, which needs it to hold the arm's weight: "
+                             "switch jogs to PID first")
+            return
         old_val = shared_data.rti['gravity_comp_enabled'][0]
         shared_data.rti['gravity_comp_enabled'][0] = new_val
         if new_val != old_val:
