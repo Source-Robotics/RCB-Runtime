@@ -967,6 +967,7 @@ with ui.tabs().classes("w-full") as tabs:
     tab_firmware = ui.tab('Firmware',      icon='memory')
     tab_drive_params = ui.tab('Drive parameters', icon='settings_input_component')   # gui_drive_params_tab.py
     tab_loop_tuner = ui.tab('Loop tuner', icon='ssid_chart')   # a joint's control loops seen and tuned (gui_loop_tuner.py)
+    tab_pd_gains = ui.tab('PD gains',     icon='compress')    # stiffness / damping slid while the arm holds in PD (gui_pd_tab.py)
     tab_first_run = ui.tab('First run',    icon='fact_check')  # the first-run check (gui_first_run_tab.py)
     tab_mastering = ui.tab('Mastering',    icon='straighten')  # each joint's home offset per arm (gui_mastering_tab.py)
     tab_walls   = ui.tab('Walls',          icon='fence')     # TEMPORARY freedrive wall tuner (gui_walls_tab.py)
@@ -2245,6 +2246,17 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
         except Exception:
             logger.exception("Loop tuner tab unavailable")
             ui.label("Loop tuner tab unavailable — see logs/gui.log").classes("text-negative")
+
+    # ─── PD gains (each joint's stiffness and damping slid while the arm holds in PD; gui_pd_tab.py, 2026-12-16) ───
+    # One model per process, on the loop tuner's robot connection (a tuner test and a PD hold never run together).
+    with ui.tab_panel(tab_pd_gains):
+        try:
+            from gui_pd_tab import add_pd_tab, get_model as get_pd_model
+            add_pd_tab(get_pd_model(_xml_cfg, JOINTS, shared_data),
+                       is_visible=lambda: _active_tab_name(tabs.value) == 'PD gains')
+        except Exception:
+            logger.exception("PD gains tab unavailable")
+            ui.label("PD gains tab unavailable — see logs/gui.log").classes("text-negative")
 
     # ─── First run (the first-run check: tools/first_run.py as a child process; gui_first_run_tab.py, 2026-10-27) ───
     with ui.tab_panel(tab_first_run):

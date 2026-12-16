@@ -18,6 +18,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - Telemetry tag `m_pd`, also in every recording and capture: whether the drives were told to run PD control (1) or PID
   (0) in that tick, NaN while homing. The `record` recipe has it, and the Recordings tab plots it. Updating needs a
   full service restart.
+- Dashboard, a **PD gains** tab: the arm holds where it stands like a spring, and each joint's stiffness (Nm/rad) and
+  damping are slid while it is pushed by hand. It shows how far off its target each joint is and how it came back when it
+  was last let go, ends the hold by itself when a joint buzzes or keeps swinging, and saves the gains to the robot XML.
 - `tools/swing_report.py`: reads from a telemetry capture how each joint swings after a stop, or after a pushed joint is
   let go: how far past its rest, how often, at which frequency and with how much damping. For choosing PD gains; it only
   reads files.
@@ -208,6 +211,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Changed
 
+- PAR6's PD gains (`<KP>`, `<KD>` in the robot XML), used by jogs in "pd" only: 12 / 80 / 60 / 5 / 5 / 5 Nm/rad on J1 to J6
+  with the damping to go with it. The old ones let the arm sag several degrees behind. Position control is unchanged.
 - `set_jog_control_mode("pd")` is refused (`RTI_REFUSED`) while gravity compensation is off, and `set_gravity_comp(False)`
   while jogs are set to PD: PD control has no integral term, so without gravity compensation the arm sagged by degrees.
   The dashboard's PID / PD switch says so and stays on PID.

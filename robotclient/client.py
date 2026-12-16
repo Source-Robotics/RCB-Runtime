@@ -4267,7 +4267,7 @@ class RobotClient:
         Defaults:
             From the robot's configuration file (`robots/<robot>.xml`), read each
             time the robot software starts. PAR6's J1, for example: KPP 116.4, KPV
-            0.10, KIV 0.000154, KPIQ 1.5, KIIQ 0.1, KP 0.12, KD 0.002, Ilim
+            0.10, KIV 0.000154, KPIQ 1.5, KIIQ 0.1, KP 0.409, KD 0.100, Ilim
             2400 mA, vel_lim 66000 ticks/s, vlim 20000 mV, speed_est 30 Hz,
             speed_est_kind 2. A joint whose
             configuration sets no speed estimate (or no kind) keeps the drive's

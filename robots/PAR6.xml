@@ -142,8 +142,8 @@
             <drive_anti_windup>1</drive_anti_windup> <!-- 2026-12-15: what this joint's drive keeps ITSELF, in its own flash (drive firmware 112). RTI never sends these three: it compares them at its start and warns (DRIVE_SETTING_WARNING) when a drive, a new or a replaced one, does not hold them. Missing = not checked. Set: the dashboard's Drive parameters tab, then save to the drive. This one, parameter 105: 1 = the speed loop's integral stops growing at the current limit, so a joint pushed off its position goes less far past it when let go, and J1 does not swing after a hard stop -->
             <drive_load_d_current>0</drive_load_d_current> <!-- parameter 104: a d current that follows the load, mA per A of the torque current, 0-500; 0 = off. Only J5 needs it: it keeps the rotor's grip under load -->
             <drive_encoder_table>1</drive_encoder_table> <!-- parameter 102: 1 = a table that corrects the encoder within a motor turn must be in force (made on the assembled arm: Mastering tab, Motor angle, Table...); 0 = not checked -->
-            <KP>0.12</KP> <!-- KP (Stiffness) value of joint space impedance PD controller -->
-            <KD>0.002</KD> <!-- KD (Damping) value of joint space impedance PD controller -->
+            <KP>0.409</KP> <!-- 2026-12-16 (the user, by hand: "middle ground looks fine"; TODO/pd_mode_plan.md): J1-J6 = 12 / 80 / 60 / 5 / 5 / 5 Nm/rad; was 0.12 (J6 0.012). The dashboard's PD gains tab changes it --> <!-- KP (Stiffness) value of joint space impedance PD controller -->
+            <KD>0.100</KD> <!-- 2026-12-16: damping for that stiffness, never above KPV; was 0.002 --> <!-- KD (Damping) value of joint space impedance PD controller -->
             <!-- Joint limits, rad (2026-11-29, the user's decisions; one set for every PAR6). HARD (joint_limit_*) = the
                  mechanical stop: the innermost stop measured over three mastered arms (Light Grey 1, Grey Carbon,
                  Black Carbon) by the Mastering tab's stop survey, pushed by hand, to 0.1 deg. SOFT
@@ -236,8 +236,8 @@
             <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
             <drive_load_d_current>0</drive_load_d_current> <!-- as J1's -->
             <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
-            <KP>0.12</KP> 
-            <KD>0.002</KD> 
+            <KP>0.167</KP> 
+            <KD>0.0145</KD> 
             <!-- Limits: see J1 (2026-11-29). Black Carbon's J2 range is 2.6 deg shorter than the others' at BOTH ends
                  (its build, not its mastering), so it sets both. Before: hard -144.84 / -1.43, soft -139.84 / -6.43 deg. -->
             <joint_limit_negative>-2.4766222</joint_limit_negative> <!-- -141.9 deg: Black Carbon's stop (-141.87; Light Grey 1 -143.42, Grey -143.58) -->
@@ -325,8 +325,8 @@
             <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
             <drive_load_d_current>0</drive_load_d_current> <!-- as J1's -->
             <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
-            <KP>0.12</KP>
-            <KD>0.002</KD>
+            <KP>0.247</KP>
+            <KD>0.0128</KD>
             <!-- Limits: see J1 (2026-11-29). J3's hand readings stop 1.2-2.2 deg short of where its homing stops it
                  (106.1-106.4 deg: the push force), so 114 keeps 7.6 deg from the homing stop. + is NOT a stop: the end of
                  the usable range, kept (was 376.02). Before: hard 109.09 / 381.02, soft 114.09 / 376.02 deg. -->
@@ -416,8 +416,8 @@
             <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
             <drive_load_d_current>0</drive_load_d_current> <!-- as J1's -->
             <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
-            <KP>0.12</KP>
-            <KD>0.002</KD>
+            <KP>0.668</KP>
+            <KD>0.0394</KD>
             <!-- Limits: see J1 (2026-11-29). Before: hard -154.81 / 151.38, soft -149.81 / 146.38 deg. -->
             <joint_limit_negative>-2.7104963</joint_limit_negative> <!-- -155.3 deg: Light Grey 1's stop (-155.31; Grey -155.68, Black -155.78) -->
             <joint_limit_positive>2.6284659</joint_limit_positive> <!-- 150.6 deg: Grey Carbon's stop (150.63; Black 150.74, Light Grey 1 150.86) -->
@@ -505,8 +505,8 @@
             <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
             <drive_load_d_current>200</drive_load_d_current> <!-- 200: on J5 the rotor lost its grip under load (0.5 kg lifts, 2026-12-09); with 200 it keeps it (2026-12-10, every arm) -->
             <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
-            <KP>0.12</KP>
-            <KD>0.002</KD>
+            <KP>0.668</KP>
+            <KD>0.0424</KD>
             <!-- Limits: see J1 (2026-11-29). SOFT = the room for EVERY tool (the user): -96 keeps the MSG (150 mm rail,
                  small motor) 6.4 mm from wrist 1 at the worst J6 angle by its collision model (contact at -100.6),
                  +91 12.8 mm. A bigger tool will narrow it in its own gripper XML (to be built). HARD unchanged: the
@@ -597,8 +597,8 @@
             <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
             <drive_load_d_current>0</drive_load_d_current> <!-- as J1's -->
             <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
-            <KP>0.012</KP> 
-            <KD>0.002</KD> 
+            <KP>0.134</KP> 
+            <KD>0.0040</KD> 
             <!-- J6 has NO mechanical endstop (it is homed on a Hall sensor), so its "hard" limit is not
                  an endstop: it is the cable wind-up boundary the joint must never reach (HARD_LIMIT in the
                  passive modes, its freedrive wall), the soft range +/- 5 degrees (2026-09-30).
