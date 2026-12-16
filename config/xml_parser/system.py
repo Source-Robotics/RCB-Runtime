@@ -360,8 +360,9 @@ def _parse_dynamics_feedforward(elem: ET.Element | None) -> dict:
     """<dynamics_feedforward><inertia>1</inertia><coriolis>1</coriolis></dynamics_feedforward> — the START state of the two
     switches (2026-10-10, user: both ON by default; the dashboard / set_inertia_comp / set_coriolis_comp still switch
     them at runtime). Missing block, missing key or a value that is not 0/1 -> ON (with a warning for the bad value).
-    <friction> (2026-10-17): the friction feedforward's start state — OFF when missing or not 0/1 (not yet measured on
-    the arm with api_tests/66); <friction_fraction>: the share of the friction model it gives back, [0, 1], default 1."""
+    <friction> (2026-10-17): the friction feedforward's start state in PID control — OFF when missing or not 0/1 (measured
+    with api_tests/66: no gain there); PD control always has it. <friction_fraction>: the share of the friction model
+    it gives back, in both, [0, 1], default 1."""
     out: dict[str, bool | float] = {"inertia": True, "coriolis": True}
     if elem is None:
         out.update(friction=False, friction_fraction=1.0)

@@ -758,11 +758,13 @@ def main():
     _dff = _sys.get("dynamics_feedforward", {"inertia": True, "coriolis": True})
     shared_data.rti["inertia_comp_enabled"][0]      = 1.0 if _dff.get("inertia", True) else 0.0
     shared_data.rti["coriolis_comp_enabled"][0]     = 1.0 if _dff.get("coriolis", True) else 0.0
-    # friction feedforward (utility/mode_dispatch.py _add_friction_ff, 2026-10-17): OFF unless system.xml says <friction>1
+    # friction feedforward (utility/mode_dispatch.py _add_friction_ff, 2026-10-17): always on in PD control (2026-12-16);
+    # this switch is PID control's: OFF unless system.xml says <friction>1
     shared_data.rti["friction_ff_enabled"][0]       = 1.0 if _dff.get("friction", False) else 0.0
     log_dynamics.info(f"dynamics feedforward at start: inertia {'ON' if _dff.get('inertia', True) else 'off'}, "
                 f"Coriolis {'ON' if _dff.get('coriolis', True) else 'off'}, friction "
-                f"{'ON' if _dff.get('friction', False) else 'off'} (system.xml <dynamics_feedforward>)")
+                f"{'ON' if _dff.get('friction', False) else 'off'} in PID control (system.xml <dynamics_feedforward>), "
+                f"always ON in PD")
 
     # ==========================================================================
     # Data queue. Allows us to save previous x points of data for safety, filtering, 
@@ -2033,8 +2035,9 @@ def main():
         _dynamics_switch(cmd_msg, 'inertia_comp_enabled', "inertia")
 
     def _handle_friction_ff(cmd_msg, cmd_dict):
-        """friction_ff:1|0 — the friction feedforward on the commanded speed (2026-10-17, utility/friction_model.py)."""
-        _dynamics_switch(cmd_msg, 'friction_ff_enabled', "friction")
+        """friction_ff:1|0 — the friction feedforward on the commanded speed (2026-10-17, utility/friction_model.py) in
+        PID control; PD control always has it (2026-12-16)."""
+        _dynamics_switch(cmd_msg, 'friction_ff_enabled', "friction (PID control)")
 
     def _handle_can_read_first(cmd_msg, cmd_dict):
         """can_read_first:1|0 — TODO/can_tx_timing_plan.md option B (2026-10-12; its start state is system.xml

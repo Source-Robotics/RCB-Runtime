@@ -1577,7 +1577,11 @@ class RobotClient:
         return self._immediate("set_coriolis_comp", [1 if enabled else 0])
 
     def set_friction_ff(self, enabled: bool) -> Any:
-        """Switch the friction feedforward on or off for the whole robot.
+        """Switch the friction feedforward in PID control on or off.
+
+        One switch for the whole robot. PD control (jogs set to `"pd"` with
+        `set_jog_control_mode()`) always has the feedforward, whatever this switch
+        says.
 
         With it on, the robot adds the torque each joint's friction takes at the
         commanded speed, from the friction model in the robot XML (per joint
@@ -1586,7 +1590,7 @@ class RobotClient:
         `config/system.xml` sets the share of the model it adds: all of it as
         shipped.
 
-        It acts in EXEC and JOG motion and in real-time position and velocity
+        The switch acts in EXEC and JOG motion and in real-time position and velocity
         streams. A joint commanded to stand still gets none, and neither do
         freedrive (see `set_friction_comp()`), homing and real-time torque streams.
         It uses no measurement, so it cannot run away: each drive's own control
@@ -1620,12 +1624,15 @@ class RobotClient:
                 responding. The command may still have taken effect.
 
         Note:
-            It ships off: measured on the arm, it did not make the joints follow
-            their path more closely. Switch it off while you measure friction, or
-            it hides what you measure.
+            It ships off: measured on the arm in PID control, it did not make the
+            joints follow their path more closely, because the integral term already
+            overcomes friction. PD control has no integral term, and there the joints
+            lag several times less with it. Switch it off while you measure friction,
+            and measure in PID control, or it hides what you measure.
 
         See also:
-            `set_friction_comp()`, `set_inertia_comp()`, `set_coriolis_comp()`
+            `set_friction_comp()`, `set_inertia_comp()`, `set_coriolis_comp()`,
+            `set_jog_control_mode()`
 
         Examples:
             >>> robot.set_friction_ff(True)
@@ -4187,6 +4194,8 @@ class RobotClient:
         - `"pd"`: each drive turns its position and speed errors into torque with
           its own two gains, without an integral term. It needs gravity
           compensation (`set_gravity_comp()`), which then cannot be switched off.
+          The robot adds the torque each joint's friction takes at the jog's speed
+          (the friction feedforward, see `set_friction_ff()`).
 
         The gains are the drives' own (`set_pid_gains()`). It applies in JOG mode
         only, from the next control tick, also to a jog in progress. Letter case

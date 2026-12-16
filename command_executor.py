@@ -4004,7 +4004,8 @@ def current_status():
         # Inertia / Coriolis feedforward on the commanded motion (start state: system.xml <dynamics_feedforward>, ON).
         "inertia_comp": bool(shared_data.rti["inertia_comp_enabled"][0] > 0.5),
         "coriolis_comp": bool(shared_data.rti["coriolis_comp_enabled"][0] > 0.5),
-        # Friction feedforward on the commanded speed (start state: system.xml <dynamics_feedforward><friction>, OFF).
+        # Friction feedforward on the commanded speed in PID control (start state: system.xml
+        # <dynamics_feedforward><friction>, OFF); PD control always has it.
         "friction_ff": bool(shared_data.rti["friction_ff_enabled"][0] > 0.5),
         # Collision detection's reaction in force: "off" | "warn" | "stop" (system.xml <safety_monitor><collision> at
         # RTI's start; set_collision_detection changes it until RTI restarts; "off" also when nothing can be checked).

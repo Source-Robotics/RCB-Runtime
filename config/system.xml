@@ -209,9 +209,10 @@
         <!-- Friction feedforward (2026-10-17, utility/friction_model.py): the robot XML's measured friction model
              (<friction_coulomb_nm> / <friction_viscous_nm_s> / <friction_load_per_nm>, api_tests/77) on the COMMANDED
              speed, in EXEC / JOG / RTI-SOFT_RTI position and velocity commands — no feedback, so it cannot run away;
-             the drive's own loop corrects whatever is left. OFF at start until api_tests/66 has measured it on the arm
-             (the inertia feedforward's path); robot.set_friction_ff() / the dashboard switch it at runtime.
-             friction_fraction: the share of the model it gives back, 0-1. -->
+             the drive's own loop corrects whatever is left. It follows the control law (2026-12-16): PD control (jogs
+             set to "pd") ALWAYS has it, there it cuts the lag 4-10 x. <friction> is its start state in PID control: OFF,
+             api_tests/66 measured no gain there; robot.set_friction_ff() switches that at runtime.
+             friction_fraction: the share of the model it gives back, in both, 0-1. -->
         <friction>0</friction>
         <friction_fraction>1.0</friction_fraction>
     </dynamics_feedforward>

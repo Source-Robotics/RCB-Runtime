@@ -99,7 +99,7 @@ HOST_SWITCHES = (
      "M(q) x the commanded acceleration (EXEC / JOG planned, RTI the stream's)"),
     ("coriolis_comp_enabled", "Coriolis feedforward", "C(q, qd) x the commanded speed"),
     ("friction_ff_enabled", "friction feedforward",
-     "the friction model on the commanded speed (EXEC / JOG / RTI); off as shipped"),
+     "the friction model on the commanded speed (EXEC / JOG / RTI) in PID control, off as shipped; in PD it is always on"),
     ("friction_comp_enabled", "friction compensation (freedrive)",
      "the friction model in IDLE freedrive only; off at every start"),
 )

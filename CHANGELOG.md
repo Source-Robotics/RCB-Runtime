@@ -21,6 +21,7 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - Dashboard, a **PD gains** tab: the arm holds where it stands like a spring, and each joint's stiffness (Nm/rad) and
   damping are slid while it is pushed by hand. It shows how far off its target each joint is and how it came back when it
   was last let go, ends the hold by itself when a joint buzzes or keeps swinging, and saves the gains to the robot XML.
+  During a hold the robot's joint swing check (`JOINT_SWING`) only warns, because a joint shaken by hand would trip it.
 - `tools/swing_report.py`: reads from a telemetry capture how each joint swings after a stop, or after a pushed joint is
   let go: how far past its rest, how often, at which frequency and with how much damping. For choosing PD gains; it only
   reads files.
@@ -211,6 +212,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Changed
 
+- Jogs in PD control (`set_jog_control_mode("pd")`) always have the friction feedforward: the robot adds the torque each
+  joint's friction takes, which PD cannot overcome by itself. Measured on PAR6 in slow jogs, J1 to J4 and J6 lag 4 to 10
+  times less. `set_friction_ff()` and `<dynamics_feedforward><friction>` in `config/system.xml` now switch it in PID
+  control only, off as before. Updating needs a full service restart.
 - PAR6's PD gains (`<KP>`, `<KD>` in the robot XML), used by jogs in "pd" only: 12 / 80 / 60 / 5 / 5 / 5 Nm/rad on J1 to J6
   with the damping to go with it. The old ones let the arm sag several degrees behind. Position control is unchanged.
 - `set_jog_control_mode("pd")` is refused (`RTI_REFUSED`) while gravity compensation is off, and `set_gravity_comp(False)`
