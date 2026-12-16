@@ -271,12 +271,13 @@ CATALOG = {
                                 "Nothing, if the drive was replaced or recalibrated on purpose: home the robot. If not, "
                                 "check which drive is in that joint."),
     "GAINS_MISMATCH_WARNING": _e(2114, "Drive holds other gains than the robot sent",
-                                 "After the start-up read of the drives' parameters, this drive held other gains or "
-                                 "limits than RTI sent it from the robot XML, or a joint coasted when idle instead of "
-                                 "braking (a lost config frame, or the drive changed since; RTI sends the brake again). "
-                                 "The start-up log names each value.",
+                                 "Read back at the robot's start, or after the drive came back from a disconnect and was "
+                                 "sent its settings three times, this drive held other gains or limits than RTI sent it, "
+                                 "or a joint coasted when idle instead of braking. A config frame was lost, or the drive "
+                                 "was changed since. RTI.log names each value.",
                                  "Warning only: the robot keeps running, but that joint runs the drive's values. The "
-                                 "warning stays until the robot service restarts.",
+                                 "warning stays until the drive comes back from a disconnect with the right values, or "
+                                 "the robot service restarts.",
                                  "Restart the robot service (it sends the configuration again); if it comes back, check "
                                  "that joint's CAN cable. The Drive parameters tab shows what the drive holds."),
     "DRIVE_PRODUCT_MISMATCH": _e(2115, "Drive is not the product the robot file names",

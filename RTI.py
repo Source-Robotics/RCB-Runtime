@@ -128,6 +128,7 @@ from utility import encoder_table
 # Loaded here, at start: the drive checks import it inside functions that first run IN a tick (250 / 3000 and a gripper
 # change) — a first import there read and compiled files in the loop (review D16, 2026-11-22).
 import utility.drive_checks  # noqa: E402,F401
+from utility import reconnect_check
 from utility.sound import SoundPlayer
 from utility.safety_monitor import COLLISION_MODES
 from utility.kt_init import resolve_and_preload_kt
@@ -1007,30 +1008,77 @@ def main():
         log_startup.info("each drive records its next fault itself: current, speed and position error at 1562 Hz, "
                          "0.5 s before it (read and saved in temp_data/drive_captures/)")
 
+    def _sent_to_drive(j):
+        """{parameter: value} RTI sends drive `j` at its start and after a reconnect, as the drive should hold it
+        (utility/drive_checks.sent_values): for the start-up check and the check after a reconnect."""
+        from utility.drive_checks import BRAKE, sent_values
+        if j == joint_num:
+            return sent_values(st.gripper_KPP, st.gripper_KPV, st.gripper_KIV, st.gripper_KPIQ, st.gripper_KIIQ,
+                               st.gripper_KP, st.gripper_KD, st.gripper_velocity_limit, st.gripper_Ilim,
+                               st.gripper_voltage_limit)
+        return sent_values(motor_KPP[j], motor_KPV[j], motor_KIV[j], motor_KPIQ[j], motor_KIIQ[j],
+                           motor_KP[j], motor_KD[j], motor_velocity_limit[j], motor_Ilim[j],
+                           motor_voltage_limit[j], brake=BRAKE,
+                           speed_estimate=motor_speed_estimate_hz[j],
+                           speed_estimate_kind=motor_speed_estimate_kind[j],
+                           setpoint_run_on=motor_setpoint_run_on_ms[j])
+
+    _reload_checks: dict = {}            # the drives that came back, until their settings are read back as sent
+
+    def _sent_after_reconnect(j):
+        """_sent_to_drive with the limits in force (a homing's, a freed joint's: the reload sends those) and the
+        watchdog time."""
+        from utility.drive_checks import CURRENT_LIMIT, VELOCITY_LIMIT, WATCHDOG_MS
+        sent = _sent_to_drive(j)
+        vel, cur = _limits_in_force.get(j, (None, None))
+        if vel is not None and cur is not None:
+            sent[VELOCITY_LIMIT], sent[CURRENT_LIMIT] = float(vel), float(cur)
+        sent[WATCHDOG_MS] = float(_sys['drive_watchdog_ms'])
+        return sent
+
+    def _check_reloaded_drives(tick):
+        """The settings of a drive that came back, read back and compared (utility/reconnect_check.py, 2026-12-16).
+        Wrong: all of them sent again, by the same reconnect reload. Still wrong after its last round: the warning
+        GAINS_MISMATCH_WARNING, until this drive is found right or RTI restarts. Called only while one is checked."""
+        judged = reconnect_check.step(_reload_checks, tick, param_read, shared_data.rti["old_data_warning"],
+                                      _sent_after_reconnect, homing=st.current_mode == RobotMode.HOMING)
+        if judged is None:
+            return
+        node, result, text = judged
+        label = f"J{node + 1}" if node < joint_num else "GRIPPER"
+        key = f"{label}:GAINS_MISMATCH_WARNING"
+        if result == "again":
+            log_can.warning("%s: back, but its drive does not hold what RTI sent: %s — all its settings are sent again",
+                            label, text)
+            _reconnect_pending[node] = True
+        elif result == "ok":
+            log_can.info("%s: back, and its drive holds every setting RTI sent", label)
+            if key in _drive_check_found:
+                _drive_check_found.remove(key)
+                _apply_base_warnings()
+        elif result == "wrong":
+            log_can.warning("%s: its drive still does not hold what RTI sent, after %d tries: %s", label,
+                            reconnect_check.ROUNDS, text)
+            if key not in _drive_check_found:
+                _drive_check_found.append(key)
+                _apply_base_warnings()
+        else:
+            log_can.warning("%s: back, but its settings could not all be checked: %s", label, text)
+
     def _drive_checks_at_start():
         """The start's drive checks (utility/drive_checks.py, 2026-11-17, user): each drive holds the gains and limits
         RTI sent (from the start-up read; when a homing ran meanwhile, all but the current limit — the homing sets its
         own; 2026-12-12, before: none), keeps the settings the robot XML expects in its own flash (2026-12-15), and
         is the product its XML's <driver_type> declares. Once, at DRIVE_CHECKS_TICK. A gains or settings mismatch is a
         warning; a product mismatch a hard error re-raised every tick (the arm cannot be enabled)."""
-        from utility.drive_checks import (BRAKE, BRAKE_ON_IDLE, GAIN_NAMES, KEPT, SETPOINT_RUN_ON, SPEED_AND_CURRENT,
+        from utility.drive_checks import (BRAKE_ON_IDLE, GAIN_NAMES, KEPT, SETPOINT_RUN_ON, SPEED_AND_CURRENT,
                                           gains_mismatches, kept_mismatches, kept_values, product_mismatch,
-                                          sent_values, without_homing_limit, without_missing_in_firmware)
+                                          without_homing_limit, without_missing_in_firmware)
         from utility.drive_params import READ, SLOTS, UNKNOWN
         vals, states = shared_data.rti["drive_params"], shared_data.rti["drive_params_state"]
-        nodes = [(f"J{j + 1}", j, sent_values(motor_KPP[j], motor_KPV[j], motor_KIV[j], motor_KPIQ[j], motor_KIIQ[j],
-                                              motor_KP[j], motor_KD[j], motor_velocity_limit[j], motor_Ilim[j],
-                                              motor_voltage_limit[j], brake=BRAKE,
-                                              speed_estimate=motor_speed_estimate_hz[j],
-                                              speed_estimate_kind=motor_speed_estimate_kind[j],
-                                              setpoint_run_on=motor_setpoint_run_on_ms[j]),
-                  cfg['motor_driver_type'][j])
-                 for j in range(joint_num)]
+        nodes = [(f"J{j + 1}", j, _sent_to_drive(j), cfg['motor_driver_type'][j]) for j in range(joint_num)]
         if active_CAN_gripper:
-            nodes.append(("GRIPPER", joint_num, sent_values(st.gripper_KPP, st.gripper_KPV, st.gripper_KIV,
-                                                            st.gripper_KPIQ, st.gripper_KIIQ, st.gripper_KP, st.gripper_KD,
-                                                            st.gripper_velocity_limit, st.gripper_Ilim,
-                                                            st.gripper_voltage_limit), cfg.get('gripper_driver_type')))
+            nodes.append(("GRIPPER", joint_num, _sent_to_drive(joint_num), cfg.get('gripper_driver_type')))
         read_done = float(shared_data.rti["drive_params_read"][0]) == 2.0
         homing_ran = bool(np.any(shared_data.rti["homing_status"]))
         found = []
@@ -4423,7 +4471,7 @@ def main():
         # Also skipped while silent — a config reload is a burst of CAN sends, and
         # it would fire on every node the moment flashing made them look stale.
         if not _bus_silent:
-            handle_motor_reconnect(
+            _reloaded_node = handle_motor_reconnect(
                 shared_data=shared_data,
                 Motor=Motor,
                 joint_num=joint_num,
@@ -4453,6 +4501,11 @@ def main():
                 motor_speed_estimate_kind=motor_speed_estimate_kind,
                 motor_setpoint_run_on_ms=motor_setpoint_run_on_ms,
             )
+            # a drive that came back: its settings read back, sent again if one is missing (2026-12-16)
+            if _reloaded_node is not None:
+                reconnect_check.reloaded(_reload_checks, _reloaded_node, _tick_now, not_before=DRIVE_CHECKS_TICK + 1)
+            if _reload_checks:
+                _check_reloaded_drives(_tick_now)
             # a drive whose board-id request was lost (a full CAN queue after the arm was unplugged, 2026-11-28) is
             # asked again every 2 s — the arm check, mastering and the dashboard's arm-changed banner need its id
             reask_board_ids(shared_data, Motor, joint_num, active_CAN_gripper)

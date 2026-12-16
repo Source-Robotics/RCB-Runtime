@@ -159,9 +159,12 @@ def handle_motor_reconnect(
     starves, every node flaps stale/fresh several times a second, and reloading all of them on every flap made
     one tick take 2 s. A reload is DEFERRED, never dropped: a driver that really lost power (and its config)
     still gets it, at most one cooldown late. reload_last_tick / reload_pending: per-node state (RTI owns it).
+
+    Returns the node reloaded in this call, or None (2026-12-16): RTI then reads its settings back
+    (utility/reconnect_check.py) and sets reload_pending again for a drive that does not hold them.
     """
     if startup_selfcheck != 1:
-        return
+        return None
 
     tick = int(shared_data.rti['loop_tick'][0])
     nodes = joint_num + (1 if active_CAN_gripper else 0)
@@ -199,7 +202,8 @@ def handle_motor_reconnect(
                 _reload_gripper(shared_data, Motor, joint_num, gripper_watchdog_rate, g_vel,
                                 g_cur, gripper_voltage_limit, gripper_KP, gripper_KD, gripper_KPIQ,
                                 gripper_KIIQ, gripper_KPV, gripper_KIV, gripper_KPP)
-            return
+            return i
+    return None
 
 
 def send_brake_on_idle(Motor, nodes):

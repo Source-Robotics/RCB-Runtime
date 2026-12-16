@@ -351,6 +351,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- A drive that comes back after a disconnect (its power, its CAN cable) is now checked to hold its settings. The robot
+  sent them again before too, but part of them could get lost unnoticed: after the drives' power was switched off and
+  on, two joints of a PAR6 ran on old PD gains. Now every gain, limit and the drive's watchdog time are read back, a
+  drive that holds another value is sent everything again, and one that is still wrong after three tries gets the
+  warning `GAINS_MISMATCH_WARNING`. Takes about 1 s for all drives, 2 s more for each try. Updating needs a full
+  service restart.
 - Logging out of the Pi no longer deletes the running robot's shared memory. By default Ubuntu deletes a user's shared
   memory when that user's last login session (SSH, VS Code) ends, and the robot software runs as that user. It kept
   working, but the dashboard said that the recorder was not responding, and a program restarted alone (for example with

@@ -23,7 +23,8 @@
   units = motor 21.5 / 40 / 60 mm), 200-254 a custom gripper. Another id: GRIPPER:GRIPPER_TOOL_MISMATCH, a hard error
   (the gripper XML's tool length, mass and collision model would be wrong for every move); 0 = not stored yet, a note.
   RTI checks it about once a second (RTI.py _gripper_tool_check), so storing the id clears it at once.
-Pure functions; RTI runs the first two once (RTI.py _drive_checks_at_start).
+Pure functions; RTI runs the first two once (RTI.py _drive_checks_at_start). The gains are checked again whenever a
+drive comes back after a disconnect (utility/reconnect_check.py, 2026-12-16).
 """
 from __future__ import annotations
 
@@ -31,10 +32,13 @@ import math
 
 PRODUCT_IDS = {"stepfoc": 1, "spectral-bldc": 2}
 PRODUCT_NAMES = {1: "STEPFOC", 2: "Spectral Micro"}
-GAIN_NUMBERS = (8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 50, 51, 94)
-GAIN_NAMES = {8: "Kpp", 9: "Kpv", 10: "Kiv", 11: "Kpiq", 12: "Kiiq", 13: "KP", 14: "KD", 15: "velocity limit",
-              16: "current limit", 17: "voltage limit", 18: "brake on idle", 50: "speed estimate's kind",
+GAIN_NUMBERS = (6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 50, 51, 94)
+GAIN_NAMES = {6: "watchdog time (ms)", 8: "Kpp", 9: "Kpv", 10: "Kiv", 11: "Kpiq", 12: "Kiiq", 13: "KP", 14: "KD",
+              15: "velocity limit", 16: "current limit", 17: "voltage limit", 18: "brake on idle", 50: "speed estimate's kind",
               51: "speed estimate (Hz)", 94: "setpoint run-on (ms)"}
+# Parameter 6, the drive's CAN watchdog time: judged after a reconnect (2026-12-16, utility/reconnect_check.py); the
+# start-up check does not ask for it.
+WATCHDOG_MS = 6
 # Parameter 51, the speed estimate (T8, 2026-12-01), and 50, its kind (2026-12-03): sent to a joint only when its robot
 # XML sets them; the speed and current loops are tuned with them. A joint found without them, or without its current
 # gains, is sent all of them again (RTI).
@@ -57,6 +61,7 @@ SINCE_FIRMWARE_111 = frozenset({SETPOINT_RUN_ON})
 # approach and the stall, RTI's back after each joint, sent with RTI's own velocity limit). A gripper's firmware
 # calibration pushes with a limit of its own and leaves 16 alone (drive firmware 110, Calibrate_gripper).
 CURRENT_LIMIT = 16
+VELOCITY_LIMIT = 15
 
 
 # The settings a drive keeps itself (firmware 112): {parameter: (the robot XML's config key, its name in the log)}
