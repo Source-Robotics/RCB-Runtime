@@ -221,7 +221,7 @@ def run():
             robot.enter_exec_mode(wait=True)
             target = list(stopped)
             target[1] += 3.0                      # a small, unambiguous J1 nudge
-            robot.move_joints(*target, profile="trapezoid", speed=args.start_speed)
+            robot.move_joints(*target, speed=args.start_speed)
             robot.wait_idle(timeout=60.0)
             landed = np.array([float(v) for v in robot.get_joints()])
             rerr = float(np.abs(landed - np.array(target)).max())

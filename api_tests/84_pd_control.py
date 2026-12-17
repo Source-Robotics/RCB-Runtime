@@ -10,6 +10,7 @@
   C. a position stream (SOFT_RTI, 50 Hz), in PID and then in PD: the same move as one slow wave; the next
      rti_connect() starts in PID again
   D. the way back: this client gives up control with the programs in PD and J5 softer -> PID and the default
+  E. C's wave in hard RTI (250 Hz, each target with its send time), in PID and then in PD (2026-12-17)
 
 The arm: from the start pose [0, -105, 165, 0, -40, 180] J1 +15, J2 +6, J3 -6, J4 +10, J5 +10, J6 +20 deg and back;
 the lowest point of the arm stays 61 mm over the table, also with every joint several degrees off. PD is soft: a joint
@@ -22,7 +23,7 @@ In the simulator first (the robot service stopped, vcan0 up):
 On the arm:
     cd ~/Desktop/RCB-Runtime && .venv/bin/python api_tests/84_pd_control.py --go            # 10 %
     cd ~/Desktop/RCB-Runtime && .venv/bin/python api_tests/84_pd_control.py --go --speed 50 # then
-Options: --parts a,b,c,d. Runs on the robot itself (it reads the shared memory). Exit 0 = all passed, 1 = a check
+Options: --parts a,b,c,d,e. Runs on the robot itself (it reads the shared memory). Exit 0 = all passed, 1 = a check
 failed, 2 = refused.
 """
 import math
@@ -40,7 +41,8 @@ from robotclient import CommandRejected                                         
 N = 6
 MOVE_DEG = [15.0, 6.0, -6.0, 10.0, 10.0, 20.0]
 OUT_DEG = [a + b for a, b in zip(START_POSE_DEG, MOVE_DEG)]
-STREAM_HZ = 50
+STREAM_HZ = 50                # SOFT_RTI
+HARD_HZ = 250                # hard RTI: one target per robot tick
 STREAM_S = 6.0
 OFF_MAX_DEG = 8.0            # a joint resting further off its target in PD than this: something else is wrong
 fails = []
@@ -207,20 +209,27 @@ def part_b(robot, args):
     check("PID again: on its target", max(abs(a - b) for a, b in zip(robot.get_joints(), START_POSE_DEG)) < 1.0)
 
 
-def stream(robot, mode):
-    """One wave out and back, 50 Hz, the robot interpolating."""
-    before = None if mode == "pid" else lambda: robot.rti_set_control_mode(mode)
-    with rti_session(robot, rate_hz=STREAM_HZ, before_claim=before) as (rti, first):
+def stream(robot, mode, hard=False):
+    """One wave out and back: SOFT_RTI at 50 Hz, the robot interpolating, or hard RTI at 250 Hz, every target played as it
+    is. Each target carries the clock reading it was computed from (hard RTI judges the stream by those times)."""
+    rate, in_mode = (HARD_HZ, "RTI") if hard else (STREAM_HZ, "SOFT_RTI")
+
+    def before():
+        robot.wait_mode(in_mode, timeout=3.0)                   # never stream under the other contract
+        if mode != "pid":
+            robot.rti_set_control_mode(mode)
+
+    with rti_session(robot, rate_hz=None if hard else rate, before_claim=before) as (rti, first):
         q0 = list(first["j_p"])
-        pace = Pacer(STREAM_HZ)
+        pace = Pacer(rate)
         t0 = time.monotonic()
         with Watch() as w:
-            while (t := time.monotonic() - t0) < STREAM_S:
+            while (t := (now := time.monotonic()) - t0) < STREAM_S:
                 share = 0.5 * (1.0 - math.cos(2.0 * math.pi * t / STREAM_S))
-                rti.send_joint_position([q + share * math.radians(d) for q, d in zip(q0, MOVE_DEG)])
+                rti.send_joint_position([q + share * math.radians(d) for q, d in zip(q0, MOVE_DEG)], timestamp=now)
                 pace()
-            for _ in range(STREAM_HZ // 2):                     # the last target held, then read how far off it is
-                rti.send_joint_position(q0)
+            for _ in range(rate // 2):                          # the last target held, then read how far off it is
+                rti.send_joint_position(q0, timestamp=time.monotonic())
                 pace()
     want = 1.0 if mode == "pd" else 0.0
     check(f"{mode.upper()}: the whole stream sent in {mode.upper()}", w.marks() == {want}, w.marks())
@@ -231,15 +240,26 @@ def stream(robot, mode):
     check(f"{mode.upper()}: no error", not errors_of(robot), errors_of(robot))
 
 
-def part_c(robot):
-    print("\nC. a position stream, in PID and in PD")
+def streams(robot, modes, hard):
+    robot.move_joints(START_POSE_DEG, speed=10)
+    robot.wait_idle(timeout=60)
     robot.enter_idle_mode(wait=True)
-    for mode in ("pid", "pd", "pid"):                           # the third: a new rti_connect() starts in PID by itself
-        stream(robot, mode)
+    for mode in modes:
+        stream(robot, mode, hard)
         time.sleep(0.5)
     robot.enter_exec_mode(wait=True)
     robot.move_joints(START_POSE_DEG, speed=10)
     robot.wait_idle(timeout=60)
+
+
+def part_c(robot):
+    print("\nC. a position stream (SOFT_RTI), in PID and in PD")
+    streams(robot, ("pid", "pd", "pid"), hard=False)            # the third: a new rti_connect() starts in PID by itself
+
+
+def part_e(robot):
+    print("\nE. a position stream in hard RTI, in PID and in PD")
+    streams(robot, ("pid", "pd"), hard=True)
 
 
 def part_d(robot, args):
@@ -265,11 +285,11 @@ def part_d(robot, args):
 
 def main():
     p = parser("84: PD control in programs and a real-time stream, next to PID")
-    p.add_argument("--parts", default="a,b,c,d")
+    p.add_argument("--parts", default="a,b,c,d,e")
     args = p.parse_args()
     if not args.go:
         print(f"Nothing moved. With --go: {START_POSE_DEG} -> {OUT_DEG} deg and back, several times, at {args.speed:g} % "
-              "(part C as a 6 s wave); someone at the E-stop.")
+              "(parts C and E as 6 s waves); someone at the E-stop.")
         return 2
     interrupt_on_hangup()
     robot = connect(args)
@@ -291,6 +311,9 @@ def main():
             part_c(robot)
         if "d" in parts:
             part_d(robot, args)
+        if "e" in parts:
+            robot.enter_exec_mode(wait=True)                    # D gave control up
+            part_e(robot)
     except BaseException:
         try:
             robot.stop()
