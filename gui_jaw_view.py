@@ -22,7 +22,7 @@ import numpy as np
 from project_paths import PAR6_DESCRIPTION_DIR
 
 # the gripper's collision file -> its URDF in the package
-URDF_OF = {"MSG_collision.json": "par6_msg.urdf", "SSG48_collision.json": "par6_ssg48.urdf"}
+URDF_OF = {"MSG_collision.json": "par6_msg.urdf", "SSG48_collision.json": "par6_ssg48_stock.urdf"}   # stock = the fin-ray jaws
 # the CAD's gap between the jaws' inner faces when fully OPEN (URDF 0), from the package's meshes (2026-10-07): MSG jaw1 /
 # jaw2 inner faces at y = -52.1 / +52.1 mm; SSG48 fingertips at -23.7 / +23.7 mm. api_tests/62 uses the same numbers.
 OPEN_GAP_MM = {"MSG_collision.json": 104.2, "SSG48_collision.json": 47.4}
@@ -46,8 +46,8 @@ def cad_for(collision_file: str | None, package_dir: str = str(PAR6_DESCRIPTION_
     root = ET.parse(os.path.join(package_dir, name)).getroot()
     links = {l.get("name"): l for l in root.findall("link")}
 
-    def mesh_of(link):
-        m = links[link].find("visual/geometry/mesh")
+    def mesh_of(link, kind="visual"):
+        m = links[link].find(f"{kind}/geometry/mesh")
         return m.get("filename").split("meshes/", 1)[1]
 
     jaws, tool = [], None
@@ -64,7 +64,8 @@ def cad_for(collision_file: str | None, package_dir: str = str(PAR6_DESCRIPTION_
                      "far": lo if abs(lo) > abs(hi) else hi})
     if tool is None or not jaws:
         return None
-    return {"body": mesh_of(tool), "jaws": jaws, "stroke_m": abs(jaws[0]["far"]), "open_gap_mm": OPEN_GAP_MM[collision_file]}
+    # the body as ONE mesh is its collision mesh: for colours its visual is split (the MSG: housing, lens, motor)
+    return {"body": mesh_of(tool, "collision"), "jaws": jaws, "stroke_m": abs(jaws[0]["far"]), "open_gap_mm": OPEN_GAP_MM[collision_file]}
 
 
 def jaw_pose(jaw: dict, closed: float) -> tuple[np.ndarray, np.ndarray]:

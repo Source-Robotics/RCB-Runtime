@@ -50,13 +50,18 @@ tool, the J6 JOINT frame (Pinocchio's oMi[6], before any gripper's link-6 transf
 URDF. Joint angles: urdf = sign * ours + offset (see URDF_SIGN / URDF_OFFSET_DEG).
 
 Source (2026-10-07, the user: "use stuff from that folder from now on for everything"): Source Robotics' PAR6 description
-package 2.0, `~/Desktop/PAR6 Description/urdf/par6_description` (par6_flange / par6_msg / par6_ssg48.urdf). Its DH.md is
+package, `~/Desktop/PAR6 Description/urdf/par6_description` (par6_flange / par6_msg / par6_ssg48_stock.urdf; the pieces
+were fitted from 2.0, and 3.0 has the same meshes, byte for byte, and the same joint frames). Its DH.md is
 authoritative: TH1-TH6 ARE the real robot's joint coordinates and positive simulated motion is positive hardware motion,
 theta2 = TH2 - 90 deg, theta3 = TH3 + 180, theta6 = TH6 + 180, wrist_3_link IS DH frame 6. Our DH (robots/PAR6.py) has no
 angle offsets (theta = our angle), so TH = ours - [0, -90, 180, 0, 0, 180] (our home is TH = 0): sign +1, offset -home.
 Checked: J1-J5 link frames identical to the old PAR6 model's (1e-15); our DH tool frame equals the package's `tcp`
 to 0.004 mm / 0.001 deg (MSG). The OLD mapping, found by matching joint axes, had J6's offset as a free guess (0) and put the
 MSG gripper turned 180 deg about its own axis — the bug this package fixed. Meshes are byte-identical to the old ones.
+
+Since 2.17 the package splits each jaw's collision into six contact pieces for simulators. `cad_urdf` puts the jaw's own
+CAD mesh back: the pieces leave parts of it out, and everything here counts on one mesh per link. The package's `par6_ssg48` has
+solid jaws; ours are the fin-ray ones of `par6_ssg48_stock` (2026-12-17).
 
 The jaws (prismatic, MSG 52.5 mm / SSG48 23.5 mm of stroke each) are fitted over their WHOLE stroke: each piece is the hull
 of itself at both ends of the travel, which contains every position in between — never optimistic for an open gripper.
@@ -97,10 +102,10 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
 
 from project_paths import PAR6_DESCRIPTION_DIR                                 # noqa: E402
-REF = str(PAR6_DESCRIPTION_DIR)                                                # Source Robotics' PAR6 package 2.0
+REF = str(PAR6_DESCRIPTION_DIR)                                                # Source Robotics' PAR6 package
 URDF = {"flange": (f"{REF}/par6_flange.urdf", REF),
         "msg": (f"{REF}/par6_msg.urdf", REF),
-        "ssg48": (f"{REF}/par6_ssg48.urdf", REF)}
+        "ssg48": (f"{REF}/par6_ssg48_stock.urdf", REF)}
 GRIPPER_FILE = {"flange": "Flange", "msg": "MSG", "ssg48": "SSG48"}                # grippers/<name>_collision.json
 OUT_DIR = os.path.join(_ROOT, "temp_data", "self_collision")
 # robot degrees -> URDF degrees: the package's TH = ours - our home pose (DH.md; see the module docstring)
@@ -127,9 +132,28 @@ def read_stl(path):
     return np.ascontiguousarray(a["v"]).reshape(-1, 3, 3).astype(np.float64)
 
 
+def cad_urdf(urdf):
+    """The URDF's root with ONE collision mesh per link: a link whose collision is split into several pieces (the
+    package's jaws: six contact pieces for simulators) gets its visual mesh, the CAD they were made from. Reading only
+    the first piece would make the jaw a sixth of its size, and nothing would say so."""
+    root = ET.parse(urdf).getroot()
+    for link in root.findall("link"):
+        pieces = link.findall("collision")
+        if len(pieces) < 2:
+            continue
+        cad = link.findall("visual")
+        if len(cad) != 1 or cad[0].find("geometry/mesh") is None:
+            raise ValueError(f"{urdf}: {link.get('name')} has {len(pieces)} collision pieces and no single CAD mesh")
+        for c in pieces:
+            link.remove(c)
+        whole = ET.SubElement(link, "collision")
+        whole.extend([e for e in cad[0] if e.tag in ("origin", "geometry")])
+    return root
+
+
 def link_meshes(urdf, pkg):
     """[(link name, triangles in the link frame)] for every link with collision geometry, in URDF order."""
-    root = ET.parse(urdf).getroot()
+    root = cad_urdf(urdf)
     out = []
     for link in root.findall("link"):
         c = link.find("collision")
@@ -594,10 +618,11 @@ class UrdfModel:
         self.pin = pin
         self.model = pin.buildModelFromUrdf(urdf)
         self.data = self.model.createData()
-        self.geom = pin.buildGeomFromUrdf(self.model, urdf, pin.GeometryType.COLLISION, package_dirs=[pkg])
+        self.geom = pin.buildGeomFromUrdfString(self.model, ET.tostring(cad_urdf(urdf), encoding="unicode"),
+                                                pin.GeometryType.COLLISION, package_dirs=[pkg])
         # a joint beyond the six arm joints (a gripper's prismatic jaws) stays at 0: its link is part of the tool.
         # tool_fold[j] = the placement of joint j's link in the TOOL LINK's frame (4x4) — the link with geometry on
-        # joint 6, which in package 2.0 hangs on fixed joints (wrist_3_link -> flange -> gripper, a 180 deg turn about
+        # joint 6, which in the package hangs on fixed joints (wrist_3_link -> flange -> gripper, a 180 deg turn about
         # y), so it is NOT joint 6's own frame. (Collision origins are identity in these URDFs: link frame = geometry.)
         tool_geo = next((g for g in self.geom.geometryObjects if g.parentJoint == 6), None)
         H = tool_geo.placement if tool_geo is not None else pin.SE3.Identity()

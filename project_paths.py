@@ -54,7 +54,7 @@ if os.environ.get("RCB_LOGS_DIR"):
 # ─── Common files ────────────────────────────────────────────────────────────
 SYSTEM_XML     = CONFIG_DIR  / "system.xml"           # Top-level: selects active robot
 CELLS_DIR      = CONFIG_DIR  / "cells"                # Safety-zone cell files, chosen by <active_cell>
-# Source Robotics' PAR6 description package 2.0 (URDFs + meshes) — the source of the self-collision geometry (user,
+# Source Robotics' PAR6 description package (URDFs + meshes) — the source of the self-collision geometry (user,
 # 2026-10-07: "use it for everything"); outside the repo. tools/self_collision_capsules.py and the dashboard's jaw view.
 PAR6_DESCRIPTION_DIR = PROJECT_ROOT.parent / "PAR6 Description" / "urdf" / "par6_description"
 FILTER_CONFIG_PATH = CONFIG_DIR / "filters.xml"       # Per-signal filter specs (utility/filter_config.py); hot-reloaded by reload_filters

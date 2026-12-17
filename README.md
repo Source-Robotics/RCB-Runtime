@@ -428,7 +428,7 @@ command or a new field does not change it.
   revision with `<hardware_revision>`, for example `v1.0`. The Versions card and
   `robot.get_versions()` show it.
 - **Description package:** the robot XML names the oldest description package its
-  models are made from, with `<description_package min="2.0"/>`. The Versions card
+  models are made from, with `<description_package min="3.0"/>`. The Versions card
   marks an older package, and the self-collision geometry tool refuses to use one.
 - **Control box:** the control box board does not report its own version yet, so
   the PCB version stays declared in `config/system.xml`.

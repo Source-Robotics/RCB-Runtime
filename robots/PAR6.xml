@@ -2,7 +2,7 @@
 
     <name>PAR6</name> <!-- Name of the robot.-->
     <hardware_revision>v1.0</hardware_revision> <!-- This arm's hardware revision (2026-10-21, versioning V4): the Versions card and get_versions show it. vMAJOR.MINOR: MINOR = parts still interchangeable, MAJOR = not. -->
-    <description_package min="2.0"/> <!-- The oldest PAR6 description package (URDF / meshes) this arm's models and self-collision geometry are made from: tools/self_collision_capsules.py refuses an older one, the Versions card marks it. -->
+    <description_package min="3.0"/> <!-- The oldest PAR6 description package (URDF / meshes) this arm's models and self-collision geometry are made from: tools/self_collision_capsules.py refuses an older one, the Versions card marks it. 3.0 (2026-12-17, was 2.0): the first with this arm's limits and named poses; meshes and joint frames as in 2.0. -->
     <active_gripper>MSG_small_motor_150mm_rail</active_gripper> <!-- FALLBACK only: config/system.xml takes precedence and is what normally selects the gripper. Must match a filename in the grippers/ folder (e.g. MSG_small_motor_150mm_rail -> grippers/MSG_small_motor_150mm_rail.xml). Keep it in step with system.xml — the gripper drives kt, stroke, homing offsets AND the driver_type that firmware flashing checks against. -->
     <server_port>8080</server_port> <!-- NOT USED: no code reads it (review K6, 2026-11-20) -->
     <network_mode>ethernet</network_mode> <!-- NOT USED: no code reads it (review K6, 2026-11-20; it listed ethernet, wifi, offline) -->
