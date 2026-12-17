@@ -226,6 +226,11 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Changed
 
+- **A normal stop takes longer and goes further.** `stop()` and `pause()` without a kind are now the smooth stop (Added,
+  above): from full speed a PAR6's joint turns about two to four times as far as in a stop that brakes at full force at once,
+  J1 113° in 1.25 s instead of 28° in 0.31 s. In a program the arm stays on its planned path while it brakes. Where the
+  stopping distance matters, use `stop(kind="quick")`, or set `<stop_kind>` in `config/system.xml` to `quick`. The E-stop
+  button stops the arm at once, as before.
 - Jogs in PD control (`set_jog_control_mode("pd")`) always have the friction feedforward: the robot adds the torque each
   joint's friction takes, which PD cannot overcome by itself. Measured on PAR6 in slow jogs, J1 to J4 and J6 lag 4 to 10
   times less. `set_friction_ff()` and `<dynamics_feedforward><friction>` in `config/system.xml` now switch it in PID
