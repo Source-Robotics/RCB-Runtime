@@ -266,7 +266,9 @@ class SoundPlayer:
         if kind == "param":
             m.Send_Parameter(item[2], item[3])
         elif kind == "clear":
-            m.Send_Sound_Clear()
+            # Everything off, the sounding note too (2026-12-16). Until then op 6, which empties the queue only: a tune
+            # silenced in the middle of a note left that note sounding until the next tune.
+            m.Send_Sound_Stop()
         elif kind == "event":
             m.Send_Sound_Event(item[2], item[3], item[4])
         else:

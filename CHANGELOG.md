@@ -356,6 +356,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- A robot sound stopped in the middle of a note (a Stop, a Disable, an error, or a move beginning) left that note
+  sounding until the next sound; on the `q` axis the note is also a small torque. Now it stops at once.
 - A drive that comes back after a disconnect (its power, its CAN cable) is now checked to hold its settings. The robot
   sent them again before too, but part of them could get lost unnoticed: after the drives' power was switched off and
   on, two joints of a PAR6 ran on old PD gains. Now every gain, limit and the drive's watchdog time are read back, a
