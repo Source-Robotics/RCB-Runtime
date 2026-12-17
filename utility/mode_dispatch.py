@@ -707,7 +707,8 @@ def _add_friction_ff(ctx, output):
     torque and publish it in joint_friction_comp_torque (Nm; dispatch_step clears it every tick).
 
     It follows the tick's control law (2026-12-16, the user): ALWAYS in PD, which has no integral to overcome friction
-    (measured in jogs: 4-10 x less lag on J1-J4 and J6, TODO/pd_mode_plan.md); in PID only behind
+    (measured in jogs: 4-10 x less lag on J1-J4 and J6, TODO/pd_mode_plan.md) — but for a PC that streams with its own
+    dynamics (output.friction_feedforward False: rti_set_dynamics_ff "off"); in PID only behind
     rti['friction_ff_enabled'] (start state system.xml <dynamics_feedforward><friction>, OFF as shipped: no gain there).
 
     On the COMMANDED speed (output.vel_rad): EXEC, JOG and RTI / SOFT_RTI position and velocity commands — no feedback, so
@@ -720,7 +721,8 @@ def _add_friction_ff(ctx, output):
     if v is None:
         return
     fm = getattr(ctx, 'friction_model', None)
-    if fm is None or (output.mode != "pd" and ctx.shared_data.rti['friction_ff_enabled'][0] <= 0.5):
+    if fm is None or not (output.friction_feedforward if output.mode == "pd"
+                          else ctx.shared_data.rti['friction_ff_enabled'][0] > 0.5):
         return
     n = ctx.joint_num
     buf = _fric_buffer(n)

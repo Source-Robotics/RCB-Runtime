@@ -56,7 +56,7 @@ _CMD_NAMES = {CMD_JOINT_POSITION: "position", CMD_JOINT_VELOCITY: "velocity", CM
 _HARD_RTI_TYPES = (CMD_JOINT_POSITION, CMD_JOINT_VELOCITY, CMD_JOINT_TORQUE, CMD_STOP)
 _SOFT_RTI_TYPES = (CMD_JOINT_POSITION, CMD_STOP)
 from utility.signal_filters import create_filter_bank, apply_filter_bank
-from utility.tick_types import TickResult, ControlOutput
+from utility.tick_types import CONTROL_MODES, ControlOutput, TickResult
 
 # Ruckig does the position rate limiting (plan §11b). Imported defensively because the
 # handler must still load — and still clamp to the soft joint limits — on a machine where
@@ -558,6 +558,9 @@ class RTIModeHandler:
         # torque controller can turn it off for the duration of its session without changing
         # what IDLE or JOG do when it lets go.
         self.gravity_comp_enabled = True
+        # How the drives follow POSITION commands, the stop's braking and the hold: "pid" or "pd" (set_control_mode,
+        # 2026-12-16). Velocity and torque commands give PD no position to hold on to: they are always "pid".
+        self.control_mode = "pid"
         self._trq = np.zeros(joint_num, dtype=np.float64)   # command + gravity, preallocated
 
         def _limit(arr, fallback):
@@ -1344,7 +1347,7 @@ class RTIModeHandler:
             self._hold_frozen = True
             self._raise_stop_errors()
         out = self._out
-        out.mode = "pid"
+        out.mode = self.control_mode
         out.pos_rad = q
         out.vel_rad = self._rl_v
         out.acc_rad = self._rl_a                          # published, not fed forward
@@ -1378,7 +1381,7 @@ class RTIModeHandler:
         out.vel_rad = self._zeros
         out.acc_rad = None
         out.trq_nm = self._add_gravity(ctx, None)
-        out.mode = "pid"
+        out.mode = self.control_mode
         out.target_pos_rad = None
         out.target_vel_rad = None
         out.target_acc_rad = None
@@ -1392,10 +1395,11 @@ class RTIModeHandler:
         PC never sends it (plan §2.3).
         """
         out = self._out
-        out.mode = "pid"
         out.acc_rad = None
         out.target_acc_rad = None
         ct = self.last_cmd_type
+        out.mode = self.control_mode if ct == CMD_JOINT_POSITION else "pid"
+        out.friction_feedforward = self.dynamics_ff_source != "off"      # PD: "off" = the PC computes its own
 
         # Low-pass first, then rate-limit: the filter shapes the request, the limiter
         # enforces what the arm can physically do. Doing it the other way round would let
@@ -2758,13 +2762,17 @@ class RTIModeHandler:
     def reset_safety_switches(self):
         """Every rti_connect starts with the four safety switches at their start values (2026-10-24, user: "Reset the 4
         safety switches"): the rate limiter, the start-pose check and RTI gravity comp ON, the TCP cap from the robot
-        XML. A PC that switched one off left the next session — from any PC — without it until RTI restarted. Tuning
-        (low-pass, generator, gains, pace) carries over."""
+        XML — and, since 2026-12-16, with PID control (set_control_mode). A PC that switched one off left the next
+        session — from any PC — without it until RTI restarted. Tuning (low-pass, generator, gains, pace) carries
+        over."""
         back = [name for name, on in (("the rate limiter", self.rate_limit_enabled),
                                       ("the start-pose check", self.start_pose_check_enabled),
                                       ("RTI gravity comp", self.gravity_comp_enabled)) if not on]
         if self.tcp_vel_limit != self._tcp_vel_limit_start:
             back.append(f"the TCP cap ({self._tcp_vel_limit_start:g} m/s, 0 = none)")
+        if self.control_mode != "pid":
+            back.append("PID control")
+            self._apply_control_mode("pid")
         self.rate_limit_enabled = self.start_pose_check_enabled = self.gravity_comp_enabled = True
         self.tcp_vel_limit = self._tcp_vel_limit_start
         if back:
@@ -2780,6 +2788,37 @@ class RTIModeHandler:
         self.start_pose_check_enabled = bool(enabled)
         (logger.info if enabled else logger.warning)("Start-pose check %s", "ENABLED" if enabled else "DISABLED")
 
+    def set_control_mode(self, mode, gravity_on=True):
+        """How the drives follow this PC's position commands: "pid" (their position and speed loops with an integral) or
+        "pd" (stiffness and damping). Only between rti_connect and rti_claim, or once a stop has ended, and "pd" only with
+        gravity compensation on (`gravity_on`: the robot-wide switch; this session's own too). Every rti_connect starts
+        with "pid" (reset_safety_switches). -> True, or False when refused (the reason to on_refuse)."""
+        key = str(mode).strip().lower()
+        why = None
+        if key not in CONTROL_MODES:
+            why = f"{mode!r} (expected one of {', '.join(CONTROL_MODES)})"
+        elif key == self.control_mode:
+            return True
+        elif self.sub_state is None:
+            why = "no PC is connected, and every rti_connect() starts in PID: set it after rti_connect()"
+        elif self.sub_state != 'connected':
+            why = "a PC drives the arm: set it before rti_claim(), or once rti_release() has brought the arm to rest"
+        elif key == "pd" and not (gravity_on and self.gravity_comp_enabled):
+            why = "PD needs gravity compensation, which is off: the arm would sag. Switch it on first"
+        if why is not None:
+            self._refuse_setting("rti_set_control_mode refused: %s", why)
+            return False
+        self._apply_control_mode(key)
+        return True
+
+    def _apply_control_mode(self, mode):
+        """PD -> PID holds where the arm IS from the next tick: PD rests off its target, and PID would pull that out at
+        full stiffness, through whatever holds the arm off it."""
+        self.control_mode = mode
+        if mode == "pid":
+            self._hold_frozen = False
+        logger.info("position commands in %s control", mode.upper())
+
     def set_gravity_comp(self, enabled):
         """RTI-scoped gravity-compensation toggle (default ON).
 
@@ -2787,7 +2826,12 @@ class RTIModeHandler:
         also receives ours would apply it twice. It does NOT touch the robot-wide
         rti['gravity_comp_enabled'] flag, so IDLE and JOG are unaffected when the PC
         disconnects; the robot-wide flag still wins over this one if the operator has it off.
+        Refused off in PD control: nothing else holds the arm's weight there.
         """
+        if not enabled and self.control_mode == "pd":
+            self._refuse_setting("rti_set_gravity_comp refused: position commands are set to PD control, which needs it "
+                                 "to hold the arm's weight: rti_set_control_mode(\"pid\") first")
+            return
         self.gravity_comp_enabled = bool(enabled)
         logger.info("Gravity compensation %s", "ENABLED" if enabled else "DISABLED")
 

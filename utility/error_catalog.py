@@ -169,9 +169,10 @@ CATALOG = {
                       "the robot XML)."),
     "JOINT_SWING_WARNING": _e(1211, "Joint swinging at full current",
                               "The joint was commanded to stand still, but it swung to and fro: its motor pushed at full "
-                              "current one way, the other way and back. The check runs in warn-only mode.", _WARN,
-                              "Press the E-stop if it goes on: a swing like this does not end by itself. Set the check "
-                              "to stop."),
+                              "current one way, the other way and back. The check only warns in warn mode and in PD "
+                              "control, where shaking the arm by hand looks the same.", _WARN,
+                              "Press the E-stop if it goes on with nobody touching the arm. Then set the check to stop, or "
+                              "in PD control lower the joint's stiffness."),
     "ZONE_VIOLATION": _e(1301, "Safety zone violated",
                          "The tool or a tool sphere left an allowed zone or entered a forbidden zone of the active "
                          "cell. The message names the zone.",

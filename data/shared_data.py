@@ -653,6 +653,7 @@ def setup(joints: int = 6, force_reinit: bool = False):
         # on every set_* call from the ZMQ command handler.
         ("jog_profile_idx",  1),               # 0=trapezoidal, 1=scurve
         ("jog_control_mode", 1),               # 0=pid, 1=pd
+        ("exec_control_mode", 1),              # 0=pid, 1=pd: programs (ExecHandler.set_control_mode; 0 at every RTI start)
     ]:
         shm, arr = _attach_or_create(name, np.int32, count)
         rti_shms[name] = shm

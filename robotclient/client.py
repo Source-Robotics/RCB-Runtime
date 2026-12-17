@@ -1203,8 +1203,10 @@ class RobotClient:
                 rest, and in a session use `rti_set_gravity_comp()`.
             BAD_ARGS: The value was not true or false (1 / 0); this client always
                 sends one of them.
-            RTI_REFUSED: Switching it off while jogs are set to PD control
-                (`set_jog_control_mode()`): PD needs it to hold the arm's weight.
+            RTI_REFUSED: Switching it off while jogs, programs or a real-time
+                session's position commands are set to PD control
+                (`set_jog_control_mode()`, `set_exec_control_mode()`,
+                `rti_set_control_mode()`): PD needs it to hold the arm's weight.
             RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
                 responding. The command may still have taken effect.
 
@@ -1579,9 +1581,10 @@ class RobotClient:
     def set_friction_ff(self, enabled: bool) -> Any:
         """Switch the friction feedforward in PID control on or off.
 
-        One switch for the whole robot. PD control (jogs set to `"pd"` with
-        `set_jog_control_mode()`) always has the feedforward, whatever this switch
-        says.
+        One switch for the whole robot. PD control (`set_jog_control_mode()`,
+        `set_exec_control_mode()`, `rti_set_control_mode()`) has the feedforward
+        whatever this switch says; only a real-time session that sets
+        `rti_set_dynamics_ff()` to `"off"` goes without it.
 
         With it on, the robot adds the torque each joint's friction takes at the
         commanded speed, from the friction model in the robot XML (per joint
@@ -1632,7 +1635,7 @@ class RobotClient:
 
         See also:
             `set_friction_comp()`, `set_inertia_comp()`, `set_coriolis_comp()`,
-            `set_jog_control_mode()`
+            `set_jog_control_mode()`, `set_exec_control_mode()`
 
         Examples:
             >>> robot.set_friction_ff(True)
@@ -1961,6 +1964,8 @@ class RobotClient:
         Errors:
             BAD_ARGS: The value is not true or false (1 / 0), or the message did
                 not carry exactly one value; this client always sends one.
+            RTI_REFUSED: Switching it off while position commands are in PD control
+                (`rti_set_control_mode()`): PD needs it to hold the arm's weight.
             RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
                 responding. The command may still have taken effect.
 
@@ -1980,6 +1985,66 @@ class RobotClient:
         """
         self._immediate("rti_set_gravity_comp", [1 if enabled else 0])
 
+    def rti_set_control_mode(self, mode: str) -> None:
+        """Set how the drives follow a position stream: PID or PD control.
+
+        - `"pid"`: each drive runs its own position and speed loops, with an
+          integral term that pulls the joint onto your target.
+        - `"pd"`: each joint is a spring with a damper: the drive pushes it toward
+          your target with a stiffness and a damping (`set_joint_stiffness()`),
+          without an integral term. The arm gives way when something pushes it.
+          Friction leaves each joint off its target, by its friction divided by its
+          stiffness.
+
+        It acts on position commands, on the braking when a stream stops and on the
+        hold after it. Velocity and torque commands give PD control no position to
+        hold on to: they stay as they are. In PD control the robot adds the torque
+        each joint's friction takes at the commanded speed, unless
+        `rti_set_dynamics_ff()` is `"off"`.
+
+        Set it between `rti_connect()` and `rti_claim()`, or after `rti_release()`
+        once the arm is at rest. The arm does not move: PID control holds it where
+        it stands. Letter case does not matter.
+
+        Args:
+            mode: `"pid"` or `"pd"`.
+
+        Defaults:
+            `"pid"`, set at every `rti_connect()`.
+
+        Raises:
+            CommandRejected: The robot refused it: the name is neither `"pid"` nor
+                `"pd"`, or another client holds control. Or RTI refused it or did not
+                answer within 1 s (`Errors:`).
+            RobotTimeout: The robot did not answer within 5 s.
+            RobotConnectionError: The client is not connected.
+
+        Errors:
+            BAD_ARGS: `mode` is neither `"pid"` nor `"pd"`.
+            RTI_REFUSED: No PC is connected, a PC drives the arm or its stop still
+                brakes, or `"pd"` while gravity compensation is off
+                (`set_gravity_comp()`, `rti_set_gravity_comp()`). The message says
+                why.
+            RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
+                responding. The command may still have taken effect.
+
+        Note:
+            PD control brakes against the difference from the commanded speed. With
+            the rate limiter off (`rti_set_rate_limiter()`) the drives get the speed
+            you send: a stream that sends none then trails far behind its targets.
+
+        See also:
+            `set_joint_stiffness()`, `set_exec_control_mode()`, `rti_claim()`,
+            `rti_set_dynamics_ff()`, `rti_set_gravity_comp()`
+
+        Examples:
+            >>> robot.rti_connect(rate_hz=50, wait=True)
+            >>> robot.rti_set_control_mode("pd")
+            >>> robot.set_joint_stiffness(5, 2.5)
+            >>> robot.rti_disconnect(wait=True)
+        """
+        self._immediate("rti_set_control_mode", [str(mode).strip()])
+
     def rti_set_dynamics_ff(self, source: str) -> None:
         """Choose the inertia and Coriolis feedforward of real-time streams.
 
@@ -1990,7 +2055,9 @@ class RobotClient:
         tracking from about 25 Hz up and comes too late below about 10 Hz; noise
         in your targets shows as torque ripple. The robot-wide `set_inertia_comp()`
         and `set_coriolis_comp()` must be on too. With `"off"` nothing is fed
-        forward: choose it when your PC computes its own dynamics.
+        forward: choose it when your PC computes its own dynamics. In PD control
+        (`rti_set_control_mode()`) `"off"` also leaves out the friction torque the
+        robot otherwise adds there.
 
         It acts on position streams while the rate limiter is on; velocity and
         torque commands get none. `rti_connect()` sets it again: call this after
@@ -2018,7 +2085,8 @@ class RobotClient:
                 responding. The command may still have taken effect.
 
         See also:
-            `set_inertia_comp()`, `set_coriolis_comp()`, `rti_set_gravity_comp()`
+            `set_inertia_comp()`, `set_coriolis_comp()`, `rti_set_gravity_comp()`,
+            `rti_set_control_mode()`
 
         Examples:
             >>> robot.rti_connect(rate_hz=50, wait=True)
@@ -3557,6 +3625,11 @@ class RobotClient:
           `SETTLE_TIMEOUT` (`wait_idle()` raises `MotionFailed`). The moves after it
           still run.
 
+        In PD control (`set_exec_control_mode()`) a joint rests off its target by
+        design, so there `"settled"` waits until the arm has stood still for 0.1 s.
+        `"strict"` still asks for 0.01 rad, which PD control often cannot reach: its
+        moves then fail.
+
         A move blended into the next one never waits. Case and spaces around the
         name do not matter.
 
@@ -3593,7 +3666,8 @@ class RobotClient:
             `BAD_OPTIONS`.
 
         See also:
-            `wait_idle()`, `set_blending()`, `move_joints()`
+            `wait_idle()`, `set_blending()`, `set_exec_control_mode()`,
+            `move_joints()`
 
         Examples:
             >>> robot.set_completion_policy("strict")
@@ -3601,6 +3675,78 @@ class RobotClient:
             >>> robot.wait_idle()
         """
         return self._immediate("set_completion_policy", [str(policy).strip().lower()])
+
+    def set_exec_control_mode(self, mode: str) -> Any:
+        """Set how the drives follow queued moves: PID or PD control.
+
+        - `"pid"`: each drive runs its own position and speed loops, with an
+          integral term that pulls the joint onto its target. For precise work.
+        - `"pd"`: each joint is a spring with a damper: the drive pushes it toward
+          its target with a stiffness and a damping (`set_joint_stiffness()`),
+          without an integral term. The arm gives way when something pushes it, and
+          pushes back softly. For contact and handling.
+
+        PD control is less accurate: friction leaves each joint off its target, by
+        its friction divided by its stiffness. With a PAR6's default stiffness that
+        is about 0.4 to 1.5 deg per joint, and several degrees on a joint whose
+        friction is high. The error does not add up from move to move: each move
+        starts where the one before it was planned to end. Declare what the gripper
+        holds (`set_payload()`), or its weight pulls the arm further off.
+
+        It can change only while no move is running, waiting or paused. The arm does
+        not move: PD control keeps holding the last target, and PID control holds
+        the arm where it stands, so the next move starts there. Letter case does not
+        matter.
+
+        The setting is for EXEC mode. Jogs and real-time streams have their own
+        (`set_jog_control_mode()`, `rti_set_control_mode()`), and homing always runs
+        in PID control. It goes back to `"pid"` when control passes to another
+        client or is released, once the arm is at rest, and when the robot software
+        restarts. `get_motion_settings()` shows it as `control_mode`.
+
+        Args:
+            mode: `"pid"` or `"pd"`.
+
+        Defaults:
+            `"pid"`, set each time the robot software starts.
+
+        Returns:
+            `None`: the robot sends no value back.
+
+        Raises:
+            CommandRejected: The robot refused it: the name is neither `"pid"` nor
+                `"pd"`, a program is running, or another client holds control. Or RTI
+                refused it or did not answer within 1 s (`Errors:`).
+            RobotTimeout: The robot did not answer within 5 s.
+            RobotConnectionError: The client is not connected.
+
+        Errors:
+            BAD_ARGS: `mode` is neither `"pid"` nor `"pd"`.
+            REJECTED: Queued moves are running, waiting or paused. Wait for them
+                (`wait_idle()`) or stop them (`stop()`) first.
+            RTI_REFUSED: `"pd"` while gravity compensation is off: the arm would sag.
+                The message says why.
+            RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
+                responding. The command may still have taken effect.
+
+        Note:
+            In PD control a move has settled when the arm stands still, not when it is
+            close to its target (`set_completion_policy()`). The tracking check is
+            off, and a joint that swings raises a warning instead of stopping the
+            robot.
+
+        See also:
+            `set_joint_stiffness()`, `set_jog_control_mode()`,
+            `rti_set_control_mode()`, `set_gravity_comp()`, `get_motion_settings()`
+
+        Examples:
+            >>> robot.enter_exec_mode(wait=True)
+            >>> robot.set_exec_control_mode("pd")
+            >>> robot.move_joints(10, -105, 165, 0, -40, 180)
+            >>> robot.wait_idle()
+            >>> robot.set_exec_control_mode("pid")
+        """
+        return self._immediate("set_exec_control_mode", [str(mode).strip()])
 
     # ------------------------------------------------------------------ #
     # Jog + live config (immediate; migrated from the GUI's old direct-to-RTI
@@ -4197,7 +4343,7 @@ class RobotClient:
           The robot adds the torque each joint's friction takes at the jog's speed
           (the friction feedforward, see `set_friction_ff()`).
 
-        The gains are the drives' own (`set_pid_gains()`). It applies in JOG mode
+        How stiff PD control is: `set_joint_stiffness()`. It applies in JOG mode
         only, from the next control tick, also to a jog in progress. Letter case
         does not matter. The setting is the robot's: it applies to every client's
         jogs and the dashboard's, and mode changes keep it. It lasts until it is
@@ -4227,7 +4373,8 @@ class RobotClient:
                 responding. The command may still have taken effect.
 
         See also:
-            `set_pid_gains()`, `set_gravity_comp()`, `set_jog_profile()`, `jog()`
+            `set_exec_control_mode()`, `set_joint_stiffness()`, `set_gravity_comp()`,
+            `set_jog_profile()`, `jog()`
 
         Examples:
             >>> robot.set_jog_control_mode("pd")
@@ -4235,6 +4382,83 @@ class RobotClient:
         """
         return self._immediate("set_jog_control_mode", [str(mode).strip()])
 
+
+    def set_joint_stiffness(self, joint: int, stiffness: float | None = None, damping: float | None = None) -> dict:
+        """Set how stiff one joint is in PD control.
+
+        In PD control a joint is a spring with a damper: pushed off its target by an
+        angle, it pushes back with that angle times its stiffness, and the damping
+        brakes it on the way. Softer, the arm gives way more and rests further off
+        its target; stiffer, it holds more like PID control.
+
+        It acts at once on that joint wherever PD control is on: programs
+        (`set_exec_control_mode()`), real-time position streams
+        (`rti_set_control_mode()`) and jogs (`set_jog_control_mode()`). PID control
+        does not use it. `set_pid_gains()` sets the same two gains as raw numbers in
+        the drive's units (`KP`, `KD`).
+
+        The joint gets its default stiffness back when control passes to another
+        client or is released, once the arm is at rest, and when the robot software
+        restarts.
+
+        Args:
+            joint: The joint: 1 for J1 up to the number of joints (6 for J6 on PAR6).
+            stiffness: Newton metres per radian, from 0.1 to 2 times the joint's
+                default. `None` sets the joint's default stiffness and damping.
+            damping: Newton metre seconds per radian. `None` lets it follow the
+                stiffness with its square root, so the joint comes to rest the same
+                way. Your own value may go down to 0.3 times the one that follows, and
+                up to the highest that does not make the joint buzz. Only together
+                with a `stiffness`.
+
+        Defaults:
+            From the robot's configuration file (`robots/<robot>.xml`, each joint's
+            `<KP>` and `<KD>`), read each time the robot software starts. On PAR6, J1
+            to J6: 12, 80, 60, 5, 5 and 5 Nm/rad.
+
+        Returns:
+            The two values the joint has now: `stiffness` (Nm/rad) and `damping`
+            (Nm s/rad).
+
+        Raises:
+            CommandRejected: The robot refused it: a value is out of range, homing or a
+                test runs (see Errors), or another client holds control. Or RTI refused
+                it or did not answer within 1 s (`Errors:`).
+            RobotTimeout: The robot did not answer within 5 s.
+            RobotConnectionError: The client is not connected.
+            ValueError: `joint` is not a whole number, or `stiffness` or `damping` is
+                not a number. Nothing is sent.
+            TypeError: `joint` is `None`, or a value is not a number. Nothing is sent.
+
+        Errors:
+            BAD_ARGS: `joint`, `stiffness` or `damping` is out of range, or `damping`
+                came without `stiffness`. The message gives the range.
+            REJECTED: The robot is homing, or the Hall sensor check, a freed joint or
+                a joint test runs. Or the robot's configuration gives a joint no PD
+                gains.
+            RTI_REFUSED: The robot is in FLASHING mode: nothing is sent to a drive
+                while one is flashed.
+            RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
+                responding. The command may still have taken effect.
+
+        Warning:
+            A joint that rests off its target moves when its stiffness goes up: the
+            stiffer spring pulls it closer, and presses harder on whatever holds it
+            there.
+
+        See also:
+            `set_exec_control_mode()`, `rti_set_control_mode()`,
+            `set_jog_control_mode()`, `set_pid_gains()`, `set_payload()`
+
+        Examples:
+            >>> robot.set_exec_control_mode("pd")
+            >>> robot.set_joint_stiffness(3, 30)["stiffness"]
+            30.0
+            >>> robot.set_joint_stiffness(3)
+        """
+        args = [_whole(joint, "joint"), None if stiffness is None else float(stiffness),
+                None if damping is None else float(damping)]
+        return self._immediate("set_joint_stiffness", args)
 
     def set_pid_gains(self, joint: int, **gains: float) -> Any:
         """Set the control gains and limits of one joint's drive.
@@ -4318,7 +4542,7 @@ class RobotClient:
             E-stop.
 
         See also:
-            `joint_test()`, `set_jog_control_mode()`
+            `joint_test()`, `set_joint_stiffness()`, `set_jog_control_mode()`
 
         Examples:
             >>> robot.set_pid_gains(1, KPP=88, KPV=0.078)
@@ -7750,15 +7974,15 @@ class RobotClient:
         The session settings are the robot's, not one program's: `set_joint_speed()`,
         `set_blending()`, `set_profile()`, `set_ik_solver()` and
         `set_completion_policy()` set them for every move that does not name its
-        own. They go back to their start values when control passes to another
-        client or is released, and when the robot software restarts; the same
-        client taking control again keeps them. The status carries the same dict
-        as `motion_settings`.
+        own, and `set_exec_control_mode()` sets one for all moves. They go back to
+        their start values when control passes to another client or is released, and
+        when the robot software restarts; the same client taking control again keeps
+        them. The status carries the same dict as `motion_settings`.
 
         Returns:
             A dict: `speed` (percent of the speed limits), `blend` (percent, the
-            exact-velocity blend `set_blending()` sets), `profile`, `ik_solver` and
-            `completion_policy`.
+            exact-velocity blend `set_blending()` sets), `profile`, `ik_solver`,
+            `completion_policy` and `control_mode` (`"pid"` or `"pd"`).
 
         Raises:
             RobotTimeout: The robot did not answer within 5 s.
@@ -7766,7 +7990,7 @@ class RobotClient:
 
         See also:
             `set_joint_speed()`, `set_blending()`, `set_profile()`, `set_ik_solver()`,
-            `set_completion_policy()`
+            `set_completion_policy()`, `set_exec_control_mode()`
 
         Examples:
             >>> robot.get_motion_settings()["speed"]

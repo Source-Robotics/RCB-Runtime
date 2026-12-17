@@ -32,12 +32,11 @@ import time
 import numpy as np
 
 from gui_loop_tuner import Refused
-from robotics.dynamics import build_torque_to_ma_factor
+from utility import pd_gains
+from utility.pd_gains import D_LOW, K_RANGE, drive_gains, following_damping
 from utility.swing import analyse, turning_points
 
-K_RANGE = (0.1, 2.0)            # a joint's stiffness slider, times the robot XML's value (2 x felt on the arm 2026-12-16)
 ARM_RANGE = (0.25, 2.0)         # the whole arm's slider
-D_LOW = 0.3                     # an own damping goes down to this share of the one that follows
 PRESETS = (("Soft", 0.25), ("Normal", 1.0), ("Stiff", 2.0))
 P_KP, P_KD = 13, 14             # the drive's parameters
 
@@ -65,32 +64,11 @@ HELP = ("The arm holds where it stands like a spring: push a joint and let it go
 
 
 def facts(cfg: dict, joint_num: int) -> dict:
-    """Per joint, from the robot XML: "unit" (Nm/rad per mA/tick, and Nm s/rad per mA/(tick/s): the same number), the
-    default stiffness "k" and damping "d", "d_max" (the damping at KD = KPV), "friction" and "full" (the drive's whole
-    torque), both Nm. Refused when a joint has no KP, KD or KPV above 0."""
-    n = int(joint_num)
-
-    def column(key):
-        return np.array([math.nan if v is None else float(v) for v in list(cfg.get(key) if cfg.get(key) is not None
-                                                                          else [])[:n]], dtype=float)
-
-    kp, kd, kpv = column("motor_KP"), column("motor_KD"), column("motor_KPV")
-    for name, v in (("KP", kp), ("KD", kd), ("KPV", kpv)):
-        bad = [f"J{j + 1}" for j in range(n) if j >= len(v) or not v[j] > 0]
-        if bad:
-            raise Refused(f"The robot XML gives {', '.join(bad)} no <{name}> above 0: no PD gains to start from.")
-    gear = column("gear_ratio")
-    ma_per_nm = np.abs(build_torque_to_ma_factor(gear, column("gear_efficiency"), column("motor_kt"), np.ones(n)))
-    unit = 2.0 ** column("motor_encoder") * gear / (2.0 * math.pi) / ma_per_nm
-    d_max = kpv * unit
-    return {"unit": unit, "k": kp * unit, "d": np.minimum(kd * unit, d_max), "d_max": d_max,
-            "friction": np.nan_to_num(column("friction_coulomb_nm")) if cfg.get("friction_coulomb_nm") is not None
-            else np.zeros(n), "full": column("motor_Ilim") / ma_per_nm}
-
-
-def following_damping(f: dict, i: int, k: float) -> float:
-    """The damping (Nm s/rad) that goes with a stiffness: the default's, times the square root of how much stiffer."""
-    return float(min(f["d"][i] * math.sqrt(k / f["k"][i]), f["d_max"][i]))
+    """utility/pd_gains.facts; Refused when the robot XML gives a joint no gains."""
+    try:
+        return pd_gains.facts(cfg, joint_num)
+    except ValueError as e:
+        raise Refused(str(e)) from None
 
 
 class HoldGuard:
@@ -217,7 +195,7 @@ class PdModel:
 
     def gains(self, i: int) -> tuple:
         """(KP, KD) of joint i (from 0) as the drive takes them."""
-        return round(float(self.k[i] / self.facts["unit"][i]), 5), round(float(self.d[i] / self.facts["unit"][i]), 6)
+        return drive_gains(self.facts, i, self.k[i], self.d[i])
 
     def xml_gains(self, i: int) -> tuple:
         return float(self.tuner.xml_cfg["motor_KP"][i]), float(self.tuner.xml_cfg["motor_KD"][i])

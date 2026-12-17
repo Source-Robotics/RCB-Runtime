@@ -23,12 +23,13 @@ FS = 250.0          # RTI's loop rate — the rate a hard-RTI test paces its loo
 
 
 @contextmanager
-def rti_session(robot, rate_hz=None, clock="pc", settle_s=0.3, first_read_s=1.0, stop=True):
+def rti_session(robot, rate_hz=None, clock="pc", settle_s=0.3, first_read_s=1.0, stop=True, before_claim=None):
     """Pair with RTI (SOFT_RTI when rate_hz is given), claim control, read the first state packet.
 
     Yields (rti, first): the RTIClient and that first packet (a dict with j_p, j_tc, ... per the recipe).
     On exit — however the block ends — stop / release / close and rti_disconnect, each best-effort.
     stop=False leaves the stop out (53: after a zone trip the robot has already stopped itself).
+    before_claim() is called once paired, for settings taken only then (84: rti_set_control_mode).
     """
     rti = RTIClient(robot, clock=clock)
     if rate_hz is None:
@@ -37,6 +38,8 @@ def rti_session(robot, rate_hz=None, clock="pc", settle_s=0.3, first_read_s=1.0,
         rti.connect(rate_hz=rate_hz)
     try:
         time.sleep(settle_s)
+        if before_claim is not None:
+            before_claim()
         rti.claim()
         first = rti.read_once(timeout=first_read_s)
         yield rti, first

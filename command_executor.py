@@ -77,6 +77,7 @@ from utility.kinematics_backend import POSE_CONVENTION, pose_angles
 from motion.reachability import find_reachable_clear, make_starts
 from utility.zones import reach_reply, zones_summary
 from utility.filter_config import build_filter_banks, parse_filter_config
+from utility import pd_gains
 from utility.payload import check_payload
 from utility.haptic_walls import (damping_ratio_window, effective_inertia_range, joint_drive_torque,
                                   make_effective_inertia, resolve_joint_walls, wall_dynamics_limits, walls_public)
@@ -435,10 +436,168 @@ def control_holder():
 
 def _motion_settings(opts=None) -> dict:
     """The session motion settings a program can read (review P8, 2026-11-22): speed % and blend % (set_joint_speed,
-    set_blending), the profile, the IK solver and the completion policy."""
+    set_blending), the profile, the IK solver, the completion policy — and how the drives follow a program, as RTI has
+    it (set_exec_control_mode, 2026-12-16)."""
     o = _get_motion_defaults() if opts is None else opts
     return {"speed": float(o.speed), "blend": float(o.blend), "profile": o.profile, "ik_solver": o.ik_solver,
-            "completion_policy": o.completion_policy}
+            "completion_policy": o.completion_policy, "control_mode": "pd" if _exec_in_pd() else "pid"}
+
+
+# ---- PD control in programs and the joints' stiffness (2026-12-16, TODO/pd_mode_plan.md section 7) ------------------
+# set_exec_control_mode and set_joint_stiffness are a program's settings, like the ones above: once control passes to
+# another client or is released, programs run in PID again and the joints a program made softer or stiffer get the robot
+# XML's gains back. Not while a program or a PC still drives the arm (a forced takeover leaves the old one running):
+# then as soon as it has ended, status_watcher asks again (_pd_settings_back).
+_pd_lock = threading.RLock()            # taken before the abort gate, never inside it
+_soft_joints: set = set()               # joints (from 0) whose gains set_joint_stiffness changed
+_pd_back: dict = {"mode": False, "joints": set(), "why": "", "next": 0.0}    # what still has to go back
+PD_BACK_RETRY_S = 0.5
+
+
+def _exec_in_pd() -> bool:
+    return int(shared_data.rti['exec_control_mode'][0]) == 1
+
+
+def _program_runs() -> bool:
+    """A queued command is not finished, or RTI still plays, settles, holds a pause or brakes (the commands of a stopped
+    or failed program are forgotten here before the arm is at rest)."""
+    with _pending_lock:
+        if pending_client:
+            return True
+    return any(float(shared_data.rti[k][0]) > 0.0
+               for k in ("exec_samples_remaining", "exec_settling", "exec_paused", "exec_stopping"))
+
+
+def _set_exec_control(mode, cid):
+    """Programs in "pid" or "pd": None = taken, else {"code", "message"}. Not while a program runs, and no move is queued
+    meanwhile (the abort gate). PD -> PID holds the arm where it IS, off the last target by what friction left: the next
+    move must start there, not at the planner's last end point."""
+    if (mode == "pd") == _exec_in_pd():
+        return None
+    with _abort_gate():
+        if _program_runs():
+            return {"code": "REJECTED", "message": "set_exec_control_mode: a program is running or paused. Change it once "
+                                                   "its moves are done (wait_idle()) or stopped"}
+        refusal = ask_rti(f"exec_control_mode:{mode}", cid)
+        if refusal is None and mode == "pid" and _planner is not None:
+            _planner.note_exec_exit()
+    return refusal
+
+
+def _exec_start_joints():
+    """Where a move starts when the planner has no end point of its own (rad): the measured pose — in PD the commanded
+    one, the pose EXEC holds: the measured one is off it by what friction leaves, and a move from there would be refused
+    as a jump (EXEC_DISCONTINUITY) or creep."""
+    held = _exec_in_pd() and shared_data.robot_mode.get() == "EXEC"
+    return shared_data.joint['joint_position_commanded' if held else 'joint_position'][:JOINT_NUM]
+
+
+# The stiffness and damping a joint has by default: the robot XML's <KP> / <KD>, kept up to date when they are saved.
+_pd_default = {k: [math.nan if v is None else float(v) for v in cfg[k][:JOINT_NUM]] for k in ("motor_KP", "motor_KD")}
+
+
+def _pd_settings_back(why=None):
+    """The control mode and the stiffness of the program that had control, back to the start values: now, or when nothing
+    drives the arm any more. `why`: control has passed on; None: status_watcher's check."""
+    with _pd_lock:
+        if why is not None:
+            _pd_back["mode"] = _pd_back["mode"] or _exec_in_pd()
+            _pd_back["joints"] |= _soft_joints
+            _soft_joints.clear()
+            _pd_back["why"], _pd_back["next"] = why, 0.0
+        if not (_pd_back["mode"] or _pd_back["joints"]) or time.monotonic() < _pd_back["next"]:
+            return
+        if (_program_runs() or _rti_driving() or not _rti_alive() or _pid_gains_busy() is not None
+                or shared_data.robot_mode.get() == "FLASHING"):
+            return
+        _pd_back["next"] = time.monotonic() + PD_BACK_RETRY_S
+        if _pd_back["mode"]:                       # PID first: the softened joints still rest where they are then
+            if _set_exec_control("pid", None) is not None:
+                return
+            _pd_back["mode"] = False
+            log_control.info("programs run in PID control again (%s)", _pd_back["why"])
+        for i in sorted(_pd_back["joints"]):
+            if ask_rti({"msg": "set_pid_gains", "joint": i, "KP": _pd_default["motor_KP"][i],
+                        "KD": _pd_default["motor_KD"][i]}, None) is not None:
+                return
+            _pd_back["joints"].discard(i)
+            log_control.info("J%d has its default stiffness again (%s)", i + 1, _pd_back["why"])
+
+
+def _pd_back_before_a_move():
+    """The settings of the program before may still wait for its stop to end (its client disconnected mid-move): a move
+    queued now would run with them, and they would wait for this whole program. So wait for the stop, at most as long as
+    a stop takes. An old program that still PLAYS (a forced takeover without a stop()) is not waited for."""
+    if not (_pd_back["mode"] or _pd_back["joints"]):
+        return
+    _pd_back["next"] = 0.0
+    end = time.monotonic() + STOP_CONFIRM_MAX_S
+    while True:
+        _pd_settings_back()
+        if (not (_pd_back["mode"] or _pd_back["joints"]) or not float(shared_data.rti["exec_stopping"][0]) > 0.0
+                or time.monotonic() > end):
+            return
+        time.sleep(0.02)
+
+
+def _handle_set_exec_control_mode(args, cid, conn):
+    """set_exec_control_mode pid | pd — how the drives follow programs (EXEC), until control passes on. Refused while a
+    program runs or is paused, and "pd" while gravity compensation is off (RTI)."""
+    command = _fmt_command("set_exec_control_mode", args)
+    try:
+        if len(args) != 1:
+            raise ValueError(f"one of {', '.join(_JOG_CONTROL_MODES)}")
+        mode = _arg_jog_control_mode(args[0])
+    except ValueError as e:
+        return _bad_args(cid, conn, command, f"set_exec_control_mode: {list(args)} — expected {e}")
+    with _pd_lock:
+        refusal = _set_exec_control(mode, cid)
+        if refusal is None:
+            _pd_back["mode"] = False
+    _reply_answer(conn, cid, command, refusal)
+
+
+def _pd_facts():
+    """utility/pd_gains.facts of this robot, with the default gains as saved last."""
+    return pd_gains.facts({**cfg, **_pd_default}, JOINT_NUM)
+
+
+def _handle_set_joint_stiffness(args, cid, conn):
+    """set_joint_stiffness joint stiffness [damping] — one joint's PD gains in Nm/rad and Nm s/rad, until control passes
+    on; no stiffness: its default's. Answers with both as set. The raw numbers: set_pid_gains KP / KD."""
+    command = _fmt_command("set_joint_stiffness", args)
+    k, d = (list(args) + [None, None])[1:3]
+    busy = _pid_gains_busy()
+    why = None if busy is None else f"not while {busy} runs — it sends the joint's whole drive configuration"
+    try:
+        f = _pd_facts()
+    except ValueError as e:
+        f, why = {}, str(e)
+    if why is not None:
+        _log_exec_reject(cid, "REJECTED", f"set_joint_stiffness: {why}", command=command)
+        return reply(conn, {"id": cid, "status": "error", "code": "REJECTED", "message": f"set_joint_stiffness: {why}"})
+    try:
+        if not 1 <= len(args) <= 3:
+            raise ValueError("a joint, its stiffness (Nm/rad) and, if wanted, its damping (Nm s/rad)")
+        i = _arg_joint_number(args[0])
+        if k is None and d is not None:
+            raise ValueError("a damping comes with a stiffness")
+        if any(isinstance(v, (bool, str)) for v in (k, d)):
+            raise ValueError("numbers")
+        if k is None:
+            stiffness, damping = float(f["k"][i]), float(f["d"][i])
+            kp, kd = _pd_default["motor_KP"][i], _pd_default["motor_KD"][i]
+        else:
+            stiffness, damping = pd_gains.checked(f, i, float(k), None if d is None else float(d))
+            kp, kd = pd_gains.drive_gains(f, i, stiffness, damping)
+    except (TypeError, ValueError) as e:
+        return _bad_args(cid, conn, command, f"set_joint_stiffness: {list(args)} — expected {e}")
+    with _pd_lock:
+        refusal = ask_rti({"msg": "set_pid_gains", "joint": i, "KP": kp, "KD": kd}, cid)
+        if refusal is None:
+            _pd_back["joints"].discard(i)
+            (_soft_joints.discard if k is None else _soft_joints.add)(i)
+    _reply_answer(conn, cid, command, refusal, {"stiffness": round(stiffness, 4), "damping": round(damping, 4)})
 
 
 def _reset_motion_settings(why):
@@ -453,13 +612,14 @@ def _reset_motion_settings(why):
         _planner.set_blend(_MOTION_START.blend)
     if old.completion_policy != _MOTION_START.completion_policy:
         send_to_rti(f"exec_completion_policy:{_MOTION_START.completion_policy}", None, "TCP")
+    _pd_settings_back(why)
     if _motion_settings(old) != _motion_settings(_MOTION_START):
         log_control.info("session motion settings back to the start values (%s): %s", why, _motion_settings())
 
 
 def _handle_get_motion_settings(args, cid, conn):
-    """get_motion_settings — the session's speed, blend, profile, IK solver and completion policy (review P8,
-    2026-11-22). Open to every client; moves nothing."""
+    """get_motion_settings — the session's speed, blend, profile, IK solver, completion policy and control mode (review
+    P8, 2026-11-22). Open to every client; moves nothing."""
     reply(conn, {"id": cid, "status": "ok", "data": _motion_settings()})
 
 
@@ -785,7 +945,9 @@ RTI_ANSWER_CODES = {
     "rti_connect": ("MODE_REJECTED", "RTI_REFUSED"),
     "rti_release": ("RTI_REFUSED",),
     "rti_set_command_timeout": ("RTI_REFUSED",),
+    "rti_set_control_mode": ("RTI_REFUSED",),   # while a PC drives the arm; "pd" with gravity compensation off
     "rti_set_dynamics_ff": ("RTI_REFUSED",),
+    "rti_set_gravity_comp": ("RTI_REFUSED",),   # off while position commands are in PD
     "rti_set_lowpass": ("RTI_REFUSED",),
     "rti_set_min_duration": ("RTI_REFUSED",),
     "rti_set_pace": ("RTI_REFUSED",),
@@ -797,6 +959,8 @@ RTI_ANSWER_CODES = {
     "save_drive_config": ("RTI_REFUSED",),
     "set_can_read_first": ("RTI_REFUSED",),
     "set_collision_detection": ("RTI_REFUSED",),
+    "set_exec_control_mode": ("RTI_REFUSED",),  # while a program runs; "pd" with gravity compensation off
+    "set_joint_stiffness": ("RTI_REFUSED",),    # in FLASHING, as set_pid_gains
     "set_safety_check": ("RTI_REFUSED",),
     "set_completion_policy":("RTI_REFUSED",),
     "set_gravity_comp": ("RTI_REFUSED",),       # off while jogs are in PD (2026-12-15)
@@ -1784,6 +1948,9 @@ def _handle_save_drive_parameter_to_xml(args, cid, conn):
     except (OSError, ValueError) as e:
         return reply(conn, {"id": cid, "status": "error", "code": "INTERNAL",
                             "message": f"save_drive_parameter_to_xml: not saved: {e}"})
+    if key in _pd_default:                             # what set_joint_stiffness goes back to
+        with _pd_lock:
+            _pd_default[key][node] = float(xml_text(number, value))
     log_tcp.info("saved %s = %s to %s (backup %s) — the next start uses it", key, xml_text(number, value), path.name,
                  backup.name)
     reply(conn, {"id": cid, "status": "ok", "data": {"file": path.name, "key": key, "value": float(xml_text(number,
@@ -3764,6 +3931,8 @@ IMMEDIATE_HANDLERS = {
     # OVERSPEED / OUT_OF_RANGE / JOINT_SWING: stop or warn until RTI restarts (the J5 test panel, 2026-12-10)
     "set_safety_check": _handle_set_safety_check,
     "set_pid_gains":   _handle_set_pid_gains,
+    "set_exec_control_mode": _handle_set_exec_control_mode,     # programs in PID or PD (2026-12-16)
+    "set_joint_stiffness": _handle_set_joint_stiffness,         # a joint's PD gains in Nm/rad
     # --- RTI mode handshake (TODO/RTI_mode_plan.md §4d). The UDP setpoint stream
     # bypasses this process entirely and goes straight to RTI's socket; only the
     # session lifecycle is arbitrated here. rti_connect carries the PC's IP because
@@ -3780,6 +3949,7 @@ IMMEDIATE_HANDLERS = {
     # Strict switches (2026-10-24): RTI reads only "1" as on, so a raw JSON "true" switched these protections OFF.
     "rti_set_rate_limiter":     _forward_fmt("rti_set_rate_limiter", "rti_set_rate_limiter", 1, (_arg_switch,)),
     "rti_set_gravity_comp":     _forward_fmt("rti_set_gravity_comp", "rti_set_gravity_comp", 1, (_arg_switch,)),
+    "rti_set_control_mode":     _forward_fmt("rti_set_control_mode", "rti_set_control_mode", 1, (_arg_jog_control_mode,)),
     # Values checked here (2026-10-24); RTI checks them again (and refuses what depends on its session, in its log).
     "rti_set_dynamics_ff":      _forward_fmt("rti_set_dynamics_ff", "rti_set_dynamics_ff", 1, (_arg_name,)),
     "rti_set_tcp_vel_limit":    _forward_fmt("rti_set_tcp_vel_limit", "rti_set_tcp_vel_limit", 1, (_arg_nonneg,)),
@@ -4126,6 +4296,10 @@ def status_watcher():
         except Exception as e:                      # noqa: BLE001 — never the status stream
             log_status.error(f"jog keep-alive check failed: {e}")
         try:
+            _pd_settings_back()                     # a program's PD settings, once nothing drives the arm any more
+        except Exception as e:                      # noqa: BLE001 — never the status stream
+            log_status.error(f"going back to PID / the default stiffness failed: {e}")
+        try:
             _check_drive_firmware()                 # logs once per change of the reported firmware (V4)
         except Exception as e:                      # noqa: BLE001 — a log line must never stop the status stream
             if not fw_check_failed:
@@ -4276,6 +4450,7 @@ def dispatch(msg, conn):
             _on_exec_exit(f"'{cmd}' was sent before the program finished")
         handle_immediate(cmd, msg, cid, conn)
     else:  # QUEUED
+        _pd_back_before_a_move()           # the last program's PD settings: not this one's
         with _abort_gate():                # check -> register -> queue -> ack: no failure / Stop / interrupt between
             _submit_queued(cmd, args, msg, cid, conn)
 
@@ -4465,7 +4640,7 @@ def main():
         # <joint_jerk_limit> the XML gained on 2026-08-02 was never read by EXEC at all.
         max_jerk=MAX_JERK,
         dt=float(cfg.get('delta_t', 0.01)),
-        read_current_joints=lambda: shared_data.joint['joint_position'][:JOINT_NUM],
+        read_current_joints=_exec_start_joints,
         read_gripper_status=lambda: int(shared_data.gripper['gripper_object_detection'][0]),
         read_gripper_position=lambda: int(shared_data.gripper['gripper_position'][0]),
         # Trajectory samples RTI still has buffered. The rolling buffer holds a blended

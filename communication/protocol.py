@@ -251,6 +251,7 @@ COMMAND_RULES = {
     "set_profile":    (IMMEDIATE, None, None, False),        # default planner profile
     "set_ik_solver": (IMMEDIATE, None, None, False),         # default Cartesian IK solver
     "set_completion_policy": (IMMEDIATE, None, None, False), # EXEC checkpoint completion
+    "set_exec_control_mode": (IMMEDIATE, None, None, False), # programs in PID or PD; refused while one runs (2026-12-16)
     # --- digital IO (isolated pins 1-3; RTI reads/writes these every tick regardless
     # of mode, same as the physical E-stop) ---
     "set_digital_output": (IMMEDIATE, None, None, False),
@@ -320,6 +321,7 @@ COMMAND_RULES = {
     # stage 3): IDLE and ENABLED (OWNED); RTI stops it itself on a mode change, a disable, or a joint falling behind.
     "joint_test":       (IMMEDIATE, ["IDLE"], "ENABLED", False),
     "set_pid_gains":    (IMMEDIATE, None, None, False),
+    "set_joint_stiffness": (IMMEDIATE, None, None, False),   # KP / KD in Nm/rad, until control passes (2026-12-16)
     # --- RTI mode session control (TODO/RTI_mode_plan.md §3). Only the handshake goes
     # through here; the UDP setpoint stream never touches command_executor.
     # rti_connect mirrors enter_exec_mode/enter_jog_mode — it requests a mode the state
@@ -346,6 +348,7 @@ COMMAND_RULES = {
     # NEXT claim for the start-pose check, immediately for the rate limiter.
     "rti_set_rate_limiter":     (IMMEDIATE, None, None, False),
     "rti_set_gravity_comp":     (IMMEDIATE, None, None, False),
+    "rti_set_control_mode":     (IMMEDIATE, None, None, False),     # position streams in PID or PD (2026-12-16)
     "rti_set_dynamics_ff":      (IMMEDIATE, None, None, False),
     "rti_set_tcp_vel_limit":    (IMMEDIATE, None, None, False),
     "rti_set_command_timeout":  (IMMEDIATE, None, None, False),

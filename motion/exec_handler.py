@@ -69,6 +69,10 @@ guard: on every joint the commanded velocity changes by at most a * dt per tick,
 linear in r', one bound per joint (_accel_guard). At r = 1 on a whole sample the tick is the plain sample read,
 exactly as before.
 
+The drives follow a program in PID or in PD (set_control_mode, 2026-12-16, TODO/pd_mode_plan.md section 7; "pid" as
+shipped). PD has no integral: a joint rests off its target by friction / stiffness, so "settled" means the arm stands still
+there (_is_settled), and PD -> PID holds where the arm IS. Everything else — pause, stop, braking, holds — is the same.
+
 RT rules (see CLAUDE.md): all numpy buffers and the ControlOutput are pre-allocated in
 __init__; step() only writes into them. ZMQ receives/sends are non-blocking — the RT
 tick never blocks on IPC.
@@ -83,7 +87,7 @@ import numpy as np
 import zmq
 
 from utility.state_machine import RobotMode
-from utility.tick_types import TickResult, ControlOutput
+from utility.tick_types import CONTROL_MODES, ControlOutput, TickResult
 from communication.exec_channels import BATCH_FLAG_BLEND_CONTINUES, fence_epoch, unpack_batch
 from config.networking import ZMQ_EXEC_TRAJECTORY_SOCKET, ZMQ_EXEC_STATUS_SOCKET, background_zmq_context
 from config.xml_parser.system import STOP_KIND_PERCENT, stop_kind_percent
@@ -165,6 +169,9 @@ class ExecHandler:
     # STOP_REST_MAX_S at the latest: IDLE is freedrive, where a still-moving arm would coast.
     STOP_REST_SPEED_RAD_S = 0.02
     STOP_REST_MAX_S = 0.5
+    # In PD a move has settled once the measured arm stands still (the same speed) for this long: no distance from the
+    # target says it, friction leaves a joint up to degrees off. Longer than a slow joint's turning point in a swing.
+    PD_STILL_S = 0.1
     # A batch may start at most this many times one tick's travel at the joint's speed limit from the last target
     # (module docstring, "At a swap"). The command check warns at 1.2x the same step and has been quiet at program
     # starts since 2026-10-27: 2x refuses only a real jump.
@@ -311,6 +318,7 @@ class ExecHandler:
         self._settling_checkpoint_id = ""
         self._settling_policy = COMPLETION_SETTLED
         self._settling_ticks = 0
+        self._still_ticks = 0              # PD: ticks in a row the settling arm has stood still
         self.set_completion_policy(completion_policy)
 
         # ZMQ sockets — bound/connected once for the process lifetime. enter()/exit()
@@ -422,6 +430,31 @@ class ExecHandler:
             raise ValueError(f"unknown EXEC completion policy index {policy_idx}")
         self._completion_policy = policy_idx
         self._mirror_completion_policy()
+
+    @property
+    def control_mode(self):
+        """How the drives follow a program: "pid" or "pd"."""
+        return self._out.mode
+
+    def set_control_mode(self, mode):
+        """"pid" (the drives' position and speed loops with their integral) or "pd" (stiffness and damping, no integral)
+        for everything EXEC commands. Only with nothing to play — no move, pause, settle or stop — and "pd" only with
+        gravity compensation on; a ValueError with the reason otherwise. PD -> PID: the hold starts again at the MEASURED
+        pose. PD rests off its target, and PID would pull that out at full stiffness, through whatever holds the arm off
+        it; the executor starts the next move from there too (command_executor._handle_set_exec_control_mode)."""
+        if mode not in CONTROL_MODES:
+            raise ValueError(f"unknown control mode {mode!r} (expected one of {', '.join(CONTROL_MODES)})")
+        if mode == self._out.mode:
+            return
+        if self._current is not None or self._pending or self._settling or self._stopping:
+            raise ValueError("a program is running or paused: change it once its moves are done (wait_idle()) or stopped")
+        if mode == "pd" and not self._shared_data.rti['gravity_comp_enabled'][0]:
+            raise ValueError("PD needs gravity compensation, which is off: the arm would sag. Switch it on first")
+        if mode == "pid":
+            self._last_target_pos[:] = self._shared_data.joint['joint_position'][:self.joint_num]
+        self._out.mode = mode
+        self._shared_data.rti['exec_control_mode'][0] = CONTROL_MODES.index(mode)
+        logger.info("programs run in %s control", mode.upper())
 
     def step(self, ctx):
         # 0. Flush any checkpoint statuses that couldn't send on earlier ticks.
@@ -1099,6 +1132,7 @@ class ExecHandler:
         self._settling_checkpoint_id = checkpoint_id
         self._settling_policy = self._completion_policy
         self._settling_ticks = 0
+        self._still_ticks = 0
         return True
 
     def _tick_settling(self, ctx):
@@ -1122,6 +1156,11 @@ class ExecHandler:
         return self._hold(ctx)
 
     def _is_settled(self, ctx):
+        """PID: every joint within the tolerance of the target. PD: the arm has stood still for PD_STILL_S — "strict" asks
+        for the tolerance in PD too, an accuracy PD does not promise."""
+        if self._out.mode == "pd" and self._settling_policy != COMPLETION_STRICT:
+            self._still_ticks = self._still_ticks + 1 if self._arm_at_rest(ctx) else 0
+            return self._still_ticks * ctx.delta_t >= self.PD_STILL_S
         actual = ctx.shared_data.joint['joint_position'][:self.joint_num]
         np.subtract(actual, self._last_target_pos, out=self._settle_error)
         np.abs(self._settle_error, out=self._settle_error)

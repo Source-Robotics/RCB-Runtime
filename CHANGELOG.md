@@ -15,6 +15,15 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Added
 
+- PD control for programs and real-time streams. In PD control each joint is a spring with a damper: the arm gives way when
+  it is pushed, and friction leaves each joint a little off its target. `set_exec_control_mode("pd")` sets it for queued
+  moves and `rti_set_control_mode("pd")` for a position stream; both are PID as shipped, and go back to PID when control
+  passes to another client (programs) or at the next `rti_connect()` (streams). `get_motion_settings()` has the programs'
+  mode as `control_mode`, and the dashboard's status bar shows PD. Updating needs a full service restart.
+- `set_joint_stiffness(joint, stiffness, damping)`: how stiff one joint is in PD control, in Nm/rad, from 0.1 to 2 times its
+  default. The damping follows by itself when none is given. The default comes back when control passes on.
+- In PD control the safety monitor does not judge `TRACKING` (a joint rests off its target there by design), and
+  `JOINT_SWING` only warns (a soft joint shaken by hand looks like a swing). Every other check is the same as in PID.
 - The first-run check finds a joint that is too tight (stage 5, "Joints too tight"): on the homed arm all joints turn a
   little together (5 to 22.5 deg on a PAR6) and back, twice, about 10 seconds. A joint whose friction is more than 1.5
   times the standard in the robot's XML file gets a warning with what to check: its belt, a cable, a bearing. How far each
@@ -221,10 +230,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
   joint's friction takes, which PD cannot overcome by itself. Measured on PAR6 in slow jogs, J1 to J4 and J6 lag 4 to 10
   times less. `set_friction_ff()` and `<dynamics_feedforward><friction>` in `config/system.xml` now switch it in PID
   control only, off as before. Updating needs a full service restart.
-- PAR6's PD gains (`<KP>`, `<KD>` in the robot XML), used by jogs in "pd" only: 12 / 80 / 60 / 5 / 5 / 5 Nm/rad on J1 to J6
+- PAR6's PD gains (`<KP>`, `<KD>` in the robot XML), used by PD control only: 12 / 80 / 60 / 5 / 5 / 5 Nm/rad on J1 to J6
   with the damping to go with it. The old ones let the arm sag several degrees behind. Position control is unchanged.
 - `set_jog_control_mode("pd")` is refused (`RTI_REFUSED`) while gravity compensation is off, and `set_gravity_comp(False)`
-  while jogs are set to PD: PD control has no integral term, so without gravity compensation the arm sagged by degrees.
+  while jogs, programs or a PC's position stream are set to PD: PD control has no integral term, so without gravity compensation the arm sagged by degrees.
   The dashboard's PID / PD switch says so and stays on PID.
 - **A PAR6's friction model is now one standard for every arm**: the median of three arms measured on drive firmware
   112 (`api_tests/77` in its thorough mode, each joint at 2-40 deg/s in several poses). At each speed the middle arm's

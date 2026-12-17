@@ -749,6 +749,7 @@ def main():
     shared_data.rti["homing_status"][:]             = 0
     shared_data.rti["joint_homed"][:]               = 0
     shared_data.rti["gravity_comp_enabled"][0]      = 1.0
+    shared_data.rti["exec_control_mode"][0]         = 0      # programs in PID (ExecHandler.set_control_mode)
     # Runtime payload (utility/payload.py): the gripper alone at every start — a payload is a program's claim.
     _payload_model = PayloadModel(robot)
     for _k in ("payload_mass", "payload_com_x", "payload_com_y", "payload_com_z"):
@@ -1737,6 +1738,7 @@ def main():
         acc_ceiling=cfg['joint_acceleration_limit'], cmd_valid=shared_data.rti['command_valid'],
         # a joint swinging at full current (2026-12-08): against the current limit its drive holds now
         i_limit=shared_data.motor_config['cfg_Ilim'][:joint_num],
+        pack_mode=shared_data.rti['motor_pack_mode_sent'],      # PD or PID this tick (2026-12-16)
         # the dashboard's Safety tab (2026-12-13, utility/safety_publish.py): what each check compares, acts at, peaked at
         publish={"value": shared_data.rti['safety_value'], "limit": shared_data.rti['safety_limit'],
                  "peak": shared_data.rti['safety_peak'], "mode": shared_data.rti['safety_mode'],
@@ -1999,10 +2001,14 @@ def main():
             return
         val = parts[1].strip()
         new_val = 1.0 if val == "1" else 0.0
-        if new_val == 0.0 and shared_data.rti['jog_control_mode'][0] == 1:      # PD: robotics/jog.set_control_mode
-            _refused(logger, "gravity_comp: jogs are set to PD control, which needs it to hold the arm's weight: "
-                             "switch jogs to PID first")
-            return
+        if new_val == 0.0:                          # PD has no integral: nothing else would hold the arm's weight
+            in_pd = [what for what, on in (("jogs are", shared_data.rti['jog_control_mode'][0] == 1),
+                                           ("programs are", shared_data.rti['exec_control_mode'][0] == 1),
+                                           ("a PC's position commands are", rti_handler.control_mode == "pd")) if on]
+            if in_pd:
+                _refused(logger, "gravity_comp: %s set to PD control, which needs it to hold the arm's weight: switch "
+                                 "to PID first", in_pd[0])
+                return
         old_val = shared_data.rti['gravity_comp_enabled'][0]
         shared_data.rti['gravity_comp_enabled'][0] = new_val
         if new_val != old_val:
@@ -2850,6 +2856,17 @@ def main():
                 _refused(log_exec, "exec_completion_policy: %s", exc)
 
 
+    def _handle_exec_control_mode(cmd_msg, cmd_dict):
+        """exec_control_mode:<pid|pd> — how the drives follow programs (ExecHandler.set_control_mode, 2026-12-16)."""
+        parts = cmd_msg.split(":", 1)
+        _exec = MODE_HANDLERS.get(RobotMode.EXEC)
+        if len(parts) == 2 and _exec is not None:
+            try:
+                _exec.set_control_mode(parts[1].strip())
+            except ValueError as exc:
+                _refused(log_exec, "exec_control_mode: %s", exc)
+
+
     def _handle_gripper_set(cmd_msg, cmd_dict):
         # gripper_set:<position>:<speed>:<current>:<action>
         # position/speed: 0–255, current: mA, action: 0/1.
@@ -3356,6 +3373,13 @@ def main():
             rti_handler.set_dynamics_ff_source(parts[1].strip())
 
 
+    def _handle_rti_set_control_mode(cmd_msg, cmd_dict):
+        """rti_set_control_mode:<pid|pd> — how the drives follow the PC's position commands (2026-12-16)."""
+        parts = cmd_msg.split(":", 1)
+        if len(parts) == 2:
+            rti_handler.set_control_mode(parts[1], gravity_on=bool(shared_data.rti['gravity_comp_enabled'][0]))
+
+
     def _handle_rti_set_gravity_comp(cmd_msg, cmd_dict):
         """rti_set_gravity_comp:<0|1> — gravity feedforward on RTI commands (default ON)."""
         parts = cmd_msg.split(":", 1)
@@ -3509,6 +3533,7 @@ def main():
         "exec_resume":       _handle_exec_resume,
         "exec_stop":         _handle_exec_stop,
         "exec_completion_policy": _handle_exec_completion_policy,
+        "exec_control_mode": _handle_exec_control_mode,
         "gripper_set":       _handle_gripper_set,
         "gripper_hold":      _handle_gripper_hold,
         "gripper_calibrate": _handle_gripper_calibrate,
@@ -3520,6 +3545,7 @@ def main():
         "rti_disconnect":    _handle_rti_disconnect,
         "rti_set_rate_limiter":     _handle_rti_set_rate_limiter,
         "rti_set_gravity_comp":     _handle_rti_set_gravity_comp,
+        "rti_set_control_mode":     _handle_rti_set_control_mode,
         "rti_set_dynamics_ff":      _handle_rti_set_dynamics_ff,
         "rti_set_tcp_vel_limit":    _handle_rti_set_tcp_vel_limit,
         "rti_set_command_timeout":  _handle_rti_set_command_timeout,

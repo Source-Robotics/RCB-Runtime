@@ -5136,8 +5136,9 @@ def _motion_settings_text(st):
         ms = None
     if not ms:
         return "moves: —"
+    pd = " · PD" if ms.get("control_mode") == "pd" else ""       # set_exec_control_mode; PID, the normal, is not named
     return (f"moves: {ms.get('speed', 0):g} % · blend {ms.get('blend', 0):g} % · {ms.get('profile')} · "
-            f"{ms.get('completion_policy')}")
+            f"{ms.get('completion_policy')}{pd}")
 
 
 def _refresh_control_state():

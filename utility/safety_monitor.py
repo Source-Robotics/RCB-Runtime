@@ -246,7 +246,7 @@ class SafetyMonitor:
                  tcp_pose=None, zones=(), tool_spheres=(), haptic=None, joint_walls=None,
                  i_meas=None, v_cmd=None, hold_osc_ma=None, sc=None, sc_policy=None,
                  t_ext=None, contact_nm=None, collision_nm=None, ext_observer=None,
-                 acc_ceiling=None, cmd_valid=None, i_limit=None, publish=None):
+                 acc_ceiling=None, cmd_valid=None, i_limit=None, publish=None, pack_mode=None):
         n = int(joint_num)
         self.n = n
         self._pub = False                                  # publish= (the Safety tab) is set up at the end
@@ -256,6 +256,10 @@ class SafetyMonitor:
         self._v = v_filt
         self._tcp = tcp_v_filt
         self._homing = homing_status
+        # rti['motor_pack_mode_sent']: 1 while the drives run PD, stiffness and damping without an integral (2026-12-16).
+        # A joint then rests off its target by design: TRACKING is not judged, JOINT_SWING only warns.
+        self._pack = pack_mode if pack_mode is not None else np.zeros(1)
+        self._cc_pd = False
 
         f = lambda a: np.asarray(a, dtype=np.float64)[:n].copy()
         self.soft_lo, self.soft_hi = f(soft_lo), f(soft_hi)
@@ -809,8 +813,9 @@ class SafetyMonitor:
             if self._spd_warned:
                 self._spd_warned = self._warn_track(self._a_spd, self._k_spdw, self._pk_spd, self._f1,
                                                     "speed", self._v_ceiling, per_s=True)
+        pd = self._pack[0] > 0.5                             # (NaN, nothing sent: not PD)
         if self.check_tracking:
-            if mode in TRACKING_MODES:
+            if mode in TRACKING_MODES and not pd:
                 np.subtract(self._qc, q, out=self._f1)
                 np.abs(self._f1, out=self._f1)
                 if self._pub:
@@ -828,7 +833,7 @@ class SafetyMonitor:
                                                         "tracking error", self._trk)
             else:
                 self._c_trk[:] = 0
-                if self._trk_warned:                         # left EXEC: the excursion is over
+                if self._trk_warned:                         # left EXEC, or PD: the excursion is over
                     self._a_trk[:] = True
                     np.copyto(self._f1, 0.0)
                     self._trk_warned = self._warn_track(self._a_trk, self._k_trkw, self._pk_trk, self._f1,
@@ -896,8 +901,10 @@ class SafetyMonitor:
         the soft limits + tolerance — and their worst per joint fires once per excursion, re-armed back under."""
         pv = self._valid[0] >= 0.5
         vv = self._valid[1] >= 0.5
-        if pv != self._cc_pv or vv != self._cc_vv:          # what the mode commands changed: start afresh
-            self._cc_pv, self._cc_vv = pv, vv
+        pd = bool(self._pack[0] > 0.5)
+        if pv != self._cc_pv or vv != self._cc_vv or pd != self._cc_pd:     # what the mode commands changed: start afresh
+            # (PD -> PID at rest holds where the arm IS, up to degrees from the last command: no jump, 2026-12-16)
+            self._cc_pv, self._cc_vv, self._cc_pd = pv, vv, pd
             self._cc_have = self._cc_vhave = 0
         r, t = self._cc_r, self._cc_t
         r.fill(0.0)
@@ -1118,14 +1125,16 @@ class SafetyMonitor:
 
     def _swing_fire(self, i, fired):
         """Cold: joint i swings — the latched error (stop: the error pass disables the robot and holds every joint at
-        speed 0, which ends the swing) or a live warning (warn)."""
+        speed 0, which ends the swing) or a live warning (warn). In PD always the warning (2026-12-16): the swing this stops
+        is a wound-up integral's, PD has none, and a soft joint shaken by hand pushes at full current just the same."""
         detail = (f"commanded to stand still at {np.degrees(self._qc[i]):.2f} deg, its motor pushed at full current one way, "
                   f"the other way and back ({self._i[i]:.0f} mA of {self._il[i]:.0f}); now at {np.degrees(self._q[i]):.2f} deg")
-        if self.swing_mode == "warn":
+        pd = self._pack[0] > 0.5
+        if self.swing_mode == "warn" or pd:
             key = self._k_sww[i]
             self.warnings.add(key)
             self.details[key] = detail
-            logger.warning(f"J{i + 1} swings (warn): {detail} — no stop (warn mode)")
+            logger.warning(f"J{i + 1} swings (warn): {detail} — no stop ({'PD control' if pd else 'warn mode'})")
             return fired
         key = self._k_sw[i]
         self.details[key] = detail

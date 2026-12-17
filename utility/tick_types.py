@@ -77,6 +77,11 @@ class TickResult:
     gripper_owned: bool = False   # True = this handler sent gripper CAN commands
 
 
+# How the drives follow a commanded position: "pid" (position and speed loops with an integral, Send_data_pack_1) or "pd"
+# (stiffness and damping, no integral, Send_data_pack_PD). The index is what shared memory shows.
+CONTROL_MODES = ("pid", "pd")
+
+
 @dataclass
 class ControlOutput:
     """Joint-space setpoint produced by a handler's step().
@@ -142,6 +147,9 @@ class ControlOutput:
     # The RTI handler sets it False (2026-10-11): its generator's acceleration is the planner's own state, switching
     # between its limits as it chases each new target — fed forward it was up to ±1.8 Nm of 7-100 Hz torque on J1.
     acc_feedforward: bool = True
+    # In PD the friction model's torque is always added (utility/mode_dispatch._add_friction_ff) — unless this is False: a
+    # PC that streams positions and computes its own dynamics (rti_set_dynamics_ff "off", 2026-12-16). PID has its switch.
+    friction_feedforward: bool = True
 
 
 # Sentinel returned by handlers that own their own multi-phase CAN sends

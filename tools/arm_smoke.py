@@ -6,7 +6,7 @@ set of api_tests on the arm and saves the results with the commit they ran on.
         --yes          no question (you are at the arm anyway)
         --list         what it runs, then exit
         --only a,b     just these (names from --list; a+b too — inside sim_run.py --tests, whose list splits on ',')
-        --suite sim    the SIMULATED suite (refused on the real arm): these tests + 30 more api_tests that move the
+        --suite sim    the SIMULATED suite (refused on the real arm): these tests + 31 more api_tests that move the
                        arm far (blends, Cartesian lines and curves, G-code, pause / stop mid-chain, SOFT_RTI, block
                        programs ...) — run by tools/sim_run.py --tests suite (2026-10-13)
 
@@ -111,6 +111,7 @@ SIM_EXTRA = [
     ("rti_brake",       "71_rti_brake.py",        ["--go"], "J1 at 60 deg/s, braked three ways (hard RTI)", "IDLE"),
     ("exec_brake",      "73_exec_brake.py",       ["--go"], "J1 + J5 at speed, paused and stopped along the path (EXEC)",
      "EXEC"),
+    ("pd_control",      "84_pd_control.py",       ["--go"], "every joint, a program and a stream in PID and in PD", "EXEC"),
 ]
 SIM_POSE_SPEED = 30          # the simulated suite's moves to the start pose (%)
 NO_HOST = {"23_dry_run_preview.py", "43_glitch_hunt.py"}     # offline / shared-memory-only tests: no --host
