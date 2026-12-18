@@ -24,10 +24,10 @@ from .exceptions import VersionMismatch, VersionWarning
 
 __version__ = "4.2.0"
 
-PROTOCOL_VERSION = 4        # the command protocol (newline JSON over TCP to the executor); 2: speeds in percent;
+PROTOCOL_VERSION = 5        # the command protocol (newline JSON over TCP to the executor); 2: speeds in percent;
                             # 3: the gripper's object codes 1 / 2 swapped their meaning; 4: joint numbers count
                             # from 1, set_sound's drive, rti_set_vel_scale in percent, motion waits unbounded
-                            # by default
+                            # by default; 5: a stop / pause without a kind is the smooth stop (longer, further)
 RTI_PROTOCOL_VERSION = 1    # the RTI command packet
 TELEMETRY_FORMAT = 2        # the state / telemetry packets: 1 text ("tag:v,v,..."); 2 (2026-11-26) text or binary,
                             # binary the robot's default (robotclient/telemetry.py reads both)

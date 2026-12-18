@@ -306,13 +306,13 @@ CATALOG = {
                                       "Calibrate that motor's angle again (the dashboard's Mastering tab), then restart "
                                       "the robot service."),
     "DRIVE_SETTING_WARNING": _e(2118, "Drive lacks a setting the robot file expects",
-                                "After the start-up read of the drives' parameters, this joint's drive did not hold a "
-                                "setting that it keeps itself and the robot XML expects: the speed loop's anti-windup, "
-                                "the d current with the load, or an encoder table. A new or replaced drive starts "
+                                "At start, this joint's drive did not hold a setting that it keeps itself and the robot "
+                                "XML expects: the speed loop's anti-windup, the d current with the load, an encoder "
+                                "table, or its own speed limit in torque and PD modes. A new or replaced drive starts "
                                 "without them. The start-up log names each value.",
                                 "Warning only: the robot runs as usual, but that joint may lose its grip under load, "
-                                "overshoot more after a push, or run rougher. The warning stays until the robot "
-                                "service restarts.",
+                                "overshoot after a push, run rougher, or run away in PD control until the overspeed "
+                                "check stops the arm. It stays until the robot service restarts.",
                                 "With the arm disabled, write the value in the dashboard's Drive parameters tab (the "
                                 "encoder table: Mastering tab, Motor angle, Table…), save it to the drive, then restart "
                                 "the robot service."),
@@ -601,7 +601,7 @@ CATALOG = {
                          "angles had another meaning. A pose it sends could turn the tool to another orientation.",
                          _REFUSED,
                          "Use the robotclient that came with the robot's runtime. A client that sends raw JSON adds "
-                         "\"protocol\": 3 to each message."),
+                         "\"protocol\": 5, the robot's number, to each message."),
     "NO_GRIPPER": _e(6023, "No gripper", "The robot has no CAN gripper, so a gripper command cannot run.", _REFUSED,
                      "Leave gripper commands out of the program, or select a CAN gripper as <active_gripper> in "
                      "config/system.xml and restart the robot service."),

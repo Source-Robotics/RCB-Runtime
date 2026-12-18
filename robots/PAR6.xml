@@ -142,6 +142,7 @@
             <drive_anti_windup>1</drive_anti_windup> <!-- 2026-12-15: what this joint's drive keeps ITSELF, in its own flash (drive firmware 112). RTI never sends these three: it compares them at its start and warns (DRIVE_SETTING_WARNING) when a drive, a new or a replaced one, does not hold them. Missing = not checked. Set: the dashboard's Drive parameters tab, then save to the drive. This one, parameter 105: 1 = the speed loop's integral stops growing at the current limit, so a joint pushed off its position goes less far past it when let go, and J1 does not swing after a hard stop -->
             <drive_load_d_current>0</drive_load_d_current> <!-- parameter 104: a d current that follows the load, mA per A of the torque current, 0-500; 0 = off. Only J5 needs it: it keeps the rotor's grip under load -->
             <drive_encoder_table>1</drive_encoder_table> <!-- parameter 102: 1 = a table that corrects the encoder within a motor turn must be in force (made on the assembled arm: Mastering tab, Motor angle, Table...); 0 = not checked -->
+            <drive_pd_speed_limit>57700</drive_pd_speed_limit> <!-- 2026-12-18 (the user: "yea check drive"): parameter 101, the drive's OWN speed limit in torque and PD modes (freedrive too), in motor ticks/s: above it the drive brakes the joint, without an error. 1.1 x this joint's <joint_velocity_limit> (180 deg/s: 198 deg/s), so above every planned move and below RTI's OVERSPEED check, which disables the arm. Position control does not use it. Kept in the drive's flash like the three above and checked the same way (DRIVE_SETTING_WARNING); 0 = the drive must hold none; missing = not checked. Drive firmware 111 and later. A changed <joint_velocity_limit> needs a new value here AND in the drive -->
             <KP>0.409</KP> <!-- 2026-12-16 (the user, by hand: "middle ground looks fine"; TODO/pd_mode_plan.md): J1-J6 = 12 / 80 / 60 / 5 / 5 / 5 Nm/rad; was 0.12 (J6 0.012). The dashboard's PD gains tab changes it --> <!-- KP (Stiffness) value of joint space impedance PD controller -->
             <KD>0.100</KD> <!-- 2026-12-16: damping for that stiffness, never above KPV; was 0.002 --> <!-- KD (Damping) value of joint space impedance PD controller -->
             <!-- Joint limits, rad (2026-11-29, the user's decisions; one set for every PAR6). HARD (joint_limit_*) = the
@@ -236,6 +237,7 @@
             <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
             <drive_load_d_current>0</drive_load_d_current> <!-- as J1's -->
             <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
+            <drive_pd_speed_limit>112600</drive_pd_speed_limit> <!-- as J1's: 1.1 x 90 deg/s = 99 deg/s -->
             <KP>0.167</KP> 
             <KD>0.0145</KD> 
             <!-- Limits: see J1 (2026-11-29). Black Carbon's J2 range is 2.6 deg shorter than the others' at BOTH ends
@@ -325,6 +327,7 @@
             <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
             <drive_load_d_current>0</drive_load_d_current> <!-- as J1's -->
             <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
+            <drive_pd_speed_limit>90600</drive_pd_speed_limit> <!-- as J1's: 1.1 x 100 deg/s = 110 deg/s -->
             <KP>0.247</KP>
             <KD>0.0128</KD>
             <!-- Limits: see J1 (2026-11-29). J3's hand readings stop 1.2-2.2 deg short of where its homing stops it
@@ -416,6 +419,7 @@
             <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
             <drive_load_d_current>0</drive_load_d_current> <!-- as J1's -->
             <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
+            <drive_pd_speed_limit>88300</drive_pd_speed_limit> <!-- as J1's: 1.1 x 441 deg/s = 485 deg/s -->
             <KP>0.668</KP>
             <KD>0.0394</KD>
             <!-- Limits: see J1 (2026-11-29). Before: hard -154.81 / 151.38, soft -149.81 / 146.38 deg. -->
@@ -505,6 +509,7 @@
             <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
             <drive_load_d_current>200</drive_load_d_current> <!-- 200: on J5 the rotor lost its grip under load (0.5 kg lifts, 2026-12-09); with 200 it keeps it (2026-12-10, every arm) -->
             <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
+            <drive_pd_speed_limit>88300</drive_pd_speed_limit> <!-- as J1's: 1.1 x 441 deg/s = 485 deg/s -->
             <KP>0.668</KP>
             <KD>0.0424</KD>
             <!-- Limits: see J1 (2026-11-29). SOFT = the room for EVERY tool (the user): -96 keeps the MSG (150 mm rail,
@@ -597,6 +602,7 @@
             <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
             <drive_load_d_current>0</drive_load_d_current> <!-- as J1's -->
             <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
+            <drive_pd_speed_limit>112600</drive_pd_speed_limit> <!-- as J1's: 1.1 x 225 deg/s = 248 deg/s -->
             <KP>0.134</KP> 
             <KD>0.0040</KD> 
             <!-- J6 has NO mechanical endstop (it is homed on a Hall sensor), so its "hard" limit is not

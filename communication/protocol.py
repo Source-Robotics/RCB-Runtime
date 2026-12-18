@@ -27,7 +27,11 @@ functions, importable by both the executor and (later) tests without side effect
 # set_sound's `node` became `drive`, 1 for J1 up to the last drive), rti_set_vel_scale is a percent, and the client's
 # motion waits wait as long as it takes by default — a program written for 3 would jog the joint next to the one it
 # means.
-PROTOCOL_VERSION = 4
+# 5 (2026-12-18, the user: "Bump protocol to 5"): a stop or a pause that names no kind is the SMOOTH stop (system.xml
+# <stop_kind>, smooth as shipped) — a changed default: the arm takes up to four times longer to stop and goes further
+# (a PAR6's J1 from full speed: 1.25 s / 113 deg, it was 0.31 s / 28 deg), so a program written for 4 that relies on
+# where a stop ends must ask for kind="quick". No command is refused from an older client: a stop is never refused.
+PROTOCOL_VERSION = 5
 
 # The commands whose arguments changed their meaning in protocol 4: a connection that declares an older protocol (or
 # none) is refused (CLIENT_TOO_OLD) rather than move or tune the joint next to the one it means.

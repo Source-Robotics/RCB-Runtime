@@ -231,6 +231,20 @@ What changed in each version of the RCB runtime. The newest version is at the to
   J1 113° in 1.25 s instead of 28° in 0.31 s. In a program the arm stays on its planned path while it brakes. Where the
   stopping distance matters, use `stop(kind="quick")`, or set `<stop_kind>` in `config/system.xml` to `quick`. The E-stop
   button stops the arm at once, as before.
+- **Command protocol 5** (was 4), because of that changed default. A client and a robot of different protocol numbers
+  refuse each other when they connect: update the robot and every PC that runs programs together, and use the
+  `robotclient` that comes with the robot's runtime. A program that sends raw JSON declares `"protocol": 5`.
+- **Drive firmware 112 or newer** is what this version supports (was 110), for the joints' drives and the grippers'. A
+  drive on older firmware gets a warning in the log and on the Versions card, and the first-run check fails it; the robot
+  still runs. Update the drives with the dashboard's Firmware tab.
+- The start-up drive check also looks at each joint drive's own speed limit in torque and PD modes (drive parameter 101):
+  above that speed the drive itself brakes the joint, in PD control and in freedrive, before the robot's overspeed check
+  has to disable the arm. The robot XML's new `<drive_pd_speed_limit>` says what each drive must hold, in motor ticks/s
+  (PAR6: 1.1 times each joint's speed limit: 57700, 112600, 90600, 88300, 88300, 112600 for J1 to J6). A drive with
+  another value, or none, raises `J<n>:DRIVE_SETTING_WARNING` at every start, and the PID Config tab's "What else shapes
+  a joint's loops" card marks it. The robot never writes the value: with the arm disabled, write it in the Drive
+  parameters tab and save it to the drive.
+- The Loop tuner says under its title that it is for experts: the arm comes tuned and needs no tuning in normal use.
 - The oldest PAR6 description package this version works with is 3.0 (was 2.0), the first with the robot's own joint
   limits and named poses. The package is only needed for the dashboard's view of the gripper's jaws and for
   `tools/self_collision_capsules.py`, which refuses an older one. The robot's self-collision geometry does not change:

@@ -420,16 +420,21 @@ command or a new field does not change it.
 - Commands that carry pose angles are refused with `CLIENT_TOO_OLD` when the client
   declares no command protocol. Pose angles changed their meaning in 0.9.0, and an
   older client would turn the tool to another orientation. A client that sends raw
-  JSON adds `"protocol": 3` to each message.
+  JSON adds `"protocol": 5`, the robot's number, to each message.
 - Command protocol 2: every speed share is a percent (`set_joint_speed()`, a move's
   `speed`, `accel` and `jerk`, `jog()`): 1 means 1 %. A client and a robot of
   different command protocols refuse each other at connect.
 - Command protocol 3: a gripper result's object codes 1 and 2 swapped their meaning
   (1 = an object detected while closing, 2 = while opening).
+- Command protocol 4: joint numbers count from 1 (`jog()`, `set_pid_gains()`,
+  `set_sound()`), and `rti_set_vel_scale()` takes a percent.
+- Command protocol 5: `stop()` and `pause()` without a `kind` brake smoothly. The
+  arm takes longer to stop and goes further than before; `kind="quick"` is the
+  shortest stop.
 
 ### Hardware versions
 
-- **Drive firmware:** the runtime supports drive firmware 103 or newer, listed per
+- **Drive firmware:** the runtime supports drive firmware 112 or newer, listed per
   driver type in `hardware/firmware_support.py`. A drive outside that range gets a
   warning in the log and on the Versions card. The first-run check fails it. The
   robot keeps running either way.

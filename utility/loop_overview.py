@@ -31,7 +31,8 @@ What is shown, per joint (firmware 110, parameter numbers of the joint firmware'
                                <drive_encoder_table> expects one); plus what 79 says is in RAM / saved
   the drive's own trips        96 the overcurrent error (mA), 101 the speed limit in torque and PD modes, 103 the
                                overspeed cut-off (ticks/s and deg/s at the joint; 0 = off) — firmware 111 / 112, drive-
-                               only; 103: the user's decision 2026-12-13, off (0) on every joint, flagged otherwise
+                               only; 101: flagged when not the robot XML's <drive_pd_speed_limit> (2026-12-18); 103:
+                               the user's decision 2026-12-13, off (0) on every joint, flagged otherwise
   motor and timing             20 Kt (Nm/A), 78 pole pairs; the code's fast paths (71 reading, 72 PWM, 65 sin/cos);
                                the control interrupt's time (66-70, us) of the 160 us loop; 79 decoded (every bit the
                                joint firmware names up to 112, but 16-17: parameter 56's value)
@@ -49,7 +50,8 @@ from utility.loop_analysis import LOOP_S, current_bandwidth
 # The drive-only values the user decided (2026-12-04, TODO/loop_tuning_reevaluation_2026-12-02.md): 0 on every drive.
 # 58, the d-axis current: 0 in normal running (a d current makes heat, no torque).
 # 103 = 0 on every joint: the user's decision for firmware 112 (2026-12-13, TODO/firmware_112_rollout_plan.md §7). 105,
-# 104 and 102 are the robot XML's since 2026-12-15 (utility/drive_checks.KEPT; RTI checks them at its start).
+# 104 and 102 are the robot XML's since 2026-12-15, 101 since 2026-12-18 (utility/drive_checks.KEPT; RTI checks them
+# at its start).
 EXPECTED = {74: 0.0, 75: 0.0, 90: 0.0, 58: 0.0, 103: 0.0}
 COMM_DELAY_DEFAULT_US = 166.0       # the joint firmware's COMM_DELAY_DEFAULT_US (constants.h, bench 2026-11-08)
 AVERAGE_LOOPS = 20                  # the speed estimate kind 0: the moving average of 20 control loops
@@ -306,8 +308,11 @@ def _trip_rows(add, got, val, text, joint: int, xml_cfg: dict):
 
     add(g, "overcurrent error (96)", text(96, lambda v: "0 = off" if v == 0 else f"{v:g} mA"), "",
         "the drive stops with an error when its current goes over this (firmware 111; in RAM only)")
-    add(g, "speed limit in torque and PD modes (101)", text(101, speed), "",
-        "a speed limit the drive applies in torque and PD modes (firmware 111)")
+    want = _xml(xml_cfg, "drive_pd_speed_limit", joint)
+    flag = "" if not got(101) or want is None or _same(val(101), want) else "not what the robot XML expects"
+    add(g, "speed limit in torque and PD modes (101)", text(101, speed), "" if want is None else f"XML {speed(want)}",
+        "above this speed the drive itself brakes the joint in torque and PD modes, freedrive too, without an error; "
+        "position control does not use it (firmware 111; per joint, saved in the drive)", flag)
     flag = "" if not got(103) or _same(val(103), EXPECTED[103]) else "not 0, off on every joint (decided)"
     add(g, "overspeed cut-off (103)", text(103, speed), "expected 0 = off",
         "the drive stops driving with an error when its speed stays above this for 1 ms while it drives (not in "

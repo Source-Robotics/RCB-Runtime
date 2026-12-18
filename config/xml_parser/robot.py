@@ -374,6 +374,10 @@ def _setpoint_run_on_ms(values: Iterable[float | None]) -> list[float]:
     return out
 
 
+# The highest <drive_pd_speed_limit> read, motor ticks/s: 61 motor turns a second, more than these motors turn
+DRIVE_PD_SPEED_LIMIT_MAX = 1_000_000
+
+
 def _drive_kept(values: Iterable[float | None], tag: str, highest: int) -> list[float]:
     """A setting each joint's drive keeps in its own flash (2026-12-15): what the robot XML expects to find there.
     RTI never sends it, it compares it with the start-up read (utility/drive_checks.kept_values). A whole number
@@ -757,6 +761,9 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
                                                   'drive_load_d_current', 500),
         'motor_drive_encoder_table': _drive_kept(get_all_values(joints, 'drive_encoder_table'),
                                                  'drive_encoder_table', 1),
+        # ... and the drive's own speed limit in torque and PD modes, motor ticks/s (parameter 101; 2026-12-18)
+        'motor_drive_pd_speed_limit': _drive_kept(get_all_values(joints, 'drive_pd_speed_limit'),
+                                                  'drive_pd_speed_limit', DRIVE_PD_SPEED_LIMIT_MAX),
         'motor_encoder':          get_all_values(joints, 'encoder'),
         'joint_limit_negative':             get_all_values(joints, 'joint_limit_negative'),
         'joint_limit_positive':             get_all_values(joints, 'joint_limit_positive'),

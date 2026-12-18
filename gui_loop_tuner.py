@@ -53,6 +53,9 @@ GAINS = ((11, "KPIQ", "Current loop Kp"), (12, "KIIQ", "Current loop Ki"),
          (9, "KPV", "Speed loop Kp"), (10, "KIV", "Speed loop Ki"), (8, "KPP", "Position loop Kp"),
          (13, "KP", "PD mode: stiffness"), (14, "KD", "PD mode: damping"), (17, "vlim", "Voltage limit, mV"))
 GAIN_KEYS = tuple(key for _n, key, _t in GAINS)
+# The line under the page's title (2026-12-18, the user: "keep loop tuner for experts"): who the page is for
+EXPERT_NOTE = ("For experts. The arm comes tuned and needs no tuning in normal use. This page changes a joint's control "
+               "gains on the running arm and moves the joint in its tests; wrong gains make a joint shake or whine.")
 ESTIMATE_KEYS = ("speed_est_kind", "speed_est")     # what a robot XML must set before the tuner changes it
 P_EST_KIND = lt.P_EST_KIND
 EST_KINDS = SPEED_EST_KINDS
@@ -2360,6 +2363,7 @@ def add_loop_tuner(model: TunerModel, is_visible=None):
         state_lbl = ui.label("").classes("text-sm font-mono")
         busy_spin = ui.spinner(size="sm")
         busy_lbl = ui.label("").classes("text-sm text-blue-700")
+    ui.label(EXPERT_NOTE).classes("text-sm text-gray-600")
     banner = ui.row().classes("w-full items-center gap-3 bg-amber-100 border border-amber-300 rounded px-3 py-1")
     with banner:
         ui.icon("warning").classes("text-amber-700")

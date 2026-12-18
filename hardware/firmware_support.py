@@ -9,7 +9,10 @@ that uses these drives — so it lives here, changes with a runtime release, and
 robot XML says only which driver each joint has (<driver_type>). The user, 2026-10-21: "103 and forward are
 supported" (every joint and the gripper ran 103 then; the flasher's newest cached release was 106). 2026-11-18 (the
 user: "yea bump to 110+"): 110 and newer — the runtime assumes 110 since 2026-11-15 (the watchdog hold / descend, the
-board ids, the drive parameters, sound; TODO/review_2026-11-18.md K8), and every drive of the arm runs it.
+board ids, the drive parameters, sound; TODO/review_2026-11-18.md K8), and every drive of the arm runs it. 2026-12-18
+(the user: "bump minimum to 112"): 112 and newer — the robot XML expects what only 112 has in each joint's drive (the
+speed loop's anti-windup, the d current that follows the load, the encoder table), and the speeds, stops and gains of
+this runtime were measured on it.
 
 A drive outside the range is a WARNING at run time (the executor logs it, the Versions card marks it) and a FAIL in
 the first-run check (tools/first_run.py) — never a stop: an older firmware may well run, it is just not what this
@@ -18,8 +21,8 @@ runtime was made for. A version <= 0 is one the drive has not reported yet (shar
 from __future__ import annotations
 
 SUPPORTED: dict[str, tuple[int, int | None]] = {
-    "stepfoc": (110, None),          # the joints' drives (and the MSG gripper's)
-    "spectral-bldc": (110, None),    # the SSG48 gripper's drive
+    "stepfoc": (112, None),          # the joints' drives (and the MSG gripper's)
+    "spectral-bldc": (112, None),    # the SSG48 gripper's drive
 }
 
 

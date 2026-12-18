@@ -11,10 +11,11 @@
   exactly as it is; a joint found coasting is sent brake again, one without its speed estimate or current gains is
   sent those again, one without its setpoint run-on time is sent that again (RTI).
 - Kept settings (2026-12-15): what a drive keeps in its own flash and RTI never sends: 105, the speed loop's
-  anti-windup, 104, the d current that follows the load, and 102, an encoder table in force (drive firmware 112). The
-  robot XML says what it expects per joint (<drive_anti_windup>, <drive_load_d_current>, <drive_encoder_table>; none =
-  not checked). A new or replaced drive starts without them: J<n>:DRIVE_SETTING_WARNING, the log names each value. A
-  check only: nothing is written to a drive.
+  anti-windup, 104, the d current that follows the load, 102, an encoder table in force (drive firmware 112), and
+  101, the drive's own speed limit in torque and PD modes (2026-12-18, the user: "yea check drive"; firmware 111). The
+  robot XML says what it expects per joint (<drive_anti_windup>, <drive_load_d_current>, <drive_encoder_table>,
+  <drive_pd_speed_limit>; none = not checked). A new or replaced drive starts without them:
+  J<n>:DRIVE_SETTING_WARNING, the log names each value. A check only: nothing is written to a drive.
 - Product: the identity reply's product (1 STEPFOC, 2 Spectral Micro) against the robot / gripper XML's <driver_type>.
   A drive that is not the product the XML describes runs other gains in other units: J<n>:DRIVE_PRODUCT_MISMATCH, a
   hard error re-raised every tick — the arm cannot be enabled until the drive or the XML is fixed and RTI restarts.
@@ -66,9 +67,13 @@ VELOCITY_LIMIT = 15
 
 # The settings a drive keeps itself (firmware 112): {parameter: (the robot XML's config key, its name in the log)}
 ENCODER_TABLE = 102
+# 101 (2026-12-18): the speed above which the drive itself brakes a joint in torque and PD modes (freedrive too), in
+# motor ticks/s. Without it only RTI's OVERSPEED check, which disables the arm, limits a soft joint that runs away.
+PD_SPEED_LIMIT = 101
 KEPT = {105: ("motor_drive_anti_windup", "speed loop anti-windup"),
         104: ("motor_drive_load_d_current", "d current with the load"),
-        ENCODER_TABLE: ("motor_drive_encoder_table", "encoder table")}
+        ENCODER_TABLE: ("motor_drive_encoder_table", "encoder table"),
+        PD_SPEED_LIMIT: ("motor_drive_pd_speed_limit", "speed limit in torque and PD modes, ticks/s")}
 
 
 def held_voltage_limit(sent_mv: float) -> float:
