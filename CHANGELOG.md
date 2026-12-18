@@ -13,6 +13,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+## [5.0.0] - 2026-12-18
+
 ### Added
 
 - PD control for programs and real-time streams. In PD control each joint is a spring with a damper: the arm gives way when
@@ -62,6 +64,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - Dashboard, Drive parameters tab, and `write_drive_parameter()`: parameter 105 of drive firmware 112, the speed loop's
   anti-windup (0 = off, 1 = on), is shown by name and can be written the same way. With it on, a joint that a hand
   pushed off its held position no longer swings past that position when let go.
+- Dashboard, a temporary **J5 test** tab, for feeling by hand how well J5 holds. It switches the arm between a
+  position hold and a zero-speed hold, writes J5's drive parameters 104 and 58 into the drive's working memory (never
+  saved), switches three safety checks (OVERSPEED, OUT_OF_RANGE, JOINT_SWING) between stop and warn until RTI
+  restarts, and counts the pushes in which J5 gave way. The tab will be removed again.
 - Dashboard, a Safety tab. It lists every safety check with its reaction now (stop, warn or off). OVERSPEED,
   OUT_OF_RANGE, JOINT_SWING and COLLISION can be switched there until RTI restarts. For each joint it shows the value
   each check compares, its peak and the limit at which the check acts: speed, tracking error, external torque, the hold
@@ -341,6 +347,22 @@ What changed in each version of the RCB runtime. The newest version is at the to
   `save_drive_parameter_to_xml()` saves it (parameter 50); `write_drive_parameter()` no longer writes a joint's. The
   simulator's drive model runs each joint on its own kind; the actuator file (`robots/<robot>_actuators.json`) has a
   new, optional `speed_estimate_kind` (a file without it reads as before).
+- **A PAR6's loop gains and voltage limits as this version ships them** (robot XML, per joint; in brackets the value
+  of 4.2.0 where it changed):
+
+  | | J1 | J2 | J3 | J4 | J5 | J6 |
+  |---|---|---|---|---|---|---|
+  | Position gain `KPP` | 116.4 (88) | 100 | 113 | 94 | 35 (94) | 100 (75) |
+  | Speed gain `KPV` | 0.10 (0.078) | 0.018 (0.025) | 0.020 (0.025) | 0.04 | 0.05 (0.04) | 0.024 (0.016) |
+  | Speed integral gain `KIV` | 0.000154 (0.00012) | 0.00048 (0.00044) | 0.00035 (0.00044) | 0.00015 (0.0005) | 0.00008 (0.0005) | 0.00045 (0.0003) |
+  | Current gain `KPIQ` | 1.5 | 3.93305 (1.45) | 3.93305 (1.45) | 2.5343 (1.2) | 2.5343 (1.2) | 3.01749 (2.2) |
+  | Current integral gain `KIIQ` | 0.1 | 0.32169 (0.12) | 0.32169 (0.12) | 0.16588 (0.1) | 0.16588 (0.1) | 0.37196 (0.3) |
+  | Voltage limit, V | 20 (6) | 22 (6) | 22 (6) | 20 (6) | 20 (6) | 18 (6) |
+  | Speed estimate, Hz | 30 (kind 2) | 100 (kind 2) | 140 (kind 2) | 100 (kind 1) | 50 (kind 1) | 60 (kind 2) |
+
+  The speed estimate's tags are new (in 4.2.0 each drive kept its own estimate). The entries below describe the
+  tuning steps that led here, the newest first. Where a number in them differs from this table, the table is what
+  the robot XML holds.
 - PAR6's voltage limits (the most voltage a joint's drive applies to its motor): J1 20 V, J2 and J3 22 V, J6 18 V
   (was 6 V on every joint); J4 and J5 stay at 6 V. Measured on the arm without a payload: at 6 V J1 reached only about
   55 % of its speed limit, and J2 and J3 sat at the limit lifting at half of theirs. Now J1, J3 and J6 run their whole
