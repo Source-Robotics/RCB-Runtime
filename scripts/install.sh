@@ -84,6 +84,11 @@ python -m pip install --only-binary=:all: --no-deps "${RTB_REQUIREMENT}"
 say "Installing Python dependencies from requirements.txt"
 python -m pip install -r "${REQUIREMENTS}"
 
+say "Getting the PAR6 description package (URDFs + meshes, next to this folder)"
+if ! "${VENV_DIR}/bin/python" "${ROOT_DIR}/scripts/get_description.py"; then
+    warn "The arm works without it, but the dashboard cannot show the gripper's jaws. Try again later: .venv/bin/python scripts/get_description.py"
+fi
+
 say "Creating runtime directories"
 mkdir -p "${ROOT_DIR}/logs" "${ROOT_DIR}/temp_data"
 touch "${ROOT_DIR}/logs/.gitkeep" "${ROOT_DIR}/temp_data/.gitkeep"

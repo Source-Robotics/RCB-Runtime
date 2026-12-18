@@ -242,9 +242,18 @@ cd RCB-Runtime
 ./scripts/check_system.py
 ```
 
-The installer creates `.venv`, installs `requirements.txt`, creates runtime
-folders, and runs a system check. It asks before installing apt packages and does
-not automatically enable or start a systemd service.
+The installer creates `.venv`, installs `requirements.txt`, downloads the PAR6
+description package, creates runtime folders, and runs a system check. It asks
+before installing apt packages and does not automatically enable or start a
+systemd service.
+
+The description package (the robot's URDFs and meshes, about 9 MB) goes into the
+folder `PAR6 Description` next to the repo. Only the dashboard's view of the
+gripper's jaws and the self-collision geometry tool read it, so without internet
+the installer warns and goes on. To get it later, or after an update of the
+runtime, run `.venv/bin/python scripts/get_description.py`. It changes nothing
+when the right version is there, and it renames an older one instead of deleting
+it.
 
 ### Python packages: which Python runs the robot
 
@@ -429,7 +438,9 @@ command or a new field does not change it.
   `robot.get_versions()` show it.
 - **Description package:** the robot XML names the oldest description package its
   models are made from, with `<description_package min="3.0"/>`. The Versions card
-  marks an older package, and the self-collision geometry tool refuses to use one.
+  and `scripts/check_system.py` mark an older package, and the self-collision
+  geometry tool refuses to use one. `scripts/get_description.py` names the exact
+  version that the installer downloads.
 - **Control box:** the control box board does not report its own version yet, so
   the PCB version stays declared in `config/system.xml`.
 

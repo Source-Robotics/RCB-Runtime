@@ -289,6 +289,25 @@ def check_imports() -> None:
             add(f"Import {module}", False, detail[:220], required=required)
 
 
+def check_description_package() -> None:
+    """The PAR6 description package (URDFs + meshes, next to the repo), against the robot XML's minimum (2026-12-17).
+    A warning: only the dashboard's jaw view and the self-collision geometry tool read it. A robot that names no
+    minimum needs none: no line."""
+    from project_paths import PAR6_DESCRIPTION_DIR
+    from utility.versions import at_least, description_package_version, robot_hardware
+    minimum = robot_hardware()["description_package_min"]
+    if minimum is None:
+        return
+    installed = description_package_version(PAR6_DESCRIPTION_DIR)
+    if at_least(installed, minimum):
+        add("PAR6 description package", True, f"{installed} (needs {minimum} or newer)", required=False)
+        return
+    found = f"{installed} is older than {minimum}" if installed else f"not in {PAR6_DESCRIPTION_DIR}"
+    add("PAR6 description package", False,
+        f"{found}. The arm works without it; the dashboard's jaw view does not. "
+        f"Fix: .venv/bin/python scripts/get_description.py", required=False)
+
+
 def summary_line(required_failures: int, warnings: int) -> str:
     """The last line. 2026-11-18: it said "no required failures" alone, and a warning that RTI cannot start went
     unread; the warnings are counted now."""
@@ -327,6 +346,7 @@ def main() -> int:
     check_devices()
     check_rt_permissions(on_robot_pi())
     check_imports()
+    check_description_package()
 
     required_failures = 0
     warnings = 0
