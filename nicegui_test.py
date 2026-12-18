@@ -7,7 +7,6 @@ import asyncio
 import time
 import psutil
 import os
-import queue
 import json
 import gc
 import logging
@@ -30,7 +29,7 @@ from project_paths import GUI_LOG                       # noqa: E402
 from utility.logger_setup import setup_logging          # noqa: E402
 setup_logging(str(GUI_LOG), log_to_console=True)
 
-from gui_command_sender import ExecCommandSender, GUI_IDLE_RELEASE_S, auto_release_due
+import gui_page_core as page_core    # this page's command channel, control ownership, browser-loss rules (no look)
 from gui_joint_tcp_rows import joint_tcp_rows
 from config.xml_parser import load_system_config, load_full_robot_config
 from config.system_config import publish_static_system_info, publish_memory_info, publish_disk_info
@@ -135,25 +134,25 @@ def fmt(x, decimals=3):
 # factor serves an angle and all its derivatives alike (rad, rad/s, rad/s², rad/s³ -> deg, deg/s, ...). Per PAGE, like
 # the Plots tab's Units toggle: NiceGUI 3's script mode runs this file once per page load, so each open browser page
 # has its own choice, and a reload starts in radians again.
-# Switched in the status bar (_set_angle_unit, next to update_tables).
-_ANGLE_UNIT = ['rad']                     # 'rad' | 'deg'
-_RAD_TO_DEG = 180.0 / math.pi
+# Switched in the status bar (_set_angle_unit, next to update_tables). The unit and the conversions are the page
+# core's (gui_page_core.py: _page["angle_unit"], angle / angle_tcp / angle_label); _page is made just below, before
+# anything calls these.
 
 
 def _ang(x):
     """An angle, angular speed, acceleration or jerk (stored in rad...) in the display unit."""
-    return x * _RAD_TO_DEG if _ANGLE_UNIT[0] == 'deg' else x
+    return page_core.angle(_page, x)
 
 
 def _ang_tcp(x, i):
     """Component i of a TCP 6-vector [x, y, z, rx, ry, rz] (pose, twist, acceleration) in the display unit: the
     three rotation components convert, x / y / z (metres) never do."""
-    return _ang(x) if i >= 3 else x
+    return page_core.angle_tcp(_page, x, i)
 
 
 def _ang_label(text):
     """A unit label in the display unit: 'Speed (rad/s)' -> 'Speed (deg/s)'. Only for labels whose 'rad' is a unit."""
-    return text.replace('rad', 'deg') if _ANGLE_UNIT[0] == 'deg' else text
+    return page_core.angle_label(_page, text)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -168,41 +167,23 @@ def _ang_label(text):
 # background worker owns the client, runs submissions in order, reconnects if
 # the executor restarts, and never lets an error escape. Failures are logged by
 # the sender and surfaced to the user as a toast, drained by a ui.timer below.
-_gui_toasts = queue.Queue()   # (message, type) pending toasts → drained in the UI context
-
-
-def _on_exec_error(label, exc):
-    if label and label.endswith("_poll"):         # a background poll (Walls tab): log it, never toast it
-        logger.debug("%s failed: %s", label, exc)
-        return
-    _gui_toasts.put((f"{label or 'command'}: {exc}", "negative"))
-
-
-_exec_sender = ExecCommandSender(on_error=_on_exec_error)
-
-
-# When this page last sent the executor anything. Each NiceGUI script-mode page has its own sender
-# connection, so without an idle release a single click would own the robot until the executor's 30 s timeout —
-# long enough to make every script started after "Clear Errors, Enable" fail with CONTROL_HELD
-# (three times in one session, 2026-09-30). See auto_release_due() for exactly when it lets go.
-_gui_last_cmd = [time.monotonic()]
-_gui_release_sent = [False]
+#
+# The channel, the toast queue and the idle clock are this page's CORE (gui_page_core.py, 2026-12-18: the same rules
+# for a GUI with another look). One per page load: each NiceGUI script-mode page has its own sender connection, so
+# without an idle release a single click would own the robot until the executor's 30 s timeout — long enough to make
+# every script started after "Clear Errors, Enable" fail with CONTROL_HELD (three times in one session, 2026-09-30).
+# See gui_command_sender.auto_release_due() for exactly when it lets go.
+_page = page_core.new_page()
 
 
 def _page_sender():
     """Recover this page's executor channel even if an old socket disconnects after reconnect."""
-    global _exec_sender
-    if _exec_sender.closed:
-        _exec_sender = ExecCommandSender(on_error=_on_exec_error)
-    return _exec_sender
+    return page_core.page_sender(_page)
 
 
 def _exec(fn, label=""):
     """Submit a RobotClient call to the executor. Non-blocking; never raises into the UI."""
-    if label != "release_control":
-        _gui_last_cmd[0] = time.monotonic()
-        _gui_release_sent[0] = False
-    _page_sender().submit(fn, label=label)
+    page_core.send(_page, fn, label)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -213,9 +194,9 @@ def _exec(fn, label=""):
 # claims control frees it after 5 s idle; another page appears as another client to the executor.
 # That is display-level only — the executor enforces regardless of what is greyed here.
 #
-# Written by _refresh_control_state() on a timer, read by handlers. Stale by up to the timer
-# period, which is fine: a wrong guess here costs a refused command and a toast, never motion.
-_ctl_view = {"holder": None, "mine": False, "other": False}
+# Written by _refresh_control_state() on a timer (page_core.refresh_control), read by handlers. Stale by up to the
+# timer period, which is fine: a wrong guess here costs a refused command and a toast, never motion.
+_ctl_view = _page["control"]          # {"holder", "mine", "other"}: the core's own dict, updated in place
 
 
 async def handle_take_control():
@@ -249,15 +230,9 @@ async def handle_take_control():
         return
     ui.notify("Waiting for approval at the control box…" if gate else "Taking control…",
               type="info")
-
-    def _take(r):
-        r.take_control(force=True)
-        _gui_last_cmd[0] = time.monotonic()      # a takeover that waited 20 s is not "5 s idle"
-        _gui_release_sent[0] = False
-        _gui_toasts.put(("This dashboard now holds control.", "positive"))
     # Own thread, NOT the ordered queue: this can block for the whole confirmation window,
-    # and Disable / jog-stop must never sit behind it.
-    _page_sender().submit_async(_take, "take_control")
+    # and Disable / jog-stop must never sit behind it (page_core.take_control).
+    page_core.take_control(_page)
 
 
 def handle_release_control():
@@ -709,9 +684,9 @@ with ui.card().classes("w-full mb-2"):
                                .props("color=primary outline size=sm"))
         ui.button("Clear Errors", icon="cancel",        on_click=handle_clear_errors).props("color=negative outline size=sm")
         ui.separator().props("vertical")
-        # Display only (_ANGLE_UNIT): not an owned command, so never greyed.
+        # Display only (the page's angle unit): not an owned command, so never greyed.
         ui.label("Angles").classes("text-sm text-gray-500")
-        ui.toggle({'rad': 'rad', 'deg': 'deg'}, value=_ANGLE_UNIT[0],
+        ui.toggle({'rad': 'rad', 'deg': 'deg'}, value=_page["angle_unit"],
                   on_change=lambda e: _set_angle_unit(e.value)).props("dense") \
             .tooltip("Show angles, angular speeds, accelerations and jerks in radians or degrees, on every tab "
                      "(tables, plots, their CSV, Plan Preview, jog speeds). Display only: nothing sent to the robot "
@@ -2221,7 +2196,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             # the GUI process restarts a page load can meet the Plan Preview from before angle_unit existed: then it
             # is built as before (radians, returns None) instead of the whole page failing on an unexpected keyword.
             import inspect as _inspect
-            _preview_kw = ({'angle_unit': lambda: _ANGLE_UNIT[0]}
+            _preview_kw = ({'angle_unit': lambda: _page["angle_unit"]}
                            if 'angle_unit' in _inspect.signature(add_dry_run_preview).parameters else {})
             _preview_set_units = add_dry_run_preview(
                 is_visible=lambda: _active_tab_name(tabs.value) == 'Plan Preview', **_preview_kw) or (lambda: None)
@@ -2270,7 +2245,8 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                                  _xml_cfg,
                                  poll_fn=lambda fn, label: _page_sender().submit(fn, label=label),
                                  is_visible=lambda: _active_tab_name(tabs.value) == 'Drive parameters',
-                                 exec_fn=_exec, toast_fn=lambda text, level="positive": _gui_toasts.put((text, level)))
+                                 exec_fn=_exec,
+                                 toast_fn=lambda text, level="positive": page_core.toast(_page, text, level))
         except Exception:
             logger.exception("Drive parameters tab unavailable")
             ui.label("Drive parameters tab unavailable — see logs/gui.log").classes("text-negative")
@@ -4164,7 +4140,7 @@ def _robot_snapshot() -> dict:
 def _set_angle_unit(unit):
     """The status bar's Angles toggle: every angle readout re-labelled and shown in `unit` ('rad' | 'deg') from now
     on. The plots start afresh (_relabel_charts clears their buffers: the two units never share a chart)."""
-    _ANGLE_UNIT[0] = 'deg' if unit == 'deg' else 'rad'
+    page_core.set_angle_unit(_page, unit)
     joint_table.columns = [{**c, 'label': _ang_label(c['label'])} for c in joint_columns]
     joint_table.update()
     tcp_table.columns = [{**c, 'label': _ang_label(c['label'])} for c in tcp_columns]
@@ -5140,23 +5116,20 @@ def _on_disconnect():
     sent the latest jog command. Other pages' jogs and ordinary queued programmes
     keep their own connections.
     """
-    if _jog_btn_pressed['active'] or _joystick_active[0]:
+    jog_held = bool(_jog_btn_pressed['active'] or _joystick_active[0])
+    if jog_held:
         _jog_btn_pressed['active'] = False
         _joystick_active[0] = False
-        _exec_sender.abort()
+    page_core.browser_lost(_page, jog_held)
 
 
 def _on_delete():
     """The page is gone for good — NiceGUI deletes a client 3 s after its browser left without coming back (a closed
     tab, a reload): retire its executor channel. Its thread and connection used to stay for the rest of the dashboard,
-    one more per page load (review G6, 2026-11-21). retire() lets a move this page queued run to its end first."""
-    retire = getattr(_exec_sender, "retire", None)     # a dashboard not restarted since may hold the older sender
-    if retire is not None:
-        retire()
-    import gui_page_lifecycle as _lifecycle            # its objects go at the next full collection (G6, 2026-11-21)
-    # A page that never connected: its timers still wait for the browser and hold the page (G6, 2026-11-22)
-    getattr(_lifecycle, "release_waiters", lambda client: False)(_PAGE_CLIENT)
-    getattr(_lifecycle, "page_gone", lambda: None)()
+    one more per page load (review G6, 2026-11-21). retire() lets a move this page queued run to its end first.
+    A page that never connected: its timers still wait for the browser and hold the page — woken for THIS page's
+    client (G6, 2026-11-22). All of it: page_core.page_deleted."""
+    page_core.page_deleted(_page, _PAGE_CLIENT)
 
 async def _on_tab_change():
     # The Plots charts only mount when their tab is shown, so link the synced
@@ -5165,16 +5138,11 @@ async def _on_tab_change():
         await asyncio.sleep(0.25)   # let the tab's charts mount
         await _connect_plot_crosshair()
 
-_ctl_last = [None]
-
 
 def _motion_settings_text(st):
     """The session's motion settings for the status bar (review P8): from the status the executor pushes to this
     page's connection; a dash before this page has one (it connects with its first command)."""
-    try:
-        ms = _exec_sender._robot.latest_status().get("motion_settings") if st.get("connected") else None
-    except Exception:              # an older client without latest_status, a closed connection
-        ms = None
+    ms = page_core.motion_settings(_page, st)
     if not ms:
         return "moves: —"
     pd = " · PD" if ms.get("control_mode") == "pd" else ""       # set_exec_control_mode; PID, the normal, is not named
@@ -5186,31 +5154,14 @@ def _refresh_control_state():
     """Mirror the executor's control holder into the status bar. Only touches the UI when
     something changed — a 0.5 s timer that rewrote every prop every tick would flood the
     websocket for no visible effect."""
-    st = _exec_sender.control_state()
-    _ctl_view.update(holder=st["holder"], mine=st["mine"], other=st["other"])
+    # page_core.refresh_control: who holds control (into _ctl_view), and control handed back once the dashboard has
+    # been idle — never mid-jog (buttons AND the joystick), mid-programme or during a live RTI session, and only what
+    # THIS connection actually holds.
+    st, changed = page_core.refresh_control(
+        _page, shared_data, jog_active=bool(_jog_btn_pressed['active'] or _joystick_active[0]))
     motion_settings_lbl.text = _motion_settings_text(st)
-    # Hand control back once the dashboard has been idle. Never mid-jog, mid-programme or during a
-    # live RTI session (auto_release_due), and only what THIS connection actually holds.
-    if not st["mine"]:
-        _gui_release_sent[0] = False
-    elif not _gui_release_sent[0]:
-        try:
-            # Sub-state is only meaningful while the robot is IN an RTI mode: it is published only
-            # while the RTI handler steps, so after a link-loss stop it stays at 4 (stopping_error)
-            # for minutes. Reading it alone locked the dashboard's claim in place.
-            rti_active = (shared_data.robot_mode.get() in ("RTI", "SOFT_RTI")
-                          and float(shared_data.rti["rti_substate"][0]) >= 2.0)
-        except Exception:
-            rti_active = True          # cannot tell -> do not release on a guess
-        if auto_release_due(st, time.monotonic() - _gui_last_cmd[0],
-                            jog_active=bool(_jog_btn_pressed['active'] or _joystick_active[0]),
-                            rti_active=rti_active):
-            _gui_release_sent[0] = True
-            _page_sender().submit(lambda r: r.release_control(), label="release_control")
-    key = (st["connected"], st["holder"], st["mine"])
-    if key == _ctl_last[0]:
+    if not changed:
         return
-    _ctl_last[0] = key
     if not st["connected"]:
         control_badge.text = "CONTROL: —"
         control_badge.props("color=grey outline")
@@ -5236,11 +5187,7 @@ def _refresh_control_state():
 def _drain_exec_toasts():
     """Surface command failures the background sender queued (runs in the UI context, so
     ui.notify is legal here — the sender thread cannot call it directly)."""
-    while True:
-        try:
-            message, kind = _gui_toasts.get_nowait()
-        except queue.Empty:
-            break
+    for message, kind in page_core.pending_toasts(_page):
         ui.notify(message, type=kind)
 
 
