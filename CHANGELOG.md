@@ -13,6 +13,67 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+## [5.1.0] - 2026-12-18
+
+### Added
+
+- **Updates from the dashboard.** A release is now one file, a bundle (`.rcb`): the runtime's code, every Python
+  package it needs as a ready-made wheel (126, at the versions in `requirements-lock.txt`) and the PAR6 description
+  package. GitHub builds it for every release tag, signs it and attaches it to the release. Dashboard, System Info,
+  **Update** card: **Check online** lists the releases on GitHub (no account needed) and **Download and prepare**
+  fetches one, or a bundle is uploaded from the computer. A signed bundle is installed without asking; an unsigned one
+  (a branch build, or anyone else's) only after **I trust this file**. The update is prepared while the robot runs
+  (its own Python environment, a few minutes) and installed by **Restart to apply…**, which restarts the whole service
+  and is refused while the arm is enabled. The first start of the new version is checked: when the dashboard does not
+  answer or RTI does not accept its configuration, the box goes back to the version from before by itself. **Go back
+  to the version from before…** does the same by hand. Each update writes a report and keeps the runtime folder from
+  before (`RCB-Runtime_BACKUP`, next to the runtime folder).
+- An update keeps what belongs to the box: calibration, recordings, programs, logs and notes are carried over. A
+  settings file the box changed (an XML file of the release) is merged: the box's own values are written onto the new
+  release's file, so the box keeps its changes and gets the release's new values everywhere else. The file from before
+  is kept in the update's folder.
+- **Save this box and restore a save.** Dashboard, System Info, **Save / restore this box** card: **Save this box**
+  makes one file with what belongs to this box and not to the release (calibration, settings it changed, programs,
+  measurements; not logs or caches), and **Download** takes it to the computer. After a new card, or on another box,
+  the save is uploaded and put back by **Restart to restore…**: settings are merged onto the installed release's files
+  as in an update, the start is checked, and **Undo the restore…** goes back. Only the data and settings folders
+  (`temp_data`, `programs`, `config`, `robots`, `grippers`, `data_recipe`) are written, never code, and only on a box
+  whose runtime came from a bundle (the card image or an update), not on a git checkout. A save first measures its
+  size and refuses, writing nothing, when it would leave less than 500 MB free on the box's disk; the message names
+  the largest folders.
+- Dashboard, the login password: while the box still has the factory password (every card image starts with the same
+  one, and SSH login with a password is on), every page shows a banner with **Change the password…**, and the **Login
+  password** card on System Info changes it.
+- Dashboard, System Info, **Network** card: the box's name on the network (`par6-xxxx.local`, **Change…**), its
+  Ethernet address, automatic (the router's, or a 169.254.x.x address when no router answers) or a fixed one, and the
+  box's own Wi-Fi hotspot (on and off, its name, password, address and the devices joined). A fixed address, or the
+  way back to automatic, is tried first: it is undone by itself after 2 minutes unless **Keep** is pressed from the
+  new address. Before a fixed address is tried, and at each start, the box asks whether another device answers on it;
+  if one does at a start, the box uses an automatic address for that start and the card says so. On the card image the
+  dashboard also answers on port 80: `http://par6-xxxx.local`, without `:8081`.
+- Front panel: **Wi-Fi hotspot** on and off, and **Ethernet to auto**, the way back from a fixed address that cuts the
+  box off its network. Both only on a box made from the card image.
+
+### Changed
+
+- The Python packages: `requirements-lock.txt` pins every package the robot box gets, also those `requirements.txt`
+  does not name (126 in all). The bundle build, the card image and `scripts/install.sh` (on Linux aarch64 with Python
+  3.11) install with it. `pinokin` is no longer installed: nothing imports it. How to upgrade a package is in the
+  README, "Dependency Policy".
+- The service's start script runs the updater's start step before the runtime starts: it installs a prepared update or
+  a restore, or goes back, and does nothing when nothing is prepared. A git checkout gets the step with its first
+  prepared update. The older way of staging an update (`RCB-Runtime_PENDING` with `ready_to_swap.txt`) still works.
+- A runtime installed from a bundle has no `.git`: the version, branch and commit the dashboard shows come from its
+  `RELEASE.json`.
+- The bundle carries the PAR6 description package 3.0.0; an update installs it next to the runtime folder when the box
+  has an older one, and keeps the old one in the update's folder.
+
+### Fixed
+
+- `tools/benchmark_rt_loop.py`: its reset of RTI's loop peaks never reached RTI, so the maximum times and overruns it
+  reported were since RTI's start. The peaks are now reset at the start of each run, and the overruns are counted for
+  the run alone.
+
 ## [5.0.0] - 2026-12-18
 
 ### Added
