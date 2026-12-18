@@ -29,21 +29,41 @@ logger = logging.getLogger("sup.process")
 REQUEST_FILE = TEMP_DATA_DIR / "restart_request"
 MAX_AGE_S = 30.0
 TARGET = "RTI"
+# 2026-12-09 (the updater, updater/rcb_update.py): "<unix time> SERVICE <who>" asks for the WHOLE service to restart.
+# The supervisor stops every script and exits; systemd starts the service again (Restart=always) and autorun.sh lets
+# the updater install a prepared update, or go back, before anything runs. Refused while the arm is ENABLED.
+SERVICE = "SERVICE"
+TARGETS = (TARGET, SERVICE)
 
 
-def request(who: str, path=None, now=time.time) -> None:
-    """Ask the supervisor to restart RTI (written atomically: the supervisor never reads half a line)."""
+def request(who: str, path=None, now=time.time, target: str = TARGET) -> None:
+    """Ask the supervisor to restart RTI, or with target=SERVICE the whole service (written atomically: the supervisor
+    never reads half a line)."""
+    if target not in TARGETS:
+        raise ValueError(f"restart target {target!r}: not one of {TARGETS}")
     path = str(path or REQUEST_FILE)
     who = " ".join(str(who).split()) or "?"
     tmp = f"{path}.tmp"
     with open(tmp, "w") as fh:
-        fh.write(f"{float(now()):.3f} {TARGET} {who}\n")
+        fh.write(f"{float(now()):.3f} {target} {who}\n")
     os.replace(tmp, path)
 
 
 def take(path=None, now=time.time, max_age_s: float = MAX_AGE_S) -> str | None:
-    """The supervisor's side: who asked for an RTI restart (the request is removed), or None — no request, or one that
-    is stale or not understood (removed too, and said in the log)."""
+    """Who asked for an RTI restart (the request is removed), or None. A SERVICE request is dropped here (said in the
+    log): the supervisor uses take_request, which returns both kinds."""
+    got = take_request(path=path, now=now, max_age_s=max_age_s)
+    if got is None:
+        return None
+    if got[0] != TARGET:
+        logger.warning("restart request for %s, not %s — dropped", got[0], TARGET)
+        return None
+    return got[1]
+
+
+def take_request(path=None, now=time.time, max_age_s: float = MAX_AGE_S) -> tuple[str, str] | None:
+    """The supervisor's side: (target, who) of the request (it is removed), or None — no request, or one that is stale
+    or not understood (removed too, and said in the log)."""
     path = str(path or REQUEST_FILE)
     try:
         with open(path) as fh:
@@ -63,14 +83,14 @@ def take(path=None, now=time.time, max_age_s: float = MAX_AGE_S) -> str | None:
     except (ValueError, IndexError):
         logger.warning("restart request not understood, dropped: %r", text[:80])
         return None
-    if len(parts) < 2 or parts[1] != TARGET:
-        logger.warning("restart request for %r, not %s — dropped", parts[1] if len(parts) > 1 else "", TARGET)
+    if len(parts) < 2 or parts[1] not in TARGETS:
+        logger.warning("restart request for %r, not one of %s — dropped", parts[1] if len(parts) > 1 else "", TARGETS)
         return None
     age = float(now()) - when
     if age > max_age_s or age < -max_age_s:
         logger.warning("restart request %.0f s old — dropped (written while no supervisor ran?)", age)
         return None
-    return parts[2] if len(parts) > 2 else "?"
+    return parts[1], (parts[2] if len(parts) > 2 else "?")
 
 
 def _field(seg, key):

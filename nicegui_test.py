@@ -943,6 +943,15 @@ try:
 except Exception:
     logger.exception("arm-changed banner unavailable")
 
+# The factory login password still set (2026-12-09, gui_password.py, utility/box_password.py): a banner on every page
+# with "Change the password…" — the image's boxes all start with the same one and SSH password login on. In a try.
+try:
+    from gui_page_lifecycle import Guarded as _BannerGuard  # noqa: E402
+    from gui_password import add_password_banner  # noqa: E402
+    ui.timer(2.0, _BannerGuard(add_password_banner(), "the password banner", logger))
+except Exception:
+    logger.exception("password banner unavailable")
+
 # ─────────────────────────────────────────────────────────────
 # TABS
 # ─────────────────────────────────────────────────────────────
@@ -1690,6 +1699,38 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                                                   and _active_tab_name(tabs.value) == 'System Info'))
         except Exception:
             logger.exception("versions card unavailable")
+
+        # Update the runtime from a release bundle: check online or upload a file; each update's report and Go back
+        # (gui_update_card.py, updater/rcb_update.py, 2026-12-09). Built in a try: a failure must not break the page.
+        try:
+            from gui_update_card import add_update_card
+            add_update_card(shared_data)
+        except Exception:
+            logger.exception("update card unavailable")
+
+        # Save this box's own files (calibration, settings, programs) to the computer, and put a save back after a new
+        # card (gui_box_save.py, updater/rcb_update.py save / restore, 2026-12-10). In a try.
+        try:
+            from gui_box_save import add_box_save_card
+            add_box_save_card(shared_data)
+        except Exception:
+            logger.exception("save / restore card unavailable")
+
+        # The login password: factory or not, and its change (gui_password.py, 2026-12-09). In a try.
+        try:
+            from gui_password import add_password_card
+            add_password_card()
+        except Exception:
+            logger.exception("password card unavailable")
+
+        # The network: the Ethernet address (automatic or a fixed one, tried 2 minutes before it is kept) and the
+        # box's own Wi-Fi hotspot (gui_network_card.py, utility/ethernet.py, utility/hotspot.py, 2026-12-10). In a try.
+        try:
+            from gui_network_card import add_network_card
+            add_network_card(is_visible=lambda: ('_active_tab_name' in globals()
+                                                 and _active_tab_name(tabs.value) == 'System Info'))
+        except Exception:
+            logger.exception("network card unavailable")
 
         # Sound through the motors: the four sounds on / off, the playing drive, Identify (gui_sound_card.py,
         # utility/sound.py, 2026-11-17). Built in a try: a failure must not break the page.
