@@ -26,6 +26,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
   torques (`tools/mujoco_arm.py replay`) were wrong at speed without it. The actuator file
   (`robots/<robot>_actuators.json`) has a new, optional `setpoint_run_on_ms`; a file without it reads as before.
   Nothing changes on the robot.
+- For simulators: the drive model holds each drive's voltage limit (`<voltage_limit>`) against the motor's resistance,
+  inductance and back-EMF, so a fast joint gets less torque than it asks for. On PAR6 only J2 reaches that inside its
+  speed range: full torque up to about 80 deg/s, about three quarters of it at 90. The actuator file has four new,
+  optional values per joint; a file without them has the torque limit alone, as before. Nothing changes on the robot.
 
 ### Fixed
 

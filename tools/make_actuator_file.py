@@ -6,8 +6,8 @@
     .venv/bin/python tools/make_actuator_file.py --check    # exit 1 if the file is missing or not what the XML gives
     .venv/bin/python tools/make_actuator_file.py --print    # the table, readable; writes nothing
 
-The file is GENERATED: change the robot XML (gains, limits, friction, gear ratios) or the robot .py (rotor
-inertias), then run this again — never edit the file. A simulator on another computer needs only the file and
+The file is GENERATED: change the robot XML (gains, limits, friction, gear ratios), the robot .py (rotor inertias) or
+MOTORS below, then run this again — never edit the file. A simulator on another computer needs only the file and
 sim/actuator_model.py (numpy), not the XML parser or the robot class.
 
 It reads the robot XML and builds the robot object once (a few seconds, ~200 MB): no arm, no shared memory.
@@ -29,6 +29,13 @@ MODEL_JOINT_NAMES = {
     "PAR6": ["base_joint", "shoulder_joint", "elbow_joint", "wrist_1_joint", "wrist_2_joint", "wrist_3_joint"],
 }
 
+# Each joint's motor: phase resistance (ohm), phase inductance (H), pole pairs — its datasheet (2026-12-19). Only
+# simulators use them, so they are here and not in the robot XML; J2-J6's current-loop gains in the XML (KPIQ / KIIQ)
+# were computed from the same values (checked 2026-12-19). A robot without an entry gets a file without a voltage limit.
+MOTORS = {
+    "PAR6": [(1.6, 0.0030, 50)] * 3 + [(1.1, 0.0026, 50)] * 2 + [(3.7, 0.0045, 50)],
+}
+
 
 def table_from_config() -> dict:
     """The actuator table of the active robot (config/system.xml), from its XML and its robot class."""
@@ -41,7 +48,7 @@ def table_from_config() -> dict:
                                     active_gripper=system["active_gripper"])
     robot = create_robot(cfg["robot_name"], "Flange")       # the rotor inertias do not depend on the tool
     n = int(cfg["joint_num"])
-    table = am.build_table(cfg, [float(link.Jm) for link in robot.links[:n]])
+    table = am.build_table(cfg, [float(link.Jm) for link in robot.links[:n]], motors=MOTORS.get(cfg["robot_name"]))
     names = MODEL_JOINT_NAMES.get(table["robot"])
     if names is not None:
         if len(names) != n:
