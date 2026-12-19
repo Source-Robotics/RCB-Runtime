@@ -34,7 +34,7 @@ WHAT IT LISTS, each with its file, line and part of the dashboard (a tab, the st
   unclassified   a robot client method called on an object this tool does not know: add its name to ROBOT_NAMES (a
                  robot) or, for a method name widgets share, to AMBIGUOUS. The net fails on one. Not one: a function
                  of an imported module with a command's name (`page_core.take_control(page)`) — the command is
-                 counted where that module sends it.
+                 counted where that module sends it —, nor a method of a class imported by name (`Path.home()`).
 
 WHAT IT CANNOT SEE: what a command's arguments are worth, the order of commands, when a control is greyed, what a
 child process or the block editor's own server does, values read by code the shared memory is handed to. Those stay
@@ -464,9 +464,11 @@ def scan_source(source: str, path: str, commands, groups=(), modules=None, page:
     for title, icon, line in tabs:
         finds.append({"kind": "tab", "name": title, "file": path, "line": line, "part": title, "detail": icon})
 
-    # the names `import x` / `import x as y` bind: modules — `page_core.take_control(page)` calls a module's function
-    imported = {(alias.asname or alias.name).split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
-                for alias in node.names}
+    # the names `import x` / `import x as y` bind: modules — `page_core.take_control(page)` calls a module's function;
+    # and the names `from x import Name` binds: classes and functions — `Path.home()` (gui_update_card.py, 2026-12-19).
+    # A robot client is made at run time, never imported, so neither is one.
+    imported = {(alias.asname or alias.name).split(".")[0] for node in ast.walk(tree)
+                if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
     file = {"add": add, "group_of": group_of, "fixed_key": fixed_key, "commands": commands, "whole": whole,
             "known": set(known), "groups": set(groups), "helpers": helpers, "helper_nodes": helper_nodes,
             "imported": imported}
