@@ -36,6 +36,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - For simulators: a joint loaded by `tools/mujoco_arm.py` sticks under a push smaller than its friction. With MuJoCo's
   own settings it crept instead, and J4 and J5 ran past their targets after a stop. `check` now pushes every joint to
   test it.
+- A new installation stopped at two packages of `requirements.txt`. `pinokin` is not on the Python package index and
+  nothing uses it: it is no longer in the list. `ruckig`, at the same version, could not be built with the current build
+  tools: it has the setting it needs. A robot that is already installed needs nothing.
 
 ## [5.0.0] - 2026-12-18
 
