@@ -6,16 +6,18 @@ Each case streams J1 (only J1 moves) in hard RTI, robot-clocked, stamped: accele
 then the EVENT:
   silent  the PC stops sending (a crashed / wedged controller): the robot replays on to its 40 ms watchdog, brakes,
           and latches RTI_LINK_LOST once at rest
-  stop    the PC sends a stop packet (MotionFinished -> CMD_STOP): the robot brakes to rest, no error
+  stop    the PC sends a stop packet (MotionFinished -> CMD_STOP): the robot brakes to rest, no error — the SMOOTH stop
+          (the robot XML's <stop_limits>; the two error cases brake with the QUICK one): longer on purpose
   jump    the PC sends a target 10 deg ahead in one tick: refused (RTI_VELOCITY_LIMIT / ..._ACCELERATION_LIMIT), the
           robot brakes, the error latched once at rest
 Measured, per case, from the robot's own telemetry (the `tracking` recipe — commanded and measured position / speed /
 acceleration every tick): how far J1 travels after the event (vs the expected: the event's latency + the watchdog for
-`silent` + v^2 / 2a at J1's RTI limits), the commanded deceleration's peak (vs the RTI acceleration limit), and — for the
-two error cases — that the error arrived with the arm at rest.
+`silent` + the braking its kind of stop asks of J1: braking()), the commanded deceleration's peak (vs the same), and — for
+the two error cases — that the error arrived with the arm at rest.
 
 Between cases J1 goes back to where it started (EXEC, 20 %). Before: the arm ENABLED, homed, error-free, IDLE; J1 free
-to turn +-35 deg from where it is (the test refuses otherwise). Run it in the simulator first:
+to turn 60 deg to one side from where it is (it turns ~50 at 60 deg/s; the test refuses otherwise). Run it in the
+simulator first:
     .venv/bin/python tools/sim_run.py --tests "01_mode --go,71_rti_brake --go"
 On the arm, someone at the E-stop:
     cd ~/Desktop/RCB-Runtime && .venv/bin/python api_tests/71_rti_brake.py --go
@@ -48,11 +50,28 @@ def check(name, ok, detail=""):
 
 
 # ------------------------------------------------------------------------------------------------ the analysis
+def stop_limits(case, cfg):
+    """(acceleration, jerk) J1 brakes with in this case: the smooth stop's for the PC's own stop, the quick stop's for
+    an error (motion/rti_handler._begin_stop)."""
+    kind = "smooth" if case == "stop" else "quick"
+    return float(cfg[f"stop_{kind}_acceleration_limit"][J]), float(cfg[f"stop_{kind}_jerk_limit"][J])
+
+
+def braking(v, a_lim, j_lim):
+    """(peak deceleration, distance) from v at constant speed to rest within a_lim / j_lim. The speed falls
+    symmetrically, so the distance is v x time / 2; with a low jerk limit the peak never reaches a_lim."""
+    peak = min(a_lim, math.sqrt(v * j_lim))
+    return peak, v * (v / peak + peak / j_lim) / 2.0
+
+
 def expected_travel_deg(case, v, a_lim, j_lim):
-    """How far J1 may go after the event: the latency (+ the watchdog for `silent`) at v, then braking within a / j."""
+    """How far J1 goes after the event: the latency (+ the watchdog for `silent`) at v, then its braking."""
     coast = v * DT * TICK_LATENCY + (v * WATCHDOG_S if case == "silent" else 0.0)
-    brake = v * v / (2.0 * a_lim) + v * a_lim / (2.0 * j_lim)
-    return math.degrees(coast + brake)
+    return math.degrees(coast + braking(v, a_lim, j_lim)[1])
+
+
+def travel_limit_deg(case, v, a_lim, j_lim):
+    return 1.5 * expected_travel_deg(case, v, a_lim, j_lim) + 0.3
 
 
 def analyse(case, trace, t_event, v, a_lim, j_lim, t_error=None):
@@ -74,25 +93,27 @@ def analyse(case, trace, t_event, v, a_lim, j_lim, t_error=None):
     q_end = (rest or after[-1])[1]
     travel = math.degrees(sgn * (q_end - q0))
     peak_dec = max((-sgn * r[5] for r in after), default=0.0)
-    exp = expected_travel_deg(case, v, a_lim, j_lim)
     at_rest_when_error = None
     if t_error is not None:
         last = [r for r in trace if r[0] <= t_error]
         at_rest_when_error = bool(last) and abs(math.degrees(last[-1][4])) < REST_DPS
-    return {"ok": True, "travel_deg": travel, "expected_deg": exp, "peak_decel": peak_dec, "rest": rest is not None,
+    return {"ok": True, "travel_deg": travel, "expected_deg": expected_travel_deg(case, v, a_lim, j_lim),
+            "limit_deg": travel_limit_deg(case, v, a_lim, j_lim), "peak_decel": peak_dec,
+            "expected_peak": braking(v, a_lim, j_lim)[0], "rest": rest is not None,
             "rest_s": (rest[0] - t_event) if rest else None, "at_rest_when_error": at_rest_when_error,
             "overshoot_deg": math.degrees(max(0.0, max(sgn * (r[1] - q_end) for r in after)))}
 
 
-def judge(case, res, a_lim):
+def judge(case, res):
     if not res.get("ok"):
         check(f"{case}: analysed", False, res.get("why"))
         return
     check(f"{case}: J1 at rest after the event ({res['rest_s'] and round(res['rest_s'], 3)} s)", res["rest"])
     check(f"{case}: travel after the event {res['travel_deg']:.2f} deg <= 1.5 x expected {res['expected_deg']:.2f} + 0.3",
-          res["travel_deg"] <= 1.5 * res["expected_deg"] + 0.3, f"{res['travel_deg']:.2f}")
-    check(f"{case}: the commanded deceleration stays within the RTI limit (+15 %): peak {res['peak_decel']:.1f} of "
-          f"{a_lim:.1f} rad/s^2", res["peak_decel"] <= 1.15 * a_lim, f"{res['peak_decel']:.1f}")
+          res["travel_deg"] <= res["limit_deg"], f"{res['travel_deg']:.2f}")
+    check(f"{case}: the commanded deceleration stays within this stop's own (+15 %): peak {res['peak_decel']:.1f} of "
+          f"{res['expected_peak']:.1f} rad/s^2", res["peak_decel"] <= 1.15 * res["expected_peak"],
+          f"{res['peak_decel']:.1f}")
     check(f"{case}: no turning back after the stop (overshoot {res['overshoot_deg']:.3f} deg <= 0.2)",
           res["overshoot_deg"] <= 0.2, f"{res['overshoot_deg']:.3f}")
     if case in ("silent", "jump"):
@@ -102,11 +123,14 @@ def judge(case, res, a_lim):
 
 def selftest():
     """The analysis on synthetic traces whose answers are known: a clean brake, a brake that runs on too far, one that
-    decelerates too hard, an error raised while still moving."""
+    decelerates too hard, an error raised while still moving; a smooth stop, and a quick one in its place."""
     print("71 selftest: the analysis on synthetic traces")
     v, a, jl = math.radians(60.0), 32.0, 16000.0
 
-    def brake_trace(coast_s, a_used, err_at_rest=True):
+    def brake_trace(coast_s, a_used, err_at_rest=True, jerk=None):
+        # jerk None: a_used at once; else up to a_used and down again, symmetric in time
+        ramp = a_used / jerk if jerk else 0.0
+        brake_s = v / a_used + ramp
         tr, t, q, vv = [], 0.0, 0.0, v
         for _ in range(100):                         # cruise up to the event at t = 0.4 s
             tr.append((t, q, q, vv, vv, 0.0))
@@ -114,7 +138,8 @@ def selftest():
         t_ev = t - DT
         tc = 0.0
         while vv > 0:
-            acc = 0.0 if tc < coast_s else -a_used
+            tb = tc - coast_s
+            acc = 0.0 if tb < 0.0 else -a_used * (min(1.0, tb / ramp, max(0.02, (brake_s - tb) / ramp)) if jerk else 1.0)
             vv = max(0.0, vv + acc * DT)
             q += vv * DT
             tr.append((t, q, q, vv, vv, acc))
@@ -129,27 +154,37 @@ def selftest():
     saved, fails = fails, []
     tr, te, terr = brake_trace(WATCHDOG_S, a)
     r = analyse("silent", tr, te, v, a, jl, terr)
-    ok_clean = r["ok"] and r["rest"] and r["travel_deg"] <= 1.5 * r["expected_deg"] + 0.3 and r["at_rest_when_error"]
+    ok_clean = r["ok"] and r["rest"] and r["travel_deg"] <= r["limit_deg"] and r["at_rest_when_error"]
     tr, te, terr = brake_trace(0.3, a)
     r_far = analyse("stop", tr, te, v, a, jl)
     tr, te, terr = brake_trace(0.0, 60.0)
     r_hard = analyse("stop", tr, te, v, a, jl)
     tr, te, terr = brake_trace(WATCHDOG_S, a, err_at_rest=False)
     r_early = analyse("silent", tr, te, v, a, jl, terr)
+    soft_a, soft_j = 10.0, 8.0                       # PAR6's smooth stop on J1: 2.9 rad/s^2 at most, 22 deg
+    tr, te, terr = brake_trace(0.0, math.sqrt(v * soft_j), jerk=soft_j)
+    r_soft = analyse("stop", tr, te, v, soft_a, soft_j)
+    tr, te, terr = brake_trace(0.0, soft_a)
+    r_quick = analyse("stop", tr, te, v, soft_a, soft_j)
     fails = saved
     check("selftest: a clean brake passes (travel within bounds, at rest, the error at rest)", ok_clean, r)
-    check("selftest: a brake that coasts 0.3 s is caught as too far", r_far["travel_deg"] > 1.5 * r_far["expected_deg"] + 0.3,
+    check("selftest: a brake that coasts 0.3 s is caught as too far", r_far["travel_deg"] > r_far["limit_deg"],
           r_far["travel_deg"])
     check("selftest: a 60 rad/s^2 brake is caught as too hard for a 32 limit", r_hard["peak_decel"] > 1.15 * a,
           r_hard["peak_decel"])
     check("selftest: an error raised while still moving is caught", r_early["at_rest_when_error"] is False,
           r_early["at_rest_when_error"])
+    check("selftest: a smooth stop with a low jerk limit passes, its travel within 5 % of the expected",
+          r_soft["rest"] and abs(r_soft["travel_deg"] / r_soft["expected_deg"] - 1.0) < 0.05
+          and r_soft["peak_decel"] <= 1.15 * r_soft["expected_peak"], r_soft)
+    check("selftest: a quick stop where the smooth one was asked is caught as too hard",
+          r_quick["peak_decel"] > 1.15 * r_quick["expected_peak"], r_quick["peak_decel"])
     print(f"\n71 selftest: {'ALL PASS' if not fails else f'{len(fails)} FAILED'}")
     return 1 if fails else 0
 
 
 # ------------------------------------------------------------------------------------------------ on the robot
-def run_case(robot, case, q_start, speed_dps, a_lim, j_lim, direction):
+def run_case(robot, case, q_start, speed_dps, direction):
     from robotclient import RTIClient, JointPositionCommand, MotionFinished, ControlLost
     v = math.radians(speed_dps)
     t_ramp = v / ACCEL
@@ -238,7 +273,7 @@ def main():
     if args.selftest:
         return selftest()
     if not args.go:
-        print("Nothing moved: add --go (J1 moves up to ~35 deg at --speed; someone at the E-stop).")
+        print("Nothing moved: add --go (J1 turns ~50 deg to one side at --speed 60; someone at the E-stop).")
         return 2
     from robotclient import RobotClient
     import config.xml_parser as xp
@@ -246,8 +281,8 @@ def main():
     sysc = xp.load_system_config(str(SYSTEM_XML), str(ROBOTS_DIR))
     cfg = xp.load_full_robot_config(str(sysc["robot_xml_path"]), grippers_dir=GRIPPERS_DIR,
                                     active_gripper=sysc["active_gripper"])
-    a_lim = float(cfg["rti_acceleration_limit"][J])
-    j_lim = float(cfg.get("rti_jerk_limit", cfg["joint_jerk_limit"])[J])
+    cases = [c.strip() for c in args.cases.split(",") if c.strip()]
+    v_event = math.radians(args.speed)
     lo, hi = math.degrees(float(cfg["software_joint_limit_negative"][J])), math.degrees(float(cfg["software_joint_limit_positive"][J]))
     robot = RobotClient()
     robot.connect(args.host, args.port)
@@ -260,8 +295,9 @@ def main():
         robot.enter_idle_mode(wait=True)
     q_start = [math.radians(float(x)) for x in robot.get_joints()]
     j1 = math.degrees(q_start[J])
-    span = 0.5 * ACCEL * (math.radians(args.speed) / ACCEL) ** 2 + math.radians(args.speed) * CRUISE_S
-    reach = math.degrees(span) + 2 * expected_travel_deg("silent", math.radians(args.speed), a_lim, j_lim) + JUMP_DEG
+    span = 0.5 * ACCEL * (v_event / ACCEL) ** 2 + v_event * CRUISE_S
+    reach = math.degrees(span) + max(travel_limit_deg(c, v_event, *stop_limits(c, cfg))
+                                     + (JUMP_DEG if c == "jump" else 0.0) for c in cases)
     room_up, room_down = hi - j1, j1 - lo
     if max(room_up, room_down) < reach:
         print(f"REFUSED: J1 at {j1:.1f} deg needs {reach:.0f} deg of room on one side (soft limits {lo:.0f} / {hi:.0f})")
@@ -270,16 +306,18 @@ def main():
     prev_recipe = (robot.status().get("recipe") or "standard")
     robot.set_recipe("tracking")
     print(f"71: J1 from {j1:.1f} deg, {'+' if direction > 0 else '-'} direction, {args.speed:.0f} deg/s at the event; "
-          f"RTI limits a {a_lim:.1f} rad/s^2, jerk {j_lim:.0f} rad/s^3")
+          "acceleration / jerk limit of its stops (rad/s^2, rad/s^3): smooth "
+          + " / ".join(f"{x:g}" for x in stop_limits("stop", cfg)) + ", quick "
+          + " / ".join(f"{x:g}" for x in stop_limits("silent", cfg)))
     try:
-        for case in [c.strip() for c in args.cases.split(",") if c.strip()]:
+        for case in cases:
             print(f"\n--- {case}")
-            trace, t_ev, t_err, err, errors, v = run_case(robot, case, q_start, args.speed, a_lim, j_lim, direction)
-            res = analyse(case, trace, t_ev if t_ev is not None else 0.0, v, a_lim, j_lim, t_err)
+            trace, t_ev, t_err, err, errors, v = run_case(robot, case, q_start, args.speed, direction)
+            res = analyse(case, trace, t_ev if t_ev is not None else 0.0, v, *stop_limits(case, cfg), t_err)
             if res.get("ok"):
                 print(f"    travel after the event {res['travel_deg']:.2f} deg (expected <= {res['expected_deg']:.2f}), "
                       f"at rest after {res['rest_s']} s, peak deceleration {res['peak_decel']:.1f} rad/s^2")
-            judge(case, res, a_lim)
+            judge(case, res)
             want = {"silent": "RTI_LINK_LOST", "jump": "_LIMIT", "stop": None}[case]
             if want is None:
                 check("stop: no error latched", not errors, errors)

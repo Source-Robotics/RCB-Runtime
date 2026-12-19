@@ -41,6 +41,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- `api_tests/71_rti_brake.py` failed its clean stop: it expected J1 to stop as hard as on an error, but a clean stop has
+  had its own, softer limits (`<stop_limits>`) since 5.0.0. It now reads each stop's limits from the robot XML. J1 turns up
+  to about 50 deg in it; the test checks for the room first.
 - For simulators: the simulated drives no longer trip their CAN watchdog when the computer pauses all of them for a moment.
 - For simulators: a joint loaded by `tools/mujoco_arm.py` sticks under a push smaller than its friction. With MuJoCo's
   own settings it crept instead, and J4 and J5 ran past their targets after a stop. `check` now pushes every joint to
