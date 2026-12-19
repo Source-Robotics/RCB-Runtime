@@ -1,40 +1,74 @@
 <robot>
 
     <name>PAR6</name> <!-- Name of the robot.-->
+    <hardware_revision>v1.0</hardware_revision> <!-- This arm's hardware revision (2026-10-21, versioning V4): the Versions card and get_versions show it. vMAJOR.MINOR: MINOR = parts still interchangeable, MAJOR = not. -->
+    <description_package min="3.0"/> <!-- The oldest PAR6 description package (URDF / meshes) this arm's models and self-collision geometry are made from: tools/self_collision_capsules.py refuses an older one, the Versions card marks it. 3.0 (2026-12-17, was 2.0): the first with this arm's limits and named poses; meshes and joint frames as in 2.0. -->
     <active_gripper>MSG_small_motor_150mm_rail</active_gripper> <!-- FALLBACK only: config/system.xml takes precedence and is what normally selects the gripper. Must match a filename in the grippers/ folder (e.g. MSG_small_motor_150mm_rail -> grippers/MSG_small_motor_150mm_rail.xml). Keep it in step with system.xml — the gripper drives kt, stroke, homing offsets AND the driver_type that firmware flashing checks against. -->
-    <server_port>8080</server_port>
-    <network_mode>ethernet</network_mode> <!-- Options: ethernet, wifi, offline -->
+    <server_port>8080</server_port> <!-- NOT USED: no code reads it (review K6, 2026-11-20) -->
+    <network_mode>ethernet</network_mode> <!-- NOT USED: no code reads it (review K6, 2026-11-20; it listed ethernet, wifi, offline) -->
     <RTI_loop_time>0.004</RTI_loop_time>
     <RTI_Joint_mode_loop_time>0.001</RTI_Joint_mode_loop_time> <!-- What rate to use for a Joint only mode, Ignore ALL Ik, FK, Jacobians; we need super fast loop -->
-    <base_transform>1</base_transform> <!-- Is the robot on horizontal table, ceiling, under specific angle  -->
-    <gravity_value>9.81</gravity_value> <!-- Gravity value to be used in dynamics calculations. Default is 9.81 m/s^2 -->
+    <base_transform>1</base_transform> <!-- NOT USED: no code reads it — a ceiling or angled mount changes nothing today (review K6, 2026-11-20) -->
+    <gravity_value>9.81</gravity_value> <!-- NOT USED: no code reads it — the dynamics use 9.81 m/s^2 (review K6, 2026-11-20) -->
     <homing_config>config/PAR6_homing.xml</homing_config> <!-- Separate homing sequence file defining parallel groups and pre-moves -->
 
-    <!-- Pose the arm is moved to before maintenance where the motors LOSE TORQUE
-         (firmware flashing). Joint angles in RADIANS, one per joint, in order.
-         This is the arm's standby pose: shoulder down, elbow folded back, so the
-         structure carries itself instead of the motors. Verified inside every
-         soft limit. Matches `qs` in robots/PAR6.py, which is model/test code and
-         is not read by anything in production — THIS is the value the runtime
-         and the dashboard use. -->
-    <park_pose>0.0 -1.5708 3.1416 0.0 0.0 3.1416</park_pose>
+    <!-- The PARK pose (named pose "park", robotics/named_poses.py): where the arm rests when it is switched off, and
+         where the dashboard moves it before maintenance that drops the motors' torque (firmware flashing). Joint
+         angles in RADIANS, one per joint, in order. 2026-11-30 (the user, on the arm; TODO/named_poses_plan.md):
+         [0, -134, 116, 0, -30, 180] deg — folded 2 deg inside J2 / J3's soft limits (a commanded pose must be inside
+         them). With the motors off J2 and J3 sink onto their - stops (the rest pose the first-run check assumes) and
+         J5 tips the gripper the last few degrees onto the shoulder. Was [0, -90, 180, 0, 0, 180] (now the
+         dh_reference pose below): there J2 tipped FORWARD with the motors off. Kept as its own element, not in
+         <poses>, so an older runtime still finds it. -->
+    <park_pose>0.0000000 -2.3387412 2.0245819 0.0000000 -0.5235988 3.1415927</park_pose>
+
+    <!-- Named poses (2026-11-30, the user; robotics/named_poses.py, TODO/named_poses_plan.md): the joint angles the arm
+         can be sent to by name (robot.move_to_named_pose("standby"), the dashboard's Go to). RADIANS, one per joint.
+         Lower-case names; "park" is <park_pose> above and "master" the joints' <calibration_screw_rad> (the
+         calibration screws, [90, -90, 180, 0, 0, 180] deg), so neither goes here. Each must be inside the soft limits
+         (the validator warns). -->
+    <poses>
+        <!-- [0, -105, 165, 0, -40, 180] deg: where the arm waits and where homing ends (config/PAR6_homing.xml's last
+             step: keep the two equal, test_named_poses checks). J1 mid-range; the forearm level (J3 = J2 + 270: the
+             CAD top faces 0.00 deg); J2 >= 8 deg clear of its gravity balance point with every tool (Flange -113,
+             MSG -120..-121, SSG48 -122: at 0 Nm J2 could move within its drivetrain play unseen); J5 clear of the
+             wrist singularity, the wrist camera looking down at the table. -->
+        <pose name="standby">0.0000000 -1.8325957 2.8797933 0.0000000 -0.6981317 3.1415927</pose>
+        <!-- [0, -90, 180, 0, 0, 180] deg: the DH reference, for the maths and the figures (= robots/PAR6.py qs): the
+             upper arm upright, the forearm level. -->
+        <pose name="dh_reference">0.0000000 -1.5707963 3.1415927 0.0000000 0.0000000 3.1415927</pose>
+    </poses>
+
+    <!-- The motor angle calibration's poses (2026-12-07, the dashboard's Mastering tab, utility/motor_angle.py): where
+         the arm stands while each joint's motor angle is measured. RADIANS, one per joint; that joint's own angle is
+         the middle of its stroke (J1 +-55 deg, J2 +-14, J3 +-20, J4 +-87, J5 +-87, J6 +-35). Chosen on the arm: at
+         least 61 mm above the table, and little gravity current on the joint (a current both directions share moves
+         the reading). upper = the highest angle the stroke may reach (J3: its wiring, 4.2 rad). -->
+    <motor_angle_poses>
+        <pose joint="1">0.0000000 -1.8325957 2.8797933 0.0000000 -0.6981317 3.1415927</pose>
+        <pose joint="2">0.0000000 -1.9722221 3.0543262 0.0000000 -0.6981317 3.1415927</pose>
+        <pose joint="3" upper="4.1503930">0.0000000 -2.2340214 3.7786378 0.0000000 -0.6981317 3.1415927</pose>
+        <pose joint="4">0.0000000 -1.8325957 2.8797933 0.0000000 0.0000000 3.1415927</pose>
+        <pose joint="5">0.0000000 -1.8325957 2.8797933 1.5707963 -0.0436332 3.1415927</pose>
+        <pose joint="6">0.0000000 -1.8325957 2.8797933 0.0000000 0.0000000 3.1415927</pose>
+    </motor_angle_poses>
 
     <joints count="6">
         <joint id="0">
             <name>joint1</name>
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.28</kt> <!-- Torque constant in Nm/A -->
-            <Ilim>1800</Ilim>  <!-- Current limit in mA -->
-            <voltage_limit>6000</voltage_limit>  <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
-            <Velocity_limit>80000</Velocity_limit> <!-- (Motor) Velocity limit in ticks/s -->
-            <joint_velocity_limit>4.8</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
-            <joint_acceleration_limit>32.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. **LIBERAL TEST VALUE 2026-08-06 — was 9.6.** Raised from the velocity/0.5s convention to velocity/0.15s (~3.3x) to open up headroom for finding the real numbers; the physically correct value is (available torque / effective inertia), is pose-dependent, and is still NOT MEASURED. SHARED FIELD: command_executor.py (every EXEC move) and robotics/jog.py (every jog) read this too, so raising it made those ~3.3x punchier as well — it is not RTI-only. Revert with robots/PAR6.xml.conservative-backup. -->
-            <joint_jerk_limit>16000.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. **LIBERAL TEST VALUE 2026-08-06 — was 480.0.** Raised from 50x acceleration to 500x. READ THIS: jerk only binds while it is below acceleration_limit/dt, which is 8000.0 rad/s^3 here at 250 Hz — 16000.0 is ABOVE that, so THE JERK LIMIT NO LONGER BINDS AT ALL and acceleration can step to full scale in a single 4 ms tick. That is deliberate: jerk was the sole cause of the RTI tracking lag (0.5-3 deg on smooth streams). It also means jerk limiting is effectively OFF, so gearbox-friendly torque ramping is no longer enforced here. RTI-only field (nothing in EXEC or JOG reads it). Revert with robots/PAR6.xml.conservative-backup. -->
-            <torque_rate_limit>364.0</torque_rate_limit> <!-- (Joint) Max rate of change of commanded torque in Nm/s. **LIBERAL TEST VALUE 2026-08-06 — was 36.4.** Raised 10x (11.5x -> 115x peak joint torque). Still far below the electrical ceiling (V/L * kt * gear ~ 3500 Nm/s here), so this remains a motion-smoothness limit rather than a driver limit. RTI-only field. Revert with robots/PAR6.xml.conservative-backup. -->
+            <Ilim>2400</Ilim>  <!-- 2026-10-09: was 1800 (user's new tune) --> <!-- Current limit in mA -->
+            <voltage_limit>20000</voltage_limit>  <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 20000 again; 180 deg/s takes ~9 V. 22000 from 2026-12-05 for the exploration (J1's 309 deg/s run peaked at 86 % of 20 V). 2026-12-02: was 6000. On the arm (no payload): full speed 266 deg/s with 12.7 V at the peak; 6 V capped it at ~150 deg/s --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <Velocity_limit>66000</Velocity_limit>  <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 25 % above joint_velocity_limit (180 deg/s = 52 429 ticks/s): room for the position loop to catch up at full speed, and the drive's own last cap (it clips the speed asked for in speed and position mode; no error). Was 132000 (the 12-05 exploration), 88000 (2026-10-09), 80000 --> <!-- (Motor) Velocity limit in ticks/s -->
+            <joint_velocity_limit>3.1416</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 180 deg/s, the top speed confirmed with 0.5 kg; EXEC and RTI the same, the jog's 100 %. Was 7.19 (the 12-05 exploration), 4.8 (80k motor ticks/s) -->
+            <joint_acceleration_limit>10.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2: the ceiling of EXEC (moves and Stop), RTI and the jog. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 10 = J1's Stop braking (<stop_limits>, until 2026-12-11 <exec_limits><stop_acceleration>; its moves 8), confirmed with 0.5 kg. Was 32.0 (from 2026-08-06, raised to explore RTI), 9.6 before. -->
+            <joint_jerk_limit>16000.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3: an INTERFACE GUARD, final (2026-12-11, TODO/smooth_stop_plan.md D5, the user), as real-time robot interfaces commonly set it: the ceiling RTI streams are checked against and every per-mode jerk is clamped to. It is above joint_acceleration_limit / RTI's tick (10 / 0.004 s = 2500), so since 2026-08-06 (480 before) it NO LONGER BINDS AT ALL: the acceleration may step to full scale in one 4 ms tick. On purpose: a low jerk limit was the cause of RTI's lag on smooth streams (0.5-3 deg). What makes a motion smooth is the jerks below it: <exec_limits><jerk> (moves) and <stop_limits> (how the joint stops). Read by RTI (its streams, its rate limiter) and as the clamp of those blocks. -->
+            <torque_rate_limit>364.0</torque_rate_limit> <!-- (Joint) Max rate of change of commanded torque in Nm/s; RTI only. Final (2026-12-15); 36.4 until 2026-08-06. About 115 x the peak joint torque per second, far below what the motor's inductance allows (V/L * kt * gear ~ 3500 Nm/s): it catches a jump in a stream's torque, it does not shape a normal one. -->
 
             <!-- ================= PER-MODE MOTION LIMITS =================
                  The <joint_*_limit> fields above are the HARDWARE CEILING: what the arm
-                 survives. Nothing may exceed them — config/xml_parser.py clamps every block
+                 survives. Nothing may exceed them — config/xml_parser/robot.py clamps every block
                  below to them on load and warns if one tries to go higher. A mode can only
                  ask for LESS than the hardware allows, never more.
 
@@ -46,171 +80,280 @@
                  Omit a block, or any field in it, and that mode falls back to the ceiling —
                  so a robot XML written before this still loads and behaves as it always did.
             ============================================================ -->
-            <!-- Queued motion (command_executor / trajectory planner). PRE-LIBERAL
-                 VALUES: acceleration is velocity/0.5s, exactly what EXEC used before
-                 2026-08-06, so pick-and-place behaves as it always has while RTI is tuned.
-                 velocity + acceleration only — the planner reads nothing else. -->
+            <!-- Queued motion (command_executor / trajectory planner, RTI's ExecHandler). The limits confirmed with
+                 0.5 kg (2026-12-08 / 12-10, TODO/top_speed_accel_plan.md): velocity, acceleration and jerk (the jerk
+                 binds with profile='ruckig' only). How a Stop / a Pause brakes: <stop_limits> below (since 2026-12-11;
+                 an <exec_limits><stop_acceleration> is still read as the smooth stop's acceleration when that block is
+                 missing). Until 2026-12-08: acceleration = velocity/0.5s. -->
             <exec_limits>
-                <velocity>4.8</velocity>
-                <acceleration>9.6</acceleration>
-                <jerk>28.8</jerk> <!-- Jerk in rad/s^3. Was DERIVED in code as RUCKIG_JERK_FACTOR(3.0) x the
-                     acceleration limit (motion/planner_pipeline.py) — a limit computed from
-                     another limit in consumer code, the exact pattern CLAUDE.md forbids and
-                     the same shape as the old MAX_VEL/ACCEL_TIME bug. Stated here instead.
-                     This value IS 3.0 x the exec acceleration above, so the switch was
-                     behaviour-neutral; it is now a number you can edit rather than one you
-                     have to recompute. Only profile='ruckig' bounds jerk at all — trapezoid
-                     and toppra STEP acceleration, quintic/s_curve have a fixed shape. -->
+                <velocity>3.1416</velocity> <!-- 2026-12-08, the user: 180 deg/s with 0.5 kg (was 4.8) -->
+                <acceleration>8</acceleration> <!-- 2026-12-08, the user, with 0.5 kg (was 9.6) -->
+                <jerk>32</jerk> <!-- Jerk in rad/s^3. 2026-12-08, the user, with 0.5 kg (was 28.8 = 3 x the old 9.6).
+                     Stated here, never derived in code (it once was RUCKIG_JERK_FACTOR 3.0 x the acceleration in
+                     motion/planner_pipeline.py: a limit computed from another limit in consumer code, the pattern
+                     CLAUDE.md forbids). Only profile='ruckig' bounds jerk at all — trapezoid and toppra STEP
+                     acceleration, quintic/s_curve have a fixed shape. -->
             </exec_limits>
-            <!-- Streamed external control (RTI / UDP). Currently the full ceiling:
-                 RTI is the mode being tuned, and its limiter is what the liberal values were
-                 raised for. Lower these rather than the ceiling if RTI alone needs softening. -->
+            <!-- ================= HOW THE JOINT STOPS (2026-12-11, TODO/smooth_stop_plan.md) =================
+                 Every controlled stop brakes with a jerk ramp: EXEC along its planned path (Stop, Pause, IDLE while
+                 moving, a refused batch), RTI / SOFT_RTI each joint to rest. Two kinds:
+                   smooth — the normal stop: stop() / pause() (unless a program asks for quick), IDLE while moving,
+                            RTI's clean stop. The ramp: a QUARTER of the move jerk (the user, judged by eye on the arm
+                            with 0.5 kg: 2026-12-11 the move jerk "too harsh" -> a quarter; 2026-12-12 a sixth tried,
+                            then "lets go with x4"): from top speed J1's braking builds up over ~0.6 s and fades out
+                            over ~0.6 s.
+                   quick  — the shortest distance UNDER CONTROL (not instant): RTI's link lost or a refused command,
+                            stop(kind="quick"). The same acceleration with a ~30 ms ramp.
+                 Clamped to the ceilings above; an acceleration below <exec_limits><acceleration> is raised to it.
+                 From J1's top speed 180 deg/s (by calculation): smooth 1.25 s / 113 deg (0.63 s / 56 deg at the
+                 move jerk), quick 0.34 s / 31 deg (until 2026-12-11 a Stop switched full braking on in one tick:
+                 0.31 s / 28 deg).
+                 Missing fields: smooth_acceleration <- <exec_limits><stop_acceleration> (<- the ceiling), smooth_jerk
+                 <- <exec_limits><jerk>, quick_acceleration <- smooth_acceleration, quick_jerk <- quick_acceleration /
+                 0.030 s. The default kind of stop() / pause(): config/system.xml <stop_kind>. -->
+            <stop_limits>
+                <smooth_acceleration>10</smooth_acceleration> <!-- rad/s^2. 2026-12-08 as <exec_limits><stop_acceleration>: with 0.5 kg J1
+                     can brake ~20: at 32 (its ceiling then) it slid 7 deg past and its drive then swung it without end -->
+                <smooth_jerk>8</smooth_jerk> <!-- rad/s^3: J1's move jerk (32) / 4 (the user, by eye: 2026-12-11 32 "too harsh"; 2026-12-12 / 6 tried, / 4 kept) -->
+                <quick_acceleration>10</quick_acceleration> <!-- rad/s^2 -->
+                <quick_jerk>333</quick_jerk> <!-- rad/s^3: full braking in 30 ms -->
+            </stop_limits>
+            <!-- Streamed external control (RTI / SOFT_RTI). 2026-12-10 (the user, stage 4): speed and acceleration =
+                 the ceiling (= EXEC's top speed; the acceleration = the Stop's braking, the most the joint is asked
+                 for). The jerk stays the liberal ceiling: it shapes RTI's limiter (a lower one lags a smooth stream);
+                 it is not a test result. Lower these rather than the ceiling if RTI alone needs softening. -->
             <rti_limits>
-                <velocity>4.8</velocity>
-                <acceleration>32.0</acceleration>
+                <velocity>3.1416</velocity> <!-- 2026-12-10: was 4.8 -->
+                <acceleration>10.0</acceleration> <!-- 2026-12-10: was 32.0 -->
                 <jerk>16000.0</jerk>
                 <torque_rate>364.0</torque_rate>
             </rti_limits>
-            <watchdog_rate>5000</watchdog_rate>  <!-- (Motor) Watchdog rate in ms -->
-            <KPP>5</KPP> <!-- Kp value for Positon loop of cascade PID controller -->
-            <KPV>0.015</KPV> <!-- Kp value for Velocity loop of cascade PID controller -->
-            <KIV>0.0015</KIV> <!-- Ki value for Velocity loop of cascade PID controller -->
-            <KIIQ>0.9</KIIQ> <!-- Ki value for Current loop of cascade PID controller -->
-            <KPIQ>7</KPIQ> <!-- Kp value for Current loop of cascade PID controller -->
-            <KP>0.12</KP> <!-- KP (Stiffness) value of joint space impedance PD controller -->
-            <KD>0.002</KD> <!-- KD (Damping) value of joint space impedance PD controller -->
-            <joint_limit_negative>-2.952</joint_limit_negative> <!-- True Joint limits in radians. At this positions robot hits its mechanical limits / endstops-->
-            <joint_limit_positive>2.952</joint_limit_positive> <!-- True Joint limits in radians. At this positions robot hits its mechanical limits / endstops-->
-            <software_joint_limit_negative>-2.8647335</software_joint_limit_negative> <!-- Soft Joint limits in radians. These limits are imoposed on software to never actually touch the mechanical limits-->
-            <software_joint_limit_positive>2.8647335</software_joint_limit_positive> <!-- Soft Joint limits in radians. These limits are imoposed on software to never actually touch the mechanical limits-->
+            <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
+            <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 5, KPV 0.015, KIV 0.0015, KIIQ 0.9, KPIQ 7 -->
+            <KPP>116.4</KPP> <!-- 2026-12-04: was 88. With the faster speed loop below: position steps stay well damped up to KPP 177; in motion 116 tracks ~25 % better than 88 (rms 0.005 deg at 30 / 50 %); 154 a little better again but more current noise and more 250 Hz current at speed (TODO/loop_tuning_reevaluation_2026-12-02.md) -->
+            <KPV>0.10</KPV> <!-- 2026-12-08: was 0.135; with 0.5 kg at 200 deg/s the speed loop fed J1's ~315 Hz ringing: 252 -> 84 mA. Kept (2026-12-13): J1's swing after a hard stop was cured by the softer Stop (<stop_limits>) and the drive's anti-windup (<drive_anti_windup>), not by the gain --> <!-- 2026-12-04: was 0.078. The 30 Hz estimate below lifts J1's edge from 0.119 to 0.207 (5 % and 25 %; quiet to 0.207 stretched out): 0.135 = 0.65 x. Tracking ~40 % better, at the stretched pose settled at once (was 0.4-0.7 s); at 75-90 % ~3-4 x the 250 Hz setpoint current (98-124 mA) -->
+            <KIV>0.000154</KIV> <!-- 2026-12-08: was 0.000208 (lowered with KPV) --> <!-- 2026-12-04: was 0.00012; raised with KPV (the corner kept) -->
+            <!-- 2026-12-04: the current loop KEPT at 76 Hz (the user). A faster one lowers J1's edge (60 Hz estimate: 76 Hz 1.52 x, 100 Hz 1.15 x, 120 Hz at the edge, 150+ Hz oscillates) and gives no faster response: J1's speed loop is set by the arm's inertia on the belt -->
+            <KIIQ>0.1</KIIQ> <!-- Ki value for Current loop of cascade PID controller -->
+            <KPIQ>1.5</KPIQ> <!-- Kp value for Current loop of cascade PID controller -->
+            <speed_estimate_hz>30</speed_estimate_hz> <!-- 2026-12-04: was 60. Keeps J1's ~310 Hz rotor ringing out of the speed loop: the edge 1.52 x -> 2.66 x (40 Hz: 2.01 x). Lag ~3 deg at 10 Hz, none at constant speed or acceleration. 2026-12-01 (TODO/gains_tuning_plan.md T8): the bandwidth of the drive's speed estimate, Hz (its parameter 51, 10-312; the firmware's default is 60). RTI sends it BEFORE the gains at every start and reconnect; missing = not sent (the drive keeps its own). A fast current loop is tuned WITH it (J4 / J5); set_pid_gains' speed_est changes it until RTI restarts. -->
+            <speed_estimate_kind>2</speed_estimate_kind> <!-- 2026-12-03 (TODO/loop_tuning_reevaluation_2026-12-02.md stage 2.1): the speed estimate's KIND (the drive's parameter 50): 0 the average of 20 loops, 1 the PLL (its integrator: smooth, about 1 / (pi x Hz) late, snaps to zero at standstill), 2 the direct PLL (integrator + kp x error: no lag, more of the encoder's noise; what every drive starts with). RTI sends it with the Hz BEFORE the gains at every start and reconnect (to the direct PLL the kind first, else the Hz first); missing = not sent (the drive keeps its own). set_pid_gains' speed_est_kind changes it until RTI restarts, the arm enabled too (the drive switches without a jump). -->
+            <setpoint_run_on_ms>6</setpoint_run_on_ms> <!-- 2026-12-10: how long, at most, the drive lets its position setpoint run on at the commanded speed between two of RTI's commands, ms (the drive's parameter 94; drive firmware 111 and later, older firmware ignores it). 0 = it stands still until the next command: a staircase the drive's loop follows, measured as a 250 Hz line in the motor current. About 1.5 x RTI's tick: 6 with the 4 ms tick. The drive keeps it in RAM only, so RTI sends it at every start and reconnect. Whole ms, 0-100; no tag = not sent, the drive keeps its own -->
+            <drive_anti_windup>1</drive_anti_windup> <!-- 2026-12-15: what this joint's drive keeps ITSELF, in its own flash (drive firmware 112). RTI never sends these three: it compares them at its start and warns (DRIVE_SETTING_WARNING) when a drive, a new or a replaced one, does not hold them. Missing = not checked. Set: the dashboard's Drive parameters tab, then save to the drive. This one, parameter 105: 1 = the speed loop's integral stops growing at the current limit, so a joint pushed off its position goes less far past it when let go, and J1 does not swing after a hard stop -->
+            <drive_load_d_current>0</drive_load_d_current> <!-- parameter 104: a d current that follows the load, mA per A of the torque current, 0-500; 0 = off. Only J5 needs it: it keeps the rotor's grip under load -->
+            <drive_encoder_table>1</drive_encoder_table> <!-- parameter 102: 1 = a table that corrects the encoder within a motor turn must be in force (made on the assembled arm: Mastering tab, Motor angle, Table...); 0 = not checked -->
+            <drive_pd_speed_limit>57700</drive_pd_speed_limit> <!-- 2026-12-18 (the user: "yea check drive"): parameter 101, the drive's OWN speed limit in torque and PD modes (freedrive too), in motor ticks/s: above it the drive brakes the joint, without an error. 1.1 x this joint's <joint_velocity_limit> (180 deg/s: 198 deg/s), so above every planned move and below RTI's OVERSPEED check, which disables the arm. Position control does not use it. Kept in the drive's flash like the three above and checked the same way (DRIVE_SETTING_WARNING); 0 = the drive must hold none; missing = not checked. Drive firmware 111 and later. A changed <joint_velocity_limit> needs a new value here AND in the drive -->
+            <KP>0.409</KP> <!-- 2026-12-16 (the user, by hand: "middle ground looks fine"; TODO/pd_mode_plan.md): J1-J6 = 12 / 80 / 60 / 5 / 5 / 5 Nm/rad; was 0.12 (J6 0.012). The dashboard's PD gains tab changes it --> <!-- KP (Stiffness) value of joint space impedance PD controller -->
+            <KD>0.100</KD> <!-- 2026-12-16: damping for that stiffness, never above KPV; was 0.002 --> <!-- KD (Damping) value of joint space impedance PD controller -->
+            <!-- Joint limits, rad (2026-11-29, the user's decisions; one set for every PAR6). HARD (joint_limit_*) = the
+                 mechanical stop: the innermost stop measured over three mastered arms (Light Grey 1, Grey Carbon,
+                 Black Carbon) by the Mastering tab's stop survey, pushed by hand, to 0.1 deg. SOFT
+                 (software_joint_limit_*) = 5 deg inside it, rounded inward to a whole degree. Exceptions: J3 + is not a
+                 stop (chosen from the usable range: kept, 376); J5 is the tool's room (soft -96 / +91, hard kept at
+                 the Flange's homing spot); J6 has no stop (soft -10 / 370 after the cable check, hard 5 deg beyond). Before:
+                 J1 hard +-169.14 / soft +-164.14 deg. Readings: temp_data/stop_survey.json. -->
+            <joint_limit_negative>-2.9443704</joint_limit_negative> <!-- -168.7 deg: Light Grey 1's stop (-168.70; Grey -169.06, Black -168.97) -->
+            <joint_limit_positive>2.9565878</joint_limit_positive> <!-- 169.4 deg: Grey Carbon's stop (169.42; Light Grey 1 169.48, Black 170.00) -->
+            <software_joint_limit_negative>-2.8448867</software_joint_limit_negative> <!-- -163 deg -->
+            <software_joint_limit_positive>2.8623400</software_joint_limit_positive> <!-- 164 deg -->
+            <tracking_limit_deg>2.0</tracking_limit_deg> <!-- safety monitor TRACKING limit, |commanded - measured| in EXEC (programs; the drive's position mode, not PD); 0 = unchecked. 2026-12-15: 2 deg, was a provisional 5: the largest normal error at full speed (180 deg/s, 8 rad/s^2, no payload, 2026-12-09) is 0.80 deg. Re-measure after changing speeds or gains. -->
+            <hold_oscillation_ma>100</hold_oscillation_ma> <!-- safety monitor HOLD_OSCILLATION_WARNING: fast motor-current ripple (above 25 Hz, mA RMS) while commanded still, for 1.5 s (system.xml); 0 = unchecked. 100 on every joint, final (2026-12-15): a quiet hold stays under ~25 mA (J3, api_tests/59); J1 really buzzing read 225-284 mA (2026-12-08). -->
+            <contact_torque_nm>0.78</contact_torque_nm> <!-- safety monitor CONTACT_WARNING: the external torque estimate (momentum observer) minus the baseline taken at rest before the move, Nm; 0 = unchecked. ONE value for every PAR6 (2026-12-14): the WORST of three arms on firmware 112 with the friction standard live, 2x the moving p99 of api_tests/76 (clean windows: this joint moving, the others still; runs 20261214_211134 / 215444 / 220525, recomputed with J6's viscous 0.050); per arm 0.71 / 0.78 / 0.40. Was 0.60 (one arm, 2026-10-17). Re-measure after a model / friction / gain change. -->
+            <collision_torque_nm>1.18</collision_torque_nm> <!-- safety monitor COLLISION (system.xml <collision>: warn | stop): the same, the larger of 2x the moving max and 1.5x contact, the worst of the same three arms (2026-12-14); per arm 1.07 / 1.18 / 0.60. Was 0.90. 0 = unchecked. -->
             <encoder>14</encoder> <!-- Encoder resolution in bits.-->
             <sector_home_master_position>3969 </sector_home_master_position> <!-- Encoder ticks the robot is at bootup at MASTER POSITIONS-->
             <sector_home_offset>1.570796327 </sector_home_offset> <!-- Joint level position from master position to the one defined in kinematics chain-->
             <home_offset>2.96279 </home_offset> <!-- joint level position from endstop to the one defined in kinematic chain TODO add another direction also-->
+            <calibration_screw_rad>1.570796327</calibration_screw_rad>  <!-- 90 deg. The joint's calibration screw pins it here (user, 2026-10-09): homed and pinned, it should read this angle; api_tests/65_calibration_screws.py measures the difference. -->
             <home_offset_gripper_dependent>0</home_offset_gripper_dependent>   <!-- 1 = use home_offset from the active gripper XML instead of this value -->
             <homing_speed>4500</homing_speed>   <!-- Motor velocity in ticks/s during homing -->
             <homing_direction>0</homing_direction>   <!-- 0=positive motor direction, 1=negative; tune per joint -->
             <homing_current_ma>700</homing_current_ma>   <!-- Current threshold in mA — above this (with stall) = endstop hit -->
-            <homing_timeout_s>13</homing_timeout_s>   <!-- Homing timeout in seconds — J0 travels furthest so needs more time -->
+            <homing_timeout_s>26</homing_timeout_s>   <!-- Homing timeout in seconds, per pass. 2026-11-29: was 13 — J1's search may now turn its whole range (345 deg = ~100 500 ticks at 4500 ticks/s = ~22.3 s) -->
+            <homing_max_travel_deg>345</homing_max_travel_deg>   <!-- 2026-11-16: a homing search turning further than this from where it began stops and FAILS (J6 wound its cables); a gripper XML can replace one joint's
+                 (<arm_joint_homing_max_travel_deg>: the bare Flange's J6 360). 2026-11-29 (the user): J1 was 150 (~1.3-2x the largest travel of 98 homings) and FAILED whenever it started below about +20 deg (11-18, 11-29 twice); J1 has mechanical endstops at both ends, so it can never turn past them: its whole range (-169.1 to its homing endstop at +169.6 = 338.7 deg) + margin. From the far end the search sweeps ~340 deg around the base (~15 deg/s). -->
             <homing_backoff_s>0.3</homing_backoff_s>   <!-- Time to reverse after hitting endstop (seconds) -->
-            <homing_two_pass>1</homing_two_pass>   <!-- 1 = two-pass homing (fast approach + slow re-approach), 0 = single pass -->
+            <homing_two_pass>1</homing_two_pass> <!-- NOT USED for an arm joint: two-pass homing is always on (a Hall-sensor joint skips it); only the gripper XML's is read (review K6, 2026-11-20) -->
             <homing_two_pass_max_diff>3500</homing_two_pass_max_diff>   <!-- Max allowed difference in encoder ticks between pass 1 and pass 2. Exceeding this fails homing. -->
             <has_hall_sensor>0</has_hall_sensor>   <!-- 1 if this joint uses Hall sensor for homing, 0 for endstop/stall -->
-            <homing_release_current_ma>0</homing_release_current_ma>   <!-- Current [mA] during release phase (0 = coast/relax gearbox) -->
-            <homing_release_duration_s>NaN</homing_release_duration_s>   <!-- NaN = skip release phase -->
+            <homing_release_current_ma>300</homing_release_current_ma>   <!-- 2026-10-09 (homing plan H2.3b): was 0 (coast). The coast release gave J1 only sd 0.034 -> 0.025 deg; J5, which pushes INTO its stop (+1500 mA), repeats within +-0.005 deg. +300 mA = a defined push into J1's stop (homing direction positive; its homing current is 700 mA) — the latch is taken at that force. To be measured on the arm. -->
+            <homing_release_duration_s>0.5</homing_release_duration_s>   <!-- 2026-10-09 (homing plan H2.3): was NaN (no release). J1 latched in the zero-speed hold after its stall and spread +-0.04 deg with the new PID tune (+-0.01 before); 0.5 s of coast (current 0 above) lets the gearbox unwind from the 700 mA push first. Coast, not a current away from the stop: J1 carries no gravity, so a pull would drift it off the stop. -->
             <homing_release_sample_pct>0.8</homing_release_sample_pct>   <!-- When to latch position: 0.0=start, 0.5=midpoint, 1.0=end of release -->
             <gear_ratio>6.4</gear_ratio> <!-- Gear ratio of the joint -->
             <gear_efficiency>0.98</gear_efficiency> <!-- Gear efficiency of the joint -->
             <dir>0</dir> <!-- is positive rotation of the joint matched to the one in kinematic definiton of the robot 0 yes 1 no -->
-            <joint_type>revolute</joint_type> <!-- Type of the joint. Options: revolute, prismatic, continuous_revolute -->
+            <positive_direction>the whole arm turns counter-clockwise, seen from above</positive_direction> <!-- what + looks like on the arm, in words: the + sign on each joint must point this way. The first-run check (tools/first_run.py, stage 3) asks by those signs (2026-11-20) and names these words in a FAIL's hint. From the kinematic model at the park pose (2026-10-18). If the arm counts the other way, <dir> above is wrong. -->
+            <first_run_move amplitude_deg="5" speed_dps="5" current_ma="600" friction_deg="10"/> <!-- friction_deg (2026-12-16, the user): how far this joint turns, from standby and back, in the first-run check's one move of all joints that finds a joint too tight (stage 5, S5.tight); missing = the joint does not turn and is not judged. The rest: the first-run check's powered test move before homing (tools/first_run.py, stage 3; robotics/joint_test.py): this far from where the joint stands and back, peaking at this speed, the drive's current limited to this meanwhile (1.5 x the joint's worst gravity torque with the MSG gripper; user, 2026-10-18). from_rest (2026-11-19, the user): the way the joint is free to move from the REST pose (the arm folded, as it lies switched off; "+" when missing) — before the first homing nothing says where the arm stands, so stage 3 moves each joint only that way, never the other way automatically (J2 / J3 rest against an endstop) -->
+            <joint_type>revolute</joint_type> <!-- NOT USED: no code reads it; every joint is revolute (review K6, 2026-11-20) -->
+            <friction_static_nm>0</friction_static_nm> <!-- Nm, breakaway friction: not measured (0), and not needed: the friction model below is what the robot uses -->
+            <friction_coulomb_nm>0.202</friction_coulomb_nm> <!-- Nm, sliding (Coulomb) friction, THE STANDARD FOR EVERY PAR6 (2026-12-14, the user: the MEDIAN of three arms, no per-arm friction): a line through the middle arm's friction at 2, 5, 10, 20, 40 deg/s, three arms on firmware 112 (api_tests/77 in its thorough mode, runs 20261214_143546 / 20261214_160802 / 20261214_194401; per arm 0.198 + 0.063v, 0.202 + 0.081v, 0.227 + 0.077v). Was 0.190 (one arm, 2026-10-17). The friction model of utility/friction_model.py: feedforward, external torque, freedrive -->
+            <friction_viscous_nm_s>0.081</friction_viscous_nm_s> <!-- Nm.s/rad: the friction grows by this x speed (the same median line; was 0.051) -->
+            <friction_load_per_nm>0.000</friction_load_per_nm> <!-- Nm of friction per Nm of the gravity model's torque on the joint (api_tests/77; 0 = no load effect worth a term) -->
+            <gravity_error_nm>0.074</gravity_error_nm> <!-- Nm, the LARGEST gravity-model error of the three arms while sliding, any pose and speed (2026-12-14, the same runs; per arm 0.037 / 0.074 / 0.071; was 0.053): a margin that covers every arm. Freedrive friction compensation gives back 0.5 x (sliding friction - this) -->
+            <freedrive_wall at="auto" frequency_hz="auto" damping_ratio="auto" filter_ms="auto" max_torque_nm="auto" breakthrough_deg="auto" freedrive="warn" scaling="auto"/> <!-- freedrive wall (docs/safety_zones.md §2b); the dashboard's Walls tab writes this -->
         </joint>
         <joint id="1">
             <name>joint2</name>
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.31</kt>
-            <Ilim>2500</Ilim>  <!-- Current limit in mA -->
-            <voltage_limit>6000</voltage_limit>  <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
-            <Velocity_limit>80000</Velocity_limit>
-            <joint_velocity_limit>1.5</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
-            <joint_acceleration_limit>10.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 3.0. See joint 0. Shared with EXEC and JOG. -->
-            <joint_jerk_limit>5000.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. LIBERAL TEST VALUE 2026-08-06 — was 150.0. 500x accel; above accel/dt (2500.0) so it does not bind at 250 Hz. See joint 0. -->
-            <torque_rate_limit>2005.0</torque_rate_limit> <!-- (Joint) Max commanded-torque slew in Nm/s. LIBERAL TEST VALUE 2026-08-06 — was 200.5. 10x. See joint 0. -->
+            <Ilim>2800</Ilim>  <!-- 2026-10-09: was 2500 (user's new tune) --> <!-- Current limit in mA -->
+            <voltage_limit>22000</voltage_limit>  <!-- 2026-12-02: was 6000. On the arm (no payload): 50 % and 75 % of its speed limit clean, never at the limit (9.9 V at the peak); a full-speed run is still to do --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <Velocity_limit>128000</Velocity_limit> <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): ~25 % above joint_velocity_limit (90 deg/s = 102 413 ticks/s); see joint 0. Was 132000 (the 12-05 exploration), 80000 -->
+            <joint_velocity_limit>1.571</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-12-10 (the user, stage 4): 90 deg/s, confirmed with 0.5 kg; see joint 0. Was 1.84 (the 12-05 exploration), 1.2 (78k motor ticks/s). 2026-11-19 (review K3, user): was 1.5 — the drive's Velocity_limit 80000 ticks/s caps J2 at 1.23 rad/s (14-bit, 25:1), so above ~82 % it fell behind; this is what J2 always really reached -->
+            <joint_acceleration_limit>6.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2; see joint 0. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 6 = its moves and its Stop, confirmed with 0.5 kg. Was 10.0 (from 2026-08-06), 3.0 before. -->
+            <joint_jerk_limit>5000.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3: the interface guard, as J1's -->
+            <torque_rate_limit>2005.0</torque_rate_limit> <!-- (Joint) Max rate of change of commanded torque in Nm/s; RTI only, as J1's -->
 
-            <!-- Queued motion — pre-liberal; see joint 0. -->
+            <!-- Queued motion — see joint 0. -->
             <exec_limits>
-                <velocity>1.5</velocity>
-                <acceleration>3.0</acceleration>
-                <jerk>9.0</jerk> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <velocity>1.571</velocity> <!-- 2026-12-08, the user: 90 deg/s with 0.5 kg (was 1.2) --> <!-- 2026-11-19: was 1.5 (K3, see joint_velocity_limit) -->
+                <acceleration>6</acceleration> <!-- 2026-12-08, the user, with 0.5 kg (was 3.0) -->
+                <jerk>40</jerk> <!-- 2026-12-08, the user, with 0.5 kg (was 9.0) --> <!-- Jerk in rad/s^3 — see joint 0. -->
             </exec_limits>
-            <!-- Streamed external control — full ceiling; see joint 0. -->
+            <stop_limits> <!-- How J2 stops: see joint 0. From 90 deg/s (by calculation): smooth 0.79 s / 36 deg, quick 0.29 s / 13 deg -->
+                <smooth_acceleration>6</smooth_acceleration> <!-- 2026-12-10 (the user), as <exec_limits><stop_acceleration>: as hard as J2's moves. Was the ceiling, 10 -->
+                <smooth_jerk>10</smooth_jerk> <!-- J2's move jerk (40) / 4 (the user, see joint 0) -->
+                <quick_acceleration>6</quick_acceleration>
+                <quick_jerk>200</quick_jerk> <!-- full braking in 30 ms -->
+            </stop_limits>
+            <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
-                <velocity>1.5</velocity>
-                <acceleration>10.0</acceleration>
+                <velocity>1.571</velocity> <!-- 2026-12-10: was 1.2 (2026-11-19: was 1.5, K3) -->
+                <acceleration>6.0</acceleration> <!-- 2026-12-10: was 10.0 -->
                 <jerk>5000.0</jerk>
                 <torque_rate>2005.0</torque_rate>
             </rti_limits>
-            <watchdog_rate>5000</watchdog_rate>  <!-- (Motor) Velocity limit in ticks/s -->
-            <KPP>3</KPP>
-            <KPV>0.01</KPV> 
-            <KIV>0.001</KIV> 
-            <KIIQ>0.5</KIIQ> 
-            <KPIQ>2</KPIQ> 
-            <KP>0.12</KP> 
-            <KD>0.002</KD> 
-            <joint_limit_negative>-2.528</joint_limit_negative>
-            <joint_limit_positive>-0.025</joint_limit_positive>
-            <software_joint_limit_negative>-2.4407335</software_joint_limit_negative>
-            <software_joint_limit_positive>-0.1122665</software_joint_limit_positive>
+            <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
+            <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 3, KPV 0.01, KIV 0.001, KIIQ 0.5, KPIQ 2 -->
+            <KPP>100</KPP> <!-- 2026-12-05: kept. Position steps stay within 4 % overshoot up to KPP 200, but 130 / 150 / 200 add current noise in motion (+25 / 40 / 90 % at 50 %) and track no better (TODO/loop_tuning_reevaluation_2026-12-02.md) -->
+            <KPV>0.018</KPV> <!-- 2026-12-08: was 0.025; with 0.5 kg stretched out it fed a ~260 Hz resonance (the motor's ripple meets it at ~19 deg/s, lifting): 107-120 mA -> 58 --> <!-- 2026-12-05: kept. With the 150 Hz current loop and the 40 Hz estimate below, J2's edge in motion is at 0.050 at standby (0.5 x) and 0.058 at other poses; 0.030 / 0.035 tracked no better and added current noise -->
+            <KIV>0.00048</KIV> <!-- 2026-12-08: was 0.00066 (lowered with KPV) --> <!-- 2026-12-05: was 0.00044. A stronger integral DAMPS J2's speed steps: raw overshoot 7-12 % median, 13-16 % max at 5 % / 25 % of its speed (0.00044: 10-19 / 22-29 %; 0.00022: 28-31 / 39-65 %; 0.00088 / 0.0011: the up steps overshoot again); it stops moves closer and runs 75 / 90 % of its speed limit as 0.00044 -->
+            <!-- 2026-12-05: the current loop at 150 Hz (was KPIQ 1.45 / KIIQ 0.12 = 74 Hz; the user's choice; J3's motor and gains). Against 74 Hz: the speed loop rises 3-5 x faster (1-5 ms at 25 %); the same tracking; ~1.5 x the current noise in moves and ~1.7 x the 250 Hz current at speed; the edge on the 60 Hz estimate 3.06 x -> 2.31 x KPV 0.025 (100 Hz 2.66 x, 200 Hz 2.01 x) -->
+            <KIIQ>0.32169</KIIQ> <!-- 2026-12-08: was 0.24127 (current loop 150 -> 200 Hz) -->
+            <KPIQ>3.93305</KPIQ> <!-- 2026-12-08: was 2.94979 (current loop 150 -> 200 Hz): the lowering wobble at 100 deg/s 9.8 -> 3.2 deg/s -->
+            <speed_estimate_hz>100</speed_estimate_hz> <!-- 2026-12-08: was 40 (a 44-56 Hz wobble at 80-100 deg/s with the weight) --> <!-- 2026-12-05: was 60. With the 150 Hz current loop: the guard's buzz at KPV 0.058 becomes a soft ring, ~20 % less current noise in moves and ~10 % less 250 Hz current at speed; the same tracking. 30: one more step of margin but less damped speed steps -->
+            <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly -->
+            <setpoint_run_on_ms>6</setpoint_run_on_ms> <!-- as J1's -->
+            <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
+            <drive_load_d_current>0</drive_load_d_current> <!-- as J1's -->
+            <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
+            <drive_pd_speed_limit>112600</drive_pd_speed_limit> <!-- as J1's: 1.1 x 90 deg/s = 99 deg/s -->
+            <KP>0.167</KP> 
+            <KD>0.0145</KD> 
+            <!-- Limits: see J1 (2026-11-29). Black Carbon's J2 range is 2.6 deg shorter than the others' at BOTH ends
+                 (its build, not its mastering), so it sets both. Before: hard -144.84 / -1.43, soft -139.84 / -6.43 deg. -->
+            <joint_limit_negative>-2.4766222</joint_limit_negative> <!-- -141.9 deg: Black Carbon's stop (-141.87; Light Grey 1 -143.42, Grey -143.58) -->
+            <joint_limit_positive>-0.0436332</joint_limit_positive> <!-- -2.5 deg: Black Carbon's stop (-2.47; Light Grey 1 -1.50, Grey -1.51) -->
+            <software_joint_limit_negative>-2.3736478</software_joint_limit_negative> <!-- -136 deg -->
+            <software_joint_limit_positive>-0.1396263</software_joint_limit_positive> <!-- -8 deg -->
+            <tracking_limit_deg>2.0</tracking_limit_deg> <!-- safety monitor TRACKING limit, |commanded - measured| in EXEC (programs; the drive's position mode, not PD); 0 = unchecked. 2026-12-15: 2 deg, was a provisional 5: the largest normal error at full speed (90 deg/s, 6 rad/s^2, no payload, 2026-12-09) is 0.40 deg. Re-measure after changing speeds or gains. -->
+            <hold_oscillation_ma>100</hold_oscillation_ma> <!-- safety monitor HOLD_OSCILLATION_WARNING: fast motor-current ripple (above 25 Hz, mA RMS) while commanded still, for 1.5 s (system.xml); 0 = unchecked. 100 on every joint, final (2026-12-15): as J1's; a quiet hold stays under ~25 mA (J3, api_tests/59). -->
+            <contact_torque_nm>1.81</contact_torque_nm> <!-- safety monitor CONTACT_WARNING: the external torque estimate (momentum observer) minus the baseline taken at rest before the move, Nm; 0 = unchecked. ONE value for every PAR6 (2026-12-14): the WORST of three arms on firmware 112 with the friction standard live, 2x the moving p99 of api_tests/76 (clean windows: this joint moving, the others still; runs 20261214_211134 / 215444 / 220525, recomputed with J6's viscous 0.050); per arm 1.81 / 1.59 / 1.71. Was 2.97 (one arm, 2026-10-17, before the friction standard). Re-measure after a model / friction / gain change. -->
+            <collision_torque_nm>3.19</collision_torque_nm> <!-- safety monitor COLLISION (system.xml <collision>: warn | stop): the same, the larger of 2x the moving max and 1.5x contact, the worst of the same three arms (2026-12-14); per arm 3.19 / 2.39 / 2.57. Was 4.47. 0 = unchecked. -->
             <encoder>14</encoder>
             <sector_home_master_position>5707 </sector_home_master_position>
             <sector_home_offset>-2.516096327 </sector_home_offset>
-            <home_offset>-2.5259796 </home_offset>  <!-- -2.5259796  -2.4359 -->
+            <home_offset>-2.499061 </home_offset>  <!-- 2026-10-09: was -2.5259796 — J2 read 1.54 deg LOW at its calibration screw on average over the three arms measured (grey -1.27, light_grey -0.88, black -2.47 deg; api_tests/65_calibration_screws.py, compare mode; temp_data/calibration). ONE generic value for every arm (user): each arm sits within ~0.9 deg of it; an arm can be calibrated on its own with the same tool. (older: -2.4359) -->
+            <calibration_screw_rad>-1.570796327</calibration_screw_rad>  <!-- -90 deg. -->
             <home_offset_gripper_dependent>0</home_offset_gripper_dependent>   <!-- 1 = use home_offset from the active gripper XML instead of this value -->
             <homing_speed>6000</homing_speed>   <!-- Motor velocity in ticks/s during homing -->
             <homing_direction>1</homing_direction>   <!-- 0=positive motor direction, 1=negative; tune per joint -->
             <homing_current_ma>250</homing_current_ma>   <!-- Current threshold in mA — above this (with stall) = endstop hit -->
             <homing_timeout_s>10</homing_timeout_s>   <!-- Homing timeout in seconds -->
+            <homing_max_travel_deg>90</homing_max_travel_deg>
             <homing_backoff_s>1.5</homing_backoff_s>   <!-- Time to reverse after hitting endstop (seconds) -->
-            <homing_two_pass>1</homing_two_pass>   <!-- 1 = two-pass homing (fast approach + slow re-approach), 0 = single pass -->
+            <homing_two_pass>1</homing_two_pass> <!-- NOT USED for an arm joint: two-pass homing is always on (a Hall-sensor joint skips it); only the gripper XML's is read (review K6, 2026-11-20) -->
             <homing_two_pass_max_diff>2000</homing_two_pass_max_diff>   <!-- Max allowed difference in encoder ticks between pass 1 and pass 2. Exceeding this fails homing. -->
             <has_hall_sensor>0</has_hall_sensor>   <!-- 1 if this joint uses Hall sensor for homing, 0 for endstop/stall -->
             <homing_release_current_ma>150</homing_release_current_ma>   <!-- Current [mA] during release phase (0 = coast/relax gearbox) -->
             <homing_release_duration_s>1</homing_release_duration_s>   <!-- Release duration [s] — how long to hold current before latching position -->
             <homing_release_sample_pct>0.8</homing_release_sample_pct>   <!-- When to latch position: 0.0=start, 0.5=midpoint, 1.0=end of release -->
             <gear_ratio>25</gear_ratio>
-            <gear_efficiency>0.90</gear_efficiency>
+            <gear_efficiency>0.9482</gear_efficiency> <!-- calibrated with hung weights (78 20261017_164505, 2026-10-17): was 0.9, the torque scale k 0.9491 (measured / true) — Kt x ratio x this is what counts -->
             <dir>0</dir>
-            <joint_type>revolute</joint_type>
+            <positive_direction>the upper arm leans forward (toward where the arm reaches when parked) and the gripper goes down</positive_direction>
+            <first_run_move amplitude_deg="5" speed_dps="5" current_ma="1500" from_rest="+" friction_deg="5"/> <!-- from_rest: the way off its endstop at the rest pose (folded) -->
+            <joint_type>revolute</joint_type> <!-- NOT USED: no code reads it; every joint is revolute (review K6, 2026-11-20) -->
+            <friction_static_nm>0</friction_static_nm> <!-- Nm, breakaway friction: not measured (0), and not needed: the friction model below is what the robot uses -->
+            <friction_coulomb_nm>0.547</friction_coulomb_nm> <!-- Nm, sliding (Coulomb) friction, THE STANDARD FOR EVERY PAR6 (2026-12-14, the user: the MEDIAN of three arms, no per-arm friction): a line through the middle arm's friction at 2, 5, 10, 20, 40 deg/s (no gravity load), three arms on firmware 112 (api_tests/77 in its thorough mode, runs 20261214_143546 / 20261214_160802 / 20261214_194401; per arm 0.570 + 0.587v, 0.536 + 0.646v, 0.549 + 0.603v). Measured with the gear efficiency 78 calibrated (0.9482): no /0.9491 any more. Was 0.609 (one arm, 2026-10-17). The friction model of utility/friction_model.py: feedforward, external torque, freedrive -->
+            <friction_viscous_nm_s>0.618</friction_viscous_nm_s> <!-- Nm.s/rad: the friction grows by this x speed (the same median line; was 0.658) -->
+            <friction_load_per_nm>0.029</friction_load_per_nm> <!-- Nm of friction per Nm of the gravity model's torque on the joint (the median of the three arms: 0.029 / 0.028 / 0.032; was 0.043; 0 = no load effect worth a term) -->
+            <gravity_error_nm>0.200</gravity_error_nm> <!-- Nm, the LARGEST gravity-model error of the three arms while sliding, any pose and speed (2026-12-14, the same runs; per arm 0.097 / 0.062 / 0.200): a margin that covers every arm. Was 0.415 (2026-10-17, measured BEFORE 78's torque scale, which held ~5 % of J2's gravity). Freedrive friction compensation gives back 0.5 x (sliding friction - this) -->
+            <freedrive_wall at="auto" frequency_hz="auto" damping_ratio="auto" filter_ms="auto" max_torque_nm="auto" breakthrough_deg="auto" freedrive="warn" scaling="auto"/> <!-- freedrive wall (docs/safety_zones.md §2b); the dashboard's Walls tab writes this -->
 
         </joint>
         <joint id="2">
             <name>joint3</name>
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.3</kt>
-            <Ilim>2500</Ilim>
-            <voltage_limit>6000</voltage_limit>  <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
-            <Velocity_limit>80000</Velocity_limit>
-            <joint_velocity_limit>1.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
-            <joint_acceleration_limit>11.3</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 3.4. See joint 0. Shared with EXEC and JOG. -->
-            <joint_jerk_limit>5650.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. LIBERAL TEST VALUE 2026-08-06 — was 170.0. 500x accel; above accel/dt (2825.0) so it does not bind at 250 Hz. See joint 0. -->
-            <torque_rate_limit>1483.0</torque_rate_limit> <!-- (Joint) Max commanded-torque slew in Nm/s. LIBERAL TEST VALUE 2026-08-06 — was 148.3. 10x. See joint 0. -->
+            <Ilim>2800</Ilim>  <!-- 2026-10-09: was 2500 (user's new tune) -->
+            <voltage_limit>22000</voltage_limit>  <!-- 2026-12-02: was 6000. On the arm (no payload): full speed 95 deg/s with 10.6 V at the peak; 6 V could not lift it at 50 % --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <Velocity_limit>103000</Velocity_limit> <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): ~25 % above joint_velocity_limit (100 deg/s = 82 360 ticks/s); see joint 0. Was 132000 (the 12-05 exploration), 80000 -->
+            <joint_velocity_limit>1.745</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-12-10 (the user, stage 4): 100 deg/s, confirmed with 0.5 kg; see joint 0. Was 2.54 (the 12-05 exploration), 1.7 (80k motor ticks/s) -->
+            <joint_acceleration_limit>8.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2; see joint 0. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 8 = its moves and its Stop, confirmed with 0.5 kg. Was 11.3 (from 2026-08-06), 3.4 before. -->
+            <joint_jerk_limit>5650.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3: the interface guard, as J1's -->
+            <torque_rate_limit>1483.0</torque_rate_limit> <!-- (Joint) Max rate of change of commanded torque in Nm/s; RTI only, as J1's -->
 
-            <!-- Queued motion — pre-liberal; see joint 0. -->
+            <!-- Queued motion — see joint 0. -->
             <exec_limits>
-                <velocity>1.7</velocity>
-                <acceleration>3.4</acceleration>
-                <jerk>10.2</jerk> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <velocity>1.745</velocity> <!-- 2026-12-08, the user: 100 deg/s with 0.5 kg (was 1.7) -->
+                <acceleration>8</acceleration> <!-- 2026-12-08, the user, with 0.5 kg (was 3.4) -->
+                <jerk>60</jerk> <!-- 2026-12-08, with 0.5 kg (was 10.2) --> <!-- Jerk in rad/s^3 — see joint 0. -->
             </exec_limits>
-            <!-- Streamed external control — full ceiling; see joint 0. -->
+            <stop_limits> <!-- How J3 stops: see joint 0. From 100 deg/s (by calculation): smooth 0.68 s / 34 deg, quick 0.25 s / 12.4 deg -->
+                <smooth_acceleration>8</smooth_acceleration> <!-- 2026-12-10 (the user), as <exec_limits><stop_acceleration>: as hard as J3's moves. Was the ceiling, 11.3 -->
+                <smooth_jerk>15</smooth_jerk> <!-- J3's move jerk (60) / 4 -->
+                <quick_acceleration>8</quick_acceleration>
+                <quick_jerk>267</quick_jerk> <!-- full braking in 30 ms -->
+            </stop_limits>
+            <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
-                <velocity>1.7</velocity>
-                <acceleration>11.3</acceleration>
+                <velocity>1.745</velocity> <!-- 2026-12-10: was 1.7 -->
+                <acceleration>8.0</acceleration> <!-- 2026-12-10: was 11.3 -->
                 <jerk>5650.0</jerk>
                 <torque_rate>1483.0</torque_rate>
             </rti_limits>
-            <watchdog_rate>5000</watchdog_rate>
-            <KPP>5</KPP>
-            <KPV>0.015</KPV>
-            <KIV>0.0015</KIV>
-            <KIIQ>0.9</KIIQ>
-            <KPIQ>7</KPIQ>
-            <KP>0.12</KP>
-            <KD>0.002</KD>
-            <joint_limit_negative>1.904</joint_limit_negative>
-            <joint_limit_positive>6.65</joint_limit_positive>
-            <software_joint_limit_negative>1.9912665</software_joint_limit_negative>
-            <software_joint_limit_positive>6.5627335</software_joint_limit_positive>
+            <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
+            <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 5, KPV 0.015, KIV 0.0015, KIIQ 0.9, KPIQ 7 -->
+            <KPP>113</KPP> <!-- 2026-12-04: kept. Position steps stay within 10 % overshoot up to KPP 200, but 150 / 200 add current noise in motion and 200 doubled the peak error of a 50 % move (TODO/loop_tuning_reevaluation_2026-12-02.md) -->
+            <KPV>0.020</KPV> <!-- 2026-12-08: was 0.025; with 0.5 kg at 100 deg/s (200 Hz current loops, the 140 Hz estimate): KPV 0.035 buzzes near 250 Hz, less brings back ~80 Hz shaking in lowering --> <!-- 2026-12-04: kept. With the 150 Hz current loop and the 40 Hz estimate below, J3's edge in motion is at 0.050 (0.5 x); 0.028-0.030 tracked no better and overshot more in slow speed steps -->
+            <KIV>0.00035</KIV> <!-- 2026-12-08: was 0.00044 (lowered with KPV) --> <!-- 2026-12-04: kept (0.00022 / 0.00066 were no better in the speed steps; J3 carries gravity) -->
+            <!-- 2026-12-04: the current loop at 150 Hz (was KPIQ 1.45 / KIIQ 0.12 = 74 Hz; the user's choice). A faster current loop lowers J3's edge in motion (on the 60 Hz estimate: 74 Hz 2.31 x, 100 Hz 2.01 x, 150 Hz 1.75 x KPV 0.025); 200 Hz ran as well as 150 for ~20 % more current noise, 250 Hz was worse in motion -->
+            <KIIQ>0.32169</KIIQ> <!-- 2026-12-08: was 0.24127 (current loop 150 -> 200 Hz) -->
+            <KPIQ>3.93305</KPIQ> <!-- 2026-12-08: was 2.94979 (current loop 150 -> 200 Hz): J3's ~80 Hz shaking in lowering -->
+            <speed_estimate_hz>140</speed_estimate_hz> <!-- 2026-12-08: was 40; a faster estimate damps J3's ~80 Hz shaking in lowering at speed --> <!-- 2026-12-04: was 60. With the 150 Hz current loop: the edge 1.75 x -> 2.01 x, ~10 % less 250 Hz current and ~25 % less speed ripple at speed, calmer slow speed steps, the same tracking. 30: slow speed steps worse; the plain PLL at 100 Hz: the motion guard stopped a 75 % jog (a buzz while braking) -->
+            <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly -->
+            <setpoint_run_on_ms>6</setpoint_run_on_ms> <!-- as J1's -->
+            <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
+            <drive_load_d_current>0</drive_load_d_current> <!-- as J1's -->
+            <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
+            <drive_pd_speed_limit>90600</drive_pd_speed_limit> <!-- as J1's: 1.1 x 100 deg/s = 110 deg/s -->
+            <KP>0.247</KP>
+            <KD>0.0128</KD>
+            <!-- Limits: see J1 (2026-11-29). J3's hand readings stop 1.2-2.2 deg short of where its homing stops it
+                 (106.1-106.4 deg: the push force), so 114 keeps 7.6 deg from the homing stop. + is NOT a stop: the end of
+                 the usable range, kept (was 376.02). Before: hard 109.09 / 381.02, soft 114.09 / 376.02 deg. -->
+            <joint_limit_negative>1.8954276</joint_limit_negative> <!-- 108.6 deg: Black Carbon's stop (108.56; Grey 108.00, Light Grey 1 107.40) -->
+            <joint_limit_positive>6.65</joint_limit_positive> <!-- 381.02 deg: unchanged (not measured: no stop there) -->
+            <software_joint_limit_negative>1.9896753</software_joint_limit_negative> <!-- 114 deg -->
+            <software_joint_limit_positive>6.5624380</software_joint_limit_positive> <!-- 376 deg -->
+            <tracking_limit_deg>2.0</tracking_limit_deg> <!-- safety monitor TRACKING limit, |commanded - measured| in EXEC (programs; the drive's position mode, not PD); 0 = unchecked. 2026-12-15: 2 deg, was a provisional 5: the largest normal error at full speed (100 deg/s, 8 rad/s^2, no payload, 2026-12-09) is 0.45 deg. Re-measure after changing speeds or gains. -->
+            <hold_oscillation_ma>100</hold_oscillation_ma> <!-- safety monitor HOLD_OSCILLATION_WARNING: fast motor-current ripple (above 25 Hz, mA RMS) while commanded still, for 1.5 s (system.xml); 0 = unchecked. 100 on every joint, final (2026-12-15): measured here (api_tests/59, 2026-10-06): buzzing ~230 mA, quiet under ~25 mA once settled. -->
+            <contact_torque_nm>2.55</contact_torque_nm> <!-- safety monitor CONTACT_WARNING: the external torque estimate (momentum observer) minus the baseline taken at rest before the move, Nm; 0 = unchecked. ONE value for every PAR6 (2026-12-14): the WORST of three arms on firmware 112 with the friction standard live, 2x the moving p99 of api_tests/76 (clean windows: this joint moving, the others still; runs 20261214_211134 / 215444 / 220525, recomputed with J6's viscous 0.050); per arm 2.55 / 1.14 / 0.70 (the first arm's J3 runs stiff: 1.33 Nm of Coulomb friction, the others 0.55 / 0.59). Was 1.49 (one arm, 2026-10-17). Re-measure after a model / friction / gain change. -->
+            <collision_torque_nm>3.83</collision_torque_nm> <!-- safety monitor COLLISION (system.xml <collision>: warn | stop): the same, the larger of 2x the moving max and 1.5x contact, the worst of the same three arms (2026-12-14); per arm 3.83 / 1.71 / 1.12. Was 2.23. 0 = unchecked. -->
             <encoder>14</encoder>
             <sector_home_master_position>2838 </sector_home_master_position>
             <sector_home_offset>1.913322625 </sector_home_offset>
-            <home_offset>1.90859 </home_offset>
+            <home_offset>1.857626 </home_offset>  <!-- 2026-10-09: was 1.90859 — J3 read 182.92 deg pinned at its mechanical 180 deg (the calibration screw), so -2.92 deg (-0.050964 rad); the self-collision contact probe (api_tests/63) had found it reading high too. Limits NOT shifted (user): the soft upper limit now sits ~2.9 deg closer to J3's physical upper end -->
+            <calibration_screw_rad>3.141592654</calibration_screw_rad>  <!-- 180 deg. -->
             <home_offset_gripper_dependent>0</home_offset_gripper_dependent>   <!-- 1 = use home_offset from the active gripper XML instead of this value -->
             <homing_speed>6000</homing_speed>   <!-- Motor velocity in ticks/s during homing -->
             <homing_direction>0</homing_direction>   <!-- 0=positive motor direction, 1=negative; tune per joint -->
             <homing_current_ma>250</homing_current_ma>   <!-- Current threshold in mA — above this (with stall) = endstop hit -->
             <homing_timeout_s>10</homing_timeout_s>   <!-- Homing timeout in seconds -->
+            <homing_max_travel_deg>100</homing_max_travel_deg>
             <homing_backoff_s>1.5</homing_backoff_s>   <!-- Time to reverse after hitting endstop (seconds) -->
-            <homing_two_pass>1</homing_two_pass>   <!-- 1 = two-pass homing (fast approach + slow re-approach), 0 = single pass -->
+            <homing_two_pass>1</homing_two_pass> <!-- NOT USED for an arm joint: two-pass homing is always on (a Hall-sensor joint skips it); only the gripper XML's is read (review K6, 2026-11-20) -->
             <homing_two_pass_max_diff>1500</homing_two_pass_max_diff>   <!-- Max allowed difference in encoder ticks between pass 1 and pass 2. Exceeding this fails homing. -->
             <has_hall_sensor>0</has_hall_sensor>   <!-- 1 if this joint uses Hall sensor for homing, 0 for endstop/stall -->
             <homing_release_current_ma>-150</homing_release_current_ma>   <!-- Current [mA] during release phase (0 = coast/relax gearbox) -->
@@ -219,125 +362,199 @@
             <gear_ratio>18.0952381</gear_ratio>
             <gear_efficiency>0.95</gear_efficiency> 
             <dir>1</dir>
-            <joint_type>revolute</joint_type>
+            <positive_direction>the elbow opens: the forearm swings away from the upper arm (with the arm parked: the forearm lifts)</positive_direction>
+            <first_run_move amplitude_deg="5" speed_dps="5" current_ma="1000" from_rest="+" friction_deg="7.5"/> <!-- from_rest: the way off its endstop at the rest pose (folded). current_ma 1000 (user, 2026-11-20; was 800 = 1.5 x the worst gravity torque alone): J3's friction (~0.5 Nm) comes on top — three healthy runs needed 723-751 of 800 mA, a WARN every time -->
+            <joint_type>revolute</joint_type> <!-- NOT USED: no code reads it; every joint is revolute (review K6, 2026-11-20) -->
+            <friction_static_nm>0</friction_static_nm> <!-- Nm, breakaway friction: not measured (0), and not needed: the friction model below is what the robot uses -->
+            <friction_coulomb_nm>0.591</friction_coulomb_nm> <!-- Nm, sliding (Coulomb) friction, THE STANDARD FOR EVERY PAR6 (2026-12-14, the user: the MEDIAN of three arms, no per-arm friction): a line through the middle arm's friction at 2, 5, 10, 20, 40 deg/s, three arms on firmware 112 (api_tests/77 in its thorough mode, runs 20261214_143546 / 20261214_160802 / 20261214_194401; per arm 0.550 + 0.277v, 0.591 + 0.442v, 1.333 + 0.370v — the third arm's J3 rubs: 2.4x the others, the median leaves it out). Was 0.541 (one arm, 2026-10-17). The friction model of utility/friction_model.py: feedforward, external torque, freedrive -->
+            <friction_viscous_nm_s>0.442</friction_viscous_nm_s> <!-- Nm.s/rad: the friction grows by this x speed (the same median line; was 0.227) -->
+            <friction_load_per_nm>0.000</friction_load_per_nm> <!-- Nm of friction per Nm of the gravity model's torque on the joint (api_tests/77; 0 = no load effect worth a term) -->
+            <gravity_error_nm>0.457</gravity_error_nm> <!-- Nm, the LARGEST gravity-model error of the three arms while sliding, any pose and speed (2026-12-14, the same runs; per arm 0.329 / 0.450 / 0.457, at J3 354 deg; was 0.489): a margin that covers every arm. Freedrive friction compensation gives back 0.5 x (sliding friction - this) -->
+            <freedrive_wall at="auto" frequency_hz="auto" damping_ratio="auto" filter_ms="auto" max_torque_nm="auto" breakthrough_deg="auto" freedrive="warn" scaling="auto"/> <!-- freedrive wall (docs/safety_zones.md §2b); the dashboard's Walls tab writes this -->
 
         </joint>
         <joint id="3">
             <name>joint4</name>
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.183</kt>
-            <Ilim>2100</Ilim> 
-            <voltage_limit>6000</voltage_limit>  <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
-            <Velocity_limit>80000</Velocity_limit>
-            <joint_velocity_limit>7.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
-            <joint_acceleration_limit>51.3</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 15.4. See joint 0. Shared with EXEC and JOG. -->
-            <joint_jerk_limit>25650.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. LIBERAL TEST VALUE 2026-08-06 — was 770.0. 500x accel; above accel/dt (12825.0) so it does not bind at 250 Hz. See joint 0. -->
-            <torque_rate_limit>173.0</torque_rate_limit> <!-- (Joint) Max commanded-torque slew in Nm/s. LIBERAL TEST VALUE 2026-08-06 — was 17.3. 10x. See joint 0. -->
+            <Ilim>2500</Ilim> <!-- 2026-12-08 (the user; final 2026-12-10): was 2100. With 0.5 kg J4 ran out of current in its worst pose (TODO/top_speed_accel_plan.md) -->
+            <voltage_limit>20000</voltage_limit>  <!-- 2026-12-02: 6000 -> 20000 with KIV 0.00015 (below): J4's position-mode jog at 75 % and 97 % of its speed limit clean at 20 V (TODO/loop_tuning_reevaluation_2026-12-02.md) --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <Velocity_limit>100000</Velocity_limit> <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): ~25 % above joint_velocity_limit (441 deg/s = 80 314 ticks/s); see joint 0. Was 187000 (the 12-05 exploration), 80000 -->
+            <joint_velocity_limit>7.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-12-10 (the user, stage 4): 441 deg/s, confirmed with 0.5 kg; see joint 0. Was 16.3 (the 12-05 exploration), 7.7 with the drive's cap at it (100 % clipped) -->
+            <joint_acceleration_limit>20.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2; see joint 0. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 20 = its moves and its Stop, confirmed with 0.5 kg. Was 51.3 (from 2026-08-06), 15.4 before. -->
+            <joint_jerk_limit>25650.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3: the interface guard, as J1's -->
+            <torque_rate_limit>173.0</torque_rate_limit> <!-- (Joint) Max rate of change of commanded torque in Nm/s; RTI only, as J1's -->
 
-            <!-- Queued motion — pre-liberal; see joint 0. -->
+            <!-- Queued motion — see joint 0. -->
             <exec_limits>
                 <velocity>7.7</velocity>
-                <acceleration>15.4</acceleration>
-                <jerk>46.2</jerk> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <acceleration>20.0</acceleration> <!-- 2026-12-08, the user's choice: was 15.4. With 0.5 kg at J5 -40, up from level: 10 to 30 tested, at 20 the current peaks at 74 % of 2500 mA; at J5 -75 (the most gravity) 15.4 ran out of current (TODO/top_speed_accel_plan.md) -->
+                <jerk>200.0</jerk> <!-- 2026-12-08, the user's choice: was 46.2. 200 and 400 tested with 0.5 kg at 20 rad/s^2 --> <!-- Jerk in rad/s^3 — see joint 0. -->
             </exec_limits>
-            <!-- Streamed external control — full ceiling; see joint 0. -->
+            <stop_limits> <!-- How J4 stops: see joint 0. From 441 deg/s (by calculation): smooth 0.78 s / 173 deg, quick 0.41 s / 92 deg -->
+                <smooth_acceleration>20</smooth_acceleration> <!-- 2026-12-10 (the user), as <exec_limits><stop_acceleration>: as hard as J4's moves. Was the ceiling, 51.3 (never tried with the weight) -->
+                <smooth_jerk>50</smooth_jerk> <!-- J4's move jerk (200) / 4 -->
+                <quick_acceleration>20</quick_acceleration>
+                <quick_jerk>667</quick_jerk> <!-- full braking in 30 ms -->
+            </stop_limits>
+            <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
                 <velocity>7.7</velocity>
-                <acceleration>51.3</acceleration>
+                <acceleration>20.0</acceleration> <!-- 2026-12-10: was 51.3 -->
                 <jerk>25650.0</jerk>
                 <torque_rate>173.0</torque_rate>
             </rti_limits>
-            <watchdog_rate>5000</watchdog_rate>
-            <KPP>5</KPP>
-            <KPV>0.015</KPV>
-            <KIV>0.0005</KIV>
-            <KIIQ>1</KIIQ>
-            <KPIQ>7</KPIQ>
-            <KP>0.12</KP>
-            <KD>0.002</KD>
-            <joint_limit_negative>-2.702</joint_limit_negative>
-            <joint_limit_positive>2.642</joint_limit_positive>
-            <software_joint_limit_negative>-2.6147335</software_joint_limit_negative>
-            <software_joint_limit_positive>2.5547335</software_joint_limit_positive>
+            <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
+            <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 5, KPV 0.015, KIV 0.0005, KIIQ 1, KPIQ 7 -->
+            <KPP>94</KPP>
+            <KPV>0.04</KPV>
+            <KIV>0.00015</KIV> <!-- 2026-12-02: was 0.0005 (integral corner 12 Hz, close to the ~20 Hz speed loop): the speed loop's damping fell to 0.2-0.3 at 221 deg/s and the 75 % jog oscillated at ~20 Hz. 0.00015 (3.7 Hz) restores ~0.55-0.6 at speed (speed steps in raw speed mode, tools/loop_steps.py) -->
+            <!-- 2026-12-01: TRIED the current loop at 500 Hz (KIIQ 0.55292, KPIQ 8.44772, from Grey Carbon's stored R and L) with a 40 Hz speed estimate: 12-21 % better tracking in short moves, but in the speed tests (jogs at 110-154 deg/s) the speed OSCILLATED ~5 Hz and the guard stopped J4 from 132 deg/s and J5 at 110 deg/s; this tune wobbles less (TODO/gains_tuning_plan.md T3). Back to it (the user) until the speed loops are tuned across the whole speed range (T4); then the faster current loop again. 500 Hz with a 60 Hz estimate OSCILLATES at rest. -->
+            <!-- 2026-12-03: the current loop at 150 Hz (from J4's R 1.1 ohm / L 2.6 mH, as J5's; was KPIQ 1.2 / KIIQ 0.1 = 71 Hz). Against 71 Hz with the same speed gains: the speed steps overshoot less (5 % speed 2 vs 11 %, 25 % 7 vs 17 %), position steps and the settle at rest the same; the slow-speed edge KPV 0.122 -> 0.080 (KPV 0.04 = 0.5 x), the 250-300 Hz current at 75 % ~3 x (up to 67 mA, steady, no growth with KPV x 1.15) -->
+            <KIIQ>0.16588</KIIQ>
+            <KPIQ>2.5343</KPIQ>
+            <speed_estimate_hz>100</speed_estimate_hz> <!-- 2026-12-08: was 60 on the direct PLL: with 0.5 kg J4 buzzed at 261 Hz (its rotor mode, in the speed loop: the drive's own 1250 Hz record), J4 > +48 deg lifting from 34 deg/s; with the plain PLL at 100 Hz, as J5's, 169 -> 3 mA rms and clean to 295 deg/s (TODO/top_speed_accel_plan.md) -->
+            <speed_estimate_kind>1</speed_estimate_kind> <!-- 2026-12-08: the plain PLL, was the direct one (2): see above -->
+            <setpoint_run_on_ms>6</setpoint_run_on_ms> <!-- as J1's -->
+            <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
+            <drive_load_d_current>0</drive_load_d_current> <!-- as J1's -->
+            <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
+            <drive_pd_speed_limit>88300</drive_pd_speed_limit> <!-- as J1's: 1.1 x 441 deg/s = 485 deg/s -->
+            <KP>0.668</KP>
+            <KD>0.0394</KD>
+            <!-- Limits: see J1 (2026-11-29). Before: hard -154.81 / 151.38, soft -149.81 / 146.38 deg. -->
+            <joint_limit_negative>-2.7104963</joint_limit_negative> <!-- -155.3 deg: Light Grey 1's stop (-155.31; Grey -155.68, Black -155.78) -->
+            <joint_limit_positive>2.6284659</joint_limit_positive> <!-- 150.6 deg: Grey Carbon's stop (150.63; Black 150.74, Light Grey 1 150.86) -->
+            <software_joint_limit_negative>-2.6179939</software_joint_limit_negative> <!-- -150 deg -->
+            <software_joint_limit_positive>2.5307274</software_joint_limit_positive> <!-- 145 deg -->
+            <tracking_limit_deg>3.0</tracking_limit_deg> <!-- safety monitor TRACKING limit, |commanded - measured| in EXEC (programs; the drive's position mode, not PD); 0 = unchecked. The largest normal error at full speed (441 deg/s with 0.5 kg, 2026-12-08) is 2.03 deg. Re-measure after changing speeds or gains. -->
+            <hold_oscillation_ma>100</hold_oscillation_ma> <!-- safety monitor HOLD_OSCILLATION_WARNING: fast motor-current ripple (above 25 Hz, mA RMS) while commanded still, for 1.5 s (system.xml); 0 = unchecked. 100 on every joint, final (2026-12-15): as J1's; a quiet hold stays under ~25 mA (J3, api_tests/59). -->
+            <contact_torque_nm>0.38</contact_torque_nm> <!-- safety monitor CONTACT_WARNING: the external torque estimate (momentum observer) minus the baseline taken at rest before the move, Nm; 0 = unchecked. ONE value for every PAR6 (2026-12-14): the WORST of three arms on firmware 112 with the friction standard live, 2x the moving p99 of api_tests/76 (clean windows: this joint moving, the others still; runs 20261214_211134 / 215444 / 220525, recomputed 2026-12-16 with J4's friction 0.120 + 0.010v); per arm 0.28 / 0.38 / 0.35. Was 0.50 (with 0.091 + 0.072v). Re-measure after a model / friction / gain change. -->
+            <collision_torque_nm>0.57</collision_torque_nm> <!-- safety monitor COLLISION (system.xml <collision>: warn | stop): the same, the larger of 2x the moving max and 1.5x contact, the worst of the same three arms (recomputed 2026-12-16, as above); per arm 0.42 / 0.57 / 0.52. Was 0.75. 0 = unchecked. -->
             <encoder>14</encoder>
             <sector_home_master_position>6683 </sector_home_master_position>
             <sector_home_offset>0 </sector_home_offset>
             <home_offset>-2.717 </home_offset>   <!-- fallback value if no gripper XML override; normally overridden by active gripper -->
+            <calibration_screw_rad>0</calibration_screw_rad>  <!-- 0 deg. -->
             <home_offset_gripper_dependent>1</home_offset_gripper_dependent>   <!-- 1 = use home_offset from the active gripper XML instead of this value -->
             <homing_speed>13500</homing_speed>   <!-- Motor velocity in ticks/s during homing -->
             <homing_direction>0</homing_direction>   <!-- 0=positive motor direction, 1=negative; tune per joint -->
             <homing_current_ma>1200</homing_current_ma>   <!-- Current threshold in mA — above this (with stall) = endstop hit -->
             <homing_timeout_s>10</homing_timeout_s>   <!-- Homing timeout in seconds -->
+            <homing_max_travel_deg>220</homing_max_travel_deg>
             <homing_backoff_s>0.3</homing_backoff_s>   <!-- Time to reverse after hitting endstop (seconds) -->
-            <homing_two_pass>1</homing_two_pass>   <!-- 1 = two-pass homing (fast approach + slow re-approach), 0 = single pass -->
+            <homing_two_pass>1</homing_two_pass> <!-- NOT USED for an arm joint: two-pass homing is always on (a Hall-sensor joint skips it); only the gripper XML's is read (review K6, 2026-11-20) -->
             <homing_two_pass_max_diff>1500</homing_two_pass_max_diff>   <!-- Max allowed difference in encoder ticks between pass 1 and pass 2. Exceeding this fails homing. -->
             <has_hall_sensor>0</has_hall_sensor>   <!-- 1 if this joint uses Hall sensor for homing, 0 for endstop/stall -->
-            <homing_release_current_ma>0</homing_release_current_ma>
-            <homing_release_duration_s>NaN</homing_release_duration_s>   <!-- NaN = skip release phase -->
+            <homing_release_current_ma>1200</homing_release_current_ma>   <!-- 2026-12-04 (the user, "option A"): was 0 with no release. Since J4's KIV 0.0005 -> 0.00015 (2026-12-03) its speed loop builds current 3x slower, so the slow second pass stopped at ~1075 mA instead of the 1200 mA homing current and the reference landed 22-32 ticks (0.12-0.18 deg) short on 5 of 7 homings (RTI.log 12-03 / 12-04). Now J4 presses into its stop at the homing current (the drive's current limit during homing; + = its homing direction) and the reference is read during that push, as J5's: a fixed force, whatever the speed gains. Expected back at ~40100 ticks, where J4 was mastered (2026-11-28). -->
+            <homing_release_duration_s>1.0</homing_release_duration_s>   <!-- 2026-12-04: was NaN (no release); 1.0 s as J5's, the latch at 80 % (0.8 s). Homing about 1 s longer. NaN = skip release phase -->
             <homing_release_sample_pct>0.8</homing_release_sample_pct>
             <gear_ratio>4</gear_ratio>
             <gear_efficiency>0.98</gear_efficiency>
             <dir>1</dir>
-            <joint_type>revolute</joint_type>
+            <positive_direction>the forearm rolls counter-clockwise, seen from the elbow looking toward the gripper</positive_direction>
+            <first_run_move amplitude_deg="10" speed_dps="5" current_ma="600" friction_deg="15"/>
+            <joint_type>revolute</joint_type> <!-- NOT USED: no code reads it; every joint is revolute (review K6, 2026-11-20) -->
+            <friction_static_nm>0.13</friction_static_nm> <!-- Nm, 'breakaway' from 54's ramp (0.06-0.26; the encoders are on the motors, so give in the gearing counts as motion — sliding needs more; informational once friction_sliding_nm is set; 2026-10-02) -->
+            <friction_coulomb_nm>0.120</friction_coulomb_nm> <!-- Nm, sliding (Coulomb) friction, THE STANDARD FOR EVERY PAR6 (no per-arm friction). 2026-12-16: from J4's fast moves, not from api_tests/77's slides, which end at 40 deg/s: the three arms' api_tests/76 J4 captures (to 211 deg/s, runs 20261214_211134 / 215444 / 220525) and one arm's jogs at 441 deg/s show a nearly flat friction: 0.12 / 0.13 / 0.13 Nm at 5 / 34 / 112 deg/s on the middle arm, 0.16 at 438. Was 0.091 (2026-12-14, the median line of three arms' 77 runs: 0.138 + 0.082v, 0.093 + 0.054v, 0.079 + 0.091v), 0.190 before. The friction model of utility/friction_model.py: feedforward, external torque, freedrive -->
+            <friction_viscous_nm_s>0.010</friction_viscous_nm_s> <!-- Nm.s/rad: the friction grows by this x speed. 2026-12-16 (see the line above): was 0.072, which made 0.64 Nm of the real 0.16 at 441 deg/s: in PD the feedforward pushed J4 up to 4.9 deg ahead of its target, and a fast J4 read as contact. The worst false external torque of the three arms (moving p99) 0.19 Nm, was 0.25 -->
+            <friction_load_per_nm>0.000</friction_load_per_nm> <!-- Nm of friction per Nm of the gravity model's torque on the joint (api_tests/77; 0 = no load effect worth a term) -->
+            <gravity_error_nm>0.154</gravity_error_nm> <!-- Nm, the LARGEST gravity-model error of the three arms while sliding, any pose and speed (2026-12-14, the same runs; per arm 0.031 / 0.063 / 0.154; was 0.039): a margin that covers every arm. Freedrive friction compensation gives back 0.5 x (sliding friction - this) -->
+            <freedrive_wall at="auto" frequency_hz="auto" damping_ratio="auto" filter_ms="auto" max_torque_nm="auto" breakthrough_deg="auto" freedrive="warn" scaling="auto"/> <!-- freedrive wall (docs/safety_zones.md §2b); the dashboard's Walls tab writes this -->
 
         </joint>
         <joint id="4">
             <name>joint5</name>
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.183</kt>
-            <Ilim>2100</Ilim> 
-            <voltage_limit>6000</voltage_limit>  <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
-            <Velocity_limit>80000</Velocity_limit>
-            <joint_velocity_limit>7.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
-            <joint_acceleration_limit>51.3</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 15.4. See joint 0. Shared with EXEC and JOG. -->
-            <joint_jerk_limit>25650.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. LIBERAL TEST VALUE 2026-08-06 — was 770.0. 500x accel; above accel/dt (12825.0) so it does not bind at 250 Hz. See joint 0. -->
-            <torque_rate_limit>173.0</torque_rate_limit> <!-- (Joint) Max commanded-torque slew in Nm/s. LIBERAL TEST VALUE 2026-08-06 — was 17.3. 10x. See joint 0. -->
+            <Ilim>2500</Ilim> <!-- 2026-12-08 (the user; final 2026-12-10): was 2100, raised with J4's; J5's lifts with 0.5 kg at 15 rad/s^2 took up to 93 % of it (TODO/top_speed_accel_plan.md) -->
+            <voltage_limit>20000</voltage_limit>  <!-- 2026-12-03: 6000 -> 20000 with the gains below: J5's position-mode jog at 60 / 75 / 90 % of its speed limit clean at 20 V (TODO/loop_tuning_reevaluation_2026-12-02.md) --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <Velocity_limit>100000</Velocity_limit> <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): ~25 % above joint_velocity_limit (441 deg/s = 80 314 ticks/s); see joint 0. Was 187000 (the 12-05 exploration), 80000 -->
+            <joint_velocity_limit>7.7</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-12-10 (the user, stage 4): 441 deg/s, confirmed with 0.5 kg; see joint 0. Was 16.3 (the 12-05 exploration), 7.7 with the drive's cap at it (100 % clipped) -->
+            <joint_acceleration_limit>15.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2; see joint 0. 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): 15 = its moves and its Stop, confirmed with 0.5 kg. Was 51.3 (from 2026-08-06), 15.4 before. -->
+            <joint_jerk_limit>25650.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3: the interface guard, as J1's -->
+            <torque_rate_limit>173.0</torque_rate_limit> <!-- (Joint) Max rate of change of commanded torque in Nm/s; RTI only, as J1's -->
 
-            <!-- Queued motion — pre-liberal; see joint 0. -->
+            <!-- Queued motion — see joint 0. -->
             <exec_limits>
                 <velocity>7.7</velocity>
-                <acceleration>15.4</acceleration>
-                <jerk>46.2</jerk> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <acceleration>15.0</acceleration> <!-- 2026-12-08, the user's choice: was 15.4. With 0.5 kg, lifting from J5 17 (the most gravity): 10 and 15 passed (84 / 93 % of the current), 20 ran out of current -->
+                <jerk>150.0</jerk> <!-- 2026-12-08, the user's choice: was 46.2. Tested with 0.5 kg at 15 rad/s^2 --> <!-- Jerk in rad/s^3 — see joint 0. -->
             </exec_limits>
-            <!-- Streamed external control — full ceiling; see joint 0. -->
+            <stop_limits> <!-- How J5 stops: see joint 0. From 441 deg/s (by calculation): smooth 0.91 s / 201 deg, quick 0.54 s / 120 deg -->
+                <smooth_acceleration>15</smooth_acceleration> <!-- 2026-12-10 (the user), as <exec_limits><stop_acceleration>: as hard as J5's moves. Was the ceiling, 51.3 (never tried with the weight) -->
+                <smooth_jerk>37.5</smooth_jerk> <!-- J5's move jerk (150) / 4 -->
+                <quick_acceleration>15</quick_acceleration>
+                <quick_jerk>500</quick_jerk> <!-- full braking in 30 ms -->
+            </stop_limits>
+            <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
                 <velocity>7.7</velocity>
-                <acceleration>51.3</acceleration>
+                <acceleration>15.0</acceleration> <!-- 2026-12-10: was 51.3 -->
                 <jerk>25650.0</jerk>
                 <torque_rate>173.0</torque_rate>
             </rti_limits>
-            <watchdog_rate>5000</watchdog_rate>
-            <KPP>5</KPP>
-            <KPV>0.015</KPV>
-            <KIV>0.0005</KIV>
-            <KIIQ>1</KIIQ>
-            <KPIQ>7</KPIQ>
-            <KP>0.12</KP>
-            <KD>0.002</KD>
-            <joint_limit_negative>-2.244</joint_limit_negative>
-            <joint_limit_positive>2.262</joint_limit_positive>
-            <software_joint_limit_negative>-1.73</software_joint_limit_negative>
-            <software_joint_limit_positive>1.6</software_joint_limit_positive>
+            <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
+            <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 5, KPV 0.015, KIV 0.0005, KIIQ 1, KPIQ 7 -->
+            <KPP>35</KPP> <!-- 2026-12-08: was 59. J5's gains with 0.5 kg (KPP 35, KPV 0.05, KIV 0.00008, the estimate at 50 Hz): on the old ones it buzzed at ~190 Hz with the weight. Kept for every load (2026-12-13, the user, after a search on firmware 112) --> <!-- 2026-12-03: was 94. With the slower speed loop (KPV 0.028) 94 overshoots ~18 % on 0.5 deg steps; 59: 10 % (47: 6 %; tools/loop_steps.py position sweep). 59 for the settle at rest: an up move ends ~0.03 deg short (the gravity-model error + friction, left to the slow speed integral) and is within 2 ticks in 0.37-0.52 s (47: 0.67 s; the old 94 / 0.04 / 0.0005: at once). Kept with the plain PLL + KPV 0.04 (2026-12-03, 2nd): 2 % on 0.5 deg steps (47: 1 %, 73: 3 %), settled at once -->
+            <KPV>0.05</KPV> <!-- 2026-12-08: was 0.04 (see KPP) --> <!-- 2026-12-03 (2nd): 0.04 again, WITH the plain PLL at 100 Hz (below). The first 2026-12-03 tune was 0.028 on the direct PLL: at 0.04 a 75 % jog (331 deg/s) buzzed at ~300 Hz (the rotor mode, ~272 Hz) and the motion guard stopped it (edge in motion ~0.035-0.04, 0.046 at slow speed with the 150 Hz current loop below). The plain PLL keeps the speed loop off that mode: no edge up to 0.0745 at slow speed -->
+            <KIV>0.00008</KIV> <!-- 2026-12-08: was 0.00015 (see KPP) --> <!-- 2026-12-03: was 0.0005 (integral corner 12 Hz): the speed loop's damping fell at speed, as on J4. 0.00015 keeps the corner at 3.7 Hz with KPV 0.04 (0.000105 with the first tune's 0.028) -->
+            <!-- 2026-12-01: TRIED the current loop at 500 Hz (KIIQ 0.55292, KPIQ 8.44772, from Grey Carbon's stored R and L) with a 40 Hz speed estimate: 12-21 % better tracking in short moves, but in the speed tests (jogs at 110-154 deg/s) the speed OSCILLATED ~5 Hz and the guard stopped J4 from 132 deg/s and J5 at 110 deg/s; this tune wobbles less (TODO/gains_tuning_plan.md T3). Back to it (the user) until the speed loops are tuned across the whole speed range (T4); then the faster current loop again. 500 Hz with a 60 Hz estimate OSCILLATES at rest. -->
+            <!-- 2026-12-03: the current loop at 150 Hz (from J5's R 1.1 ohm / L 2.6 mH; was KPIQ 1.2 / KIIQ 0.1 = 71 Hz). Against 71 Hz with the same speed gains: the 300 Hz bump where a 75 % jog starts braking is gone and the position steps overshoot 2-3 % less; the 250 Hz setpoint line in the current 2 x at slow speed (11 vs 5 mA), 1.7 x at 75 %. It lowers the slow-speed edge (KPV 0.070 -> 0.046). 250 Hz: worse (the guard stopped a 75 % jog) -->
+            <KIIQ>0.16588</KIIQ>
+            <KPIQ>2.5343</KPIQ>
+            <speed_estimate_hz>50</speed_estimate_hz> <!-- 2026-12-08: was 100 (see KPP) --> <!-- 2026-12-03: was 60 (the drive's default; 40 went with the 500 Hz loop above). 100 with the plain PLL (below): 60 on it lags more than the speed loop takes, 150 is no better and noisier -->
+            <speed_estimate_kind>1</speed_estimate_kind> <!-- 2026-12-03: the PLL (its integrator), was the direct PLL. At J5's rotor mode (~272 Hz) it passes 0.11 of the speed where the direct PLL at 60 Hz passes 0.41: the speed loop no longer buzzes there, so KPV goes back to 0.04 (above); the cost is ~3.2 ms of lag at 100 Hz. Against the direct PLL (60 / 40 Hz) at KPV 0.04: no edge up to KPV 0.0745 at slow speed (direct 60: 0.046, buzzing), a clean 75 % jog even at KPV 0.046 (83 mA; direct 40: 158 mA) and a clean 90 %, speed steps 16 % (5 %) / 3 % (25 %) at ~20 Hz, position steps 1 / 2 / 3 % at KPP 47 / 59 / 73, settled at once (J4 keeps the direct PLL: there the plain one cost damping at slow speed and gained nothing) -->
+            <setpoint_run_on_ms>6</setpoint_run_on_ms> <!-- as J1's -->
+            <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
+            <drive_load_d_current>200</drive_load_d_current> <!-- 200: on J5 the rotor lost its grip under load (0.5 kg lifts, 2026-12-09); with 200 it keeps it (2026-12-10, every arm) -->
+            <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
+            <drive_pd_speed_limit>88300</drive_pd_speed_limit> <!-- as J1's: 1.1 x 441 deg/s = 485 deg/s -->
+            <KP>0.668</KP>
+            <KD>0.0424</KD>
+            <!-- Limits: see J1 (2026-11-29). SOFT = the room for EVERY tool (the user): -96 keeps the MSG (150 mm rail,
+                 small motor) 6.4 mm from wrist 1 at the worst J6 angle by its collision model (contact at -100.6),
+                 +91 12.8 mm. A bigger tool will narrow it in its own gripper XML (to be built). HARD unchanged: the
+                 Flange's homing spot (~+-129); the J6 face reading presses J5 to its MSG surface at about -119, so a
+                 hard limit near the soft one would clear the homing (BEYOND_ENDSTOP). Before: soft -99.12 / 91.67 deg. -->
+            <joint_limit_negative>-2.244</joint_limit_negative> <!-- -128.57 deg (unchanged) -->
+            <joint_limit_positive>2.262</joint_limit_positive> <!-- 129.60 deg (unchanged) -->
+            <software_joint_limit_negative>-1.6755161</software_joint_limit_negative> <!-- -96 deg -->
+            <software_joint_limit_positive>1.5882496</software_joint_limit_positive> <!-- 91 deg -->
+            <tracking_limit_deg>2.5</tracking_limit_deg> <!-- safety monitor TRACKING limit, |commanded - measured| in EXEC (programs; the drive's position mode, not PD); 0 = unchecked. The largest normal error in a fast run (330 deg/s with 0.5 kg, 2026-12-08) is 1.89 deg; J5 losing its grip read 2.5-10 deg (2026-12-09). Re-measure after changing speeds or gains. -->
+            <hold_oscillation_ma>100</hold_oscillation_ma> <!-- safety monitor HOLD_OSCILLATION_WARNING: fast motor-current ripple (above 25 Hz, mA RMS) while commanded still, for 1.5 s (system.xml); 0 = unchecked. 100 on every joint, final (2026-12-15): a quiet hold stays under ~25 mA (J3, api_tests/59); J5 really buzzing read 158-580 mA (2026-12-08 / 12-10). -->
+            <contact_torque_nm>0.64</contact_torque_nm> <!-- safety monitor CONTACT_WARNING: the external torque estimate (momentum observer) minus the baseline taken at rest before the move, Nm; 0 = unchecked. ONE value for every PAR6 (2026-12-14): the WORST of three arms on firmware 112 with the friction standard live, 2x the moving p99 of api_tests/76 (clean windows: this joint moving, the others still; runs 20261214_211134 / 215444 / 220525, recomputed with J6's viscous 0.050); per arm 0.25 / 0.35 / 0.64 (the third arm's J5 has ~0.1 Nm more friction than the standard). Was 0.30 (one arm, 2026-10-17). Re-measure after a model / friction / gain change. -->
+            <collision_torque_nm>0.96</collision_torque_nm> <!-- safety monitor COLLISION (system.xml <collision>: warn | stop): the same, the larger of 2x the moving max and 1.5x contact, the worst of the same three arms (2026-12-14); per arm 0.38 / 0.52 / 0.96. Was 0.44. 0 = unchecked. -->
             <encoder>14</encoder>
             <sector_home_master_position>15658 </sector_home_master_position>
             <sector_home_offset>0 </sector_home_offset>
             <home_offset>0 </home_offset>
+            <calibration_screw_rad>0</calibration_screw_rad>  <!-- 0 deg. -->
             <home_offset_gripper_dependent>1</home_offset_gripper_dependent>   <!-- 1 = use home_offset from the active gripper XML instead of this value -->
             <homing_speed>13500</homing_speed>   <!-- Motor velocity in ticks/s during homing -->
             <homing_direction>0</homing_direction>   <!-- 0=positive motor direction, 1=negative; tune per joint -->
             <homing_current_ma>1200</homing_current_ma>   <!-- Current threshold in mA — above this (with stall) = endstop hit -->
             <homing_timeout_s>10</homing_timeout_s>   <!-- Homing timeout in seconds -->
+            <homing_max_travel_deg>240</homing_max_travel_deg>
             <homing_backoff_s>0.3</homing_backoff_s>   <!-- Time to reverse after hitting endstop (seconds) -->
-            <homing_two_pass>1</homing_two_pass>   <!-- 1 = two-pass homing (fast approach + slow re-approach), 0 = single pass -->
+            <homing_two_pass>1</homing_two_pass> <!-- NOT USED for an arm joint: two-pass homing is always on (a Hall-sensor joint skips it); only the gripper XML's is read (review K6, 2026-11-20) -->
             <homing_two_pass_max_diff>1500</homing_two_pass_max_diff>   <!-- Max allowed difference in encoder ticks between pass 1 and pass 2. Exceeding this fails homing. -->
             <has_hall_sensor>0</has_hall_sensor>   <!-- 1 if this joint uses Hall sensor for homing, 0 for endstop/stall -->
             <homing_release_current_ma>1500</homing_release_current_ma>
-            <homing_release_duration_s>1.5</homing_release_duration_s>   <!-- NaN = skip release phase -->
+            <homing_release_duration_s>1.0</homing_release_duration_s>   <!-- 2026-10-14 (user, homing time): was 1.5; the latch is sampled at 80 % (0.8 s). NaN = skip release phase -->
             <homing_release_sample_pct>0.8</homing_release_sample_pct>
             <gear_ratio>4</gear_ratio>
             <gear_efficiency>0.98</gear_efficiency>
             <dir>1</dir>
-            <joint_type>revolute</joint_type>
+            <positive_direction>the wrist bends so the gripper tips up (with the arm parked)</positive_direction>
+            <first_run_move amplitude_deg="5" speed_dps="5" current_ma="600" friction_deg="15"/>
+            <joint_type>revolute</joint_type> <!-- NOT USED: no code reads it; every joint is revolute (review K6, 2026-11-20) -->
+            <friction_static_nm>0.06</friction_static_nm> <!-- Nm, 'breakaway' from 54's ramp (0.05-0.12; the encoders are on the motors, so give in the gearing counts as motion — sliding needs more; informational once friction_sliding_nm is set; 2026-10-02) -->
+            <friction_coulomb_nm>0.104</friction_coulomb_nm> <!-- Nm, sliding (Coulomb) friction, THE STANDARD FOR EVERY PAR6 (2026-12-14, the user: the MEDIAN of three arms, no per-arm friction): a line through the middle arm's friction at 2, 5, 10, 20, 40 deg/s, three arms on firmware 112 (api_tests/77 in its thorough mode, runs 20261214_143546 / 20261214_160802 / 20261214_194401; per arm 0.086 + 0.053v, 0.230 (only 20 / 40 deg/s slid: the second arm's J5 is 2.7x the others, the median leaves it out), 0.104 + 0.041v; stick-slip up to 10 deg/s). Was 0.093 (one arm, 2026-10-17). The friction model of utility/friction_model.py: feedforward, external torque, freedrive -->
+            <friction_viscous_nm_s>0.041</friction_viscous_nm_s> <!-- Nm.s/rad: the friction grows by this x speed (the same median line; was 0.064) -->
+            <friction_load_per_nm>0.000</friction_load_per_nm> <!-- Nm of friction per Nm of the gravity model's torque on the joint (api_tests/77; 0 = no load effect worth a term) -->
+            <gravity_error_nm>0.130</gravity_error_nm> <!-- Nm, the LARGEST gravity-model error of the three arms while sliding, any pose and speed (2026-12-14, the same runs; per arm 0.096 / 0.130 / 0.092; was 0.109): a margin that covers every arm. Freedrive friction compensation gives back 0.5 x (sliding friction - this) -->
+            <freedrive_wall at="auto" frequency_hz="auto" damping_ratio="auto" filter_ms="auto" max_torque_nm="auto" breakthrough_deg="auto" freedrive="warn" scaling="auto"/> <!-- freedrive wall (docs/safety_zones.md §2b); the dashboard's Walls tab writes this -->
 
         </joint>
         <joint id="5">
@@ -345,49 +562,78 @@
             <driver_type>stepfoc</driver_type> <!-- Driver board firmware product: stepfoc | spectral-bldc. Used to refuse a mismatched firmware image (docs/firmware_flashing.md). -->
             <kt>0.151</kt>
             <Ilim>1200</Ilim> 
-            <voltage_limit>6000</voltage_limit>  <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
-            <Velocity_limit>80000</Velocity_limit>
-            <joint_velocity_limit>3.1</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s -->
-            <joint_acceleration_limit>20.7</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2. LIBERAL TEST VALUE 2026-08-06 — was 6.2. See joint 0. Shared with EXEC and JOG. -->
-            <joint_jerk_limit>10350.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3. LIBERAL TEST VALUE 2026-08-06 — was 310.0. 500x accel; above accel/dt (5175.0) so it does not bind at 250 Hz. See joint 0. -->
-            <torque_rate_limit>198.0</torque_rate_limit> <!-- (Joint) Max commanded-torque slew in Nm/s. LIBERAL TEST VALUE 2026-08-06 — was 19.8. 10x. See joint 0. -->
+            <voltage_limit>18000</voltage_limit>  <!-- 2026-12-02: was 6000. On the arm (no payload): full speed 173 deg/s, never at the limit --> <!-- Voltage limit in mV (0 = use VBUS). Requires motor firmware that supports it. -->
+            <Velocity_limit>128000</Velocity_limit> <!-- 2026-12-10 (the user, TODO/top_speed_accel_plan.md stage 4): ~25 % above joint_velocity_limit (225 deg/s = 102 400 ticks/s); see joint 0. Was 209000 (the 12-05 exploration), 80000 -->
+            <joint_velocity_limit>3.927</joint_velocity_limit> <!-- (Joint) Velocity limit in rad/s. 2026-12-10 (the user, stage 4): 225 deg/s (2026-12-09: the empty arm rings at 264); see joint 0. Was 7.29 (the 12-05 exploration), 3.1 (81k motor ticks/s) -->
+            <joint_acceleration_limit>45.0</joint_acceleration_limit> <!-- (Joint) Acceleration limit in rad/s^2; see joint 0. 2026-12-08 (the user, with 0.5 kg): 45 = its moves and (2026-12-10) its Stop. Was 20.7 (from 2026-08-06), 6.2 before. -->
+            <joint_jerk_limit>22500.0</joint_jerk_limit> <!-- (Joint) Jerk limit in rad/s^3: the interface guard, as J1's. 2026-12-08: was 10350; 500 x the 45 above, else a Stop could brake J6 at only 20.7, less than its own moves -->
+            <torque_rate_limit>198.0</torque_rate_limit> <!-- (Joint) Max rate of change of commanded torque in Nm/s; RTI only, as J1's -->
 
-            <!-- Queued motion — pre-liberal; see joint 0. -->
+            <!-- Queued motion — see joint 0. -->
             <exec_limits>
-                <velocity>3.1</velocity>
-                <acceleration>6.2</acceleration>
-                <jerk>18.6</jerk> <!-- Jerk in rad/s^3 — see joint 0. -->
+                <velocity>3.927</velocity> <!-- 2026-12-09, the user: 225 deg/s. Was 4.61 (264 deg/s, 2026-12-08, decided with 0.5 kg): the EMPTY arm rings up at 264 in the - direction (8 per motor turn, ~59 Hz; guard stop), clean at 198 / 225 / 243 on the second arm (TODO/top_speed_accel_plan.md). Before 12-08: 3.1 -->
+                <acceleration>45.0</acceleration> <!-- 2026-12-08 (the user, with 0.5 kg): was 6.2 -->
+                <jerk>450.0</jerk> <!-- 2026-12-08 (the user, with 0.5 kg): was 18.6 --> <!-- Jerk in rad/s^3 — see joint 0. -->
             </exec_limits>
-            <!-- Streamed external control — full ceiling; see joint 0. -->
+            <stop_limits> <!-- How J6 stops: see joint 0. From 225 deg/s (by calculation): smooth 0.37 s / 42 deg, quick 0.12 s / 13 deg -->
+                <smooth_acceleration>45</smooth_acceleration> <!-- 2026-12-10 (the user), as <exec_limits><stop_acceleration>: as hard as J6's moves. Tested as a Stop with 0.5 kg (2026-12-08, no ramp): from 264 deg/s 0.12 deg past, settled in 0.13 s -->
+                <smooth_jerk>112.5</smooth_jerk> <!-- J6's move jerk (450) / 4 -->
+                <quick_acceleration>45</quick_acceleration>
+                <quick_jerk>1500</quick_jerk> <!-- full braking in 30 ms -->
+            </stop_limits>
+            <!-- Streamed external control — speed and acceleration = the ceiling (2026-12-10); see joint 0. -->
             <rti_limits>
-                <velocity>3.1</velocity>
-                <acceleration>20.7</acceleration>
+                <velocity>3.927</velocity> <!-- 2026-12-10: was 3.1 -->
+                <acceleration>45.0</acceleration> <!-- 2026-12-10: was 20.7 -->
                 <jerk>10350.0</jerk>
                 <torque_rate>198.0</torque_rate>
             </rti_limits>
-            <watchdog_rate>5000</watchdog_rate>
-            <KPP>3</KPP>
-            <KPV>0.009</KPV> 
-            <KIV>0.0006</KIV> 
-            <KIIQ>0.5</KIIQ> 
-            <KPIQ>2</KPIQ> 
-            <KP>0.012</KP> 
-            <KD>0.002</KD> 
-            <joint_limit_negative>-6.2831</joint_limit_negative>
-            <joint_limit_positive>6.2831</joint_limit_positive>
-            <software_joint_limit_negative>-0.85</software_joint_limit_negative>
-            <software_joint_limit_positive>7.14</software_joint_limit_positive>
+            <watchdog_rate>5000</watchdog_rate> <!-- NOT USED since 2026-10-13: every drive's watchdog is config/system.xml <drive_watchdog_ms> (review K6, 2026-11-20) -->
+            <!-- 2026-10-09: the user's new tune (dashboard Tune Joint). Was: KPP 3, KPV 0.009, KIV 0.0006, KIIQ 0.5, KPIQ 2 -->
+            <KPP>100</KPP> <!-- 2026-12-03: was 75. With the speed loop below, the position sweep (tools/loop_steps.py) overshoots 0-4 % all the way to 199.5; in the motion test (10 deg at 30 %, 20 deg at 50 %) 100 stops the move better for about no extra noise, 150 and 200 add noise at speed (TODO/loop_tuning_reevaluation_2026-12-02.md) -->
+            <KPV>0.024</KPV> <!-- 2026-12-03: was 0.016. With the 100 Hz current loop below the edge (the speed loop rings) is at 0.037; 0.024 = 0.65 x that. Tracks 2-3 x better in the motion test (0.005-0.009 deg peak, the 4 ms setpoint staircase left out); the margin at speed checked at 0.0276 -->
+            <KIV>0.00045</KIV> <!-- 2026-12-03: was 0.0003, scaled with KPV (the integral corner kept) -->
+            <!-- 2026-12-03: the current loop at 100 Hz (was KPIQ 2.2 / KIIQ 0.3 = 73 Hz). J6's ring frequency rises with the current loop (227 Hz at 73, ~263 at 150, 266-287 at 250, 312 at 500), and RTI's 4 ms setpoints put a 250 Hz line in the current: 150 Hz was the worst (its peak on that line: 3 x the hum at rest, 2 x the line at speed), 250 Hz lowers the edge to KPV 0.024 with 3-4 x the line at speed, 500 Hz to 0.021 with up to 15 x the line (1.67 A swings, contact / collision warnings). 100 Hz: edge 0.037 (73 Hz: 0.032), tracking a little better, ~1.3 x the line at speed. A faster loop needs the setpoint staircase filtered first (stage 3 of the plan) -->
+            <KIIQ>0.37196</KIIQ>
+            <KPIQ>3.01749</KPIQ>
+            <speed_estimate_hz>60</speed_estimate_hz> <!-- 2026-12-08: 60 again: with 0.5 kg it cuts J6's 40-75 Hz ring at 242 deg/s from 7.7 to 4.5 deg/s (264 deg/s needs it). --> <!-- before that 40: 2026-12-03: was 60 (the drive's default, sent explicitly since T8). On the tune above 40 tracks as 60 does and is 15-35 % quieter (the hum at slow speed 4.5 vs 7.2 mA, at 90 % 55-89 vs 66-103 mA); no edge up to KPV 0.0365. 80: the motion guard stopped it -->
+            <speed_estimate_kind>2</speed_estimate_kind> <!-- the direct PLL, the drive's default, sent explicitly. Kept 2026-12-03: the plain PLL at 100 Hz (J5's) was noisier on J6 -->
+            <setpoint_run_on_ms>6</setpoint_run_on_ms> <!-- as J1's -->
+            <drive_anti_windup>1</drive_anti_windup> <!-- as J1's -->
+            <drive_load_d_current>0</drive_load_d_current> <!-- as J1's -->
+            <drive_encoder_table>1</drive_encoder_table> <!-- as J1's -->
+            <drive_pd_speed_limit>112600</drive_pd_speed_limit> <!-- as J1's: 1.1 x 225 deg/s = 248 deg/s -->
+            <KP>0.134</KP> 
+            <KD>0.0040</KD> 
+            <!-- J6 has NO mechanical endstop (it is homed on a Hall sensor), so its "hard" limit is not
+                 an endstop: it is the cable wind-up boundary the joint must never reach (HARD_LIMIT in the
+                 passive modes, its freedrive wall), the soft range +/- 5 degrees (2026-09-30).
+                 2026-11-29 (the user): soft -20 / 380 deg FOR NOW (200 deg each way from its standby 180; the proposal
+                 was 0 / 360), to be checked on the arm against the cable. 2026-11-30 (the user, after that check on
+                 the arm): soft -10 / 370 (190 deg each way), hard 5 deg beyond (-15 / 375). Before: soft -48.70 /
+                 409.09, hard -53.70 / 414.09 deg. Every tool uses these values today (robots/PAR6.py ignores the
+                 gripper XMLs' <qlim_deg>); a per-tool J6 range is to be built. -->
+            <joint_limit_negative>-0.2617994</joint_limit_negative> <!-- -15 deg -->
+            <joint_limit_positive>6.5449847</joint_limit_positive> <!-- 375 deg -->
+            <software_joint_limit_negative>-0.1745329</software_joint_limit_negative> <!-- -10 deg -->
+            <software_joint_limit_positive>6.4577182</software_joint_limit_positive> <!-- 370 deg -->
+            <tracking_limit_deg>2.0</tracking_limit_deg> <!-- safety monitor TRACKING limit, |commanded - measured| in EXEC (programs; the drive's position mode, not PD); 0 = unchecked. The largest normal error at full speed (225 deg/s, no payload, 2026-12-09) is 1.01 deg. Re-measure after changing speeds or gains. -->
+            <hold_oscillation_ma>100</hold_oscillation_ma> <!-- safety monitor HOLD_OSCILLATION_WARNING: fast motor-current ripple (above 25 Hz, mA RMS) while commanded still, for 1.5 s (system.xml); 0 = unchecked. 100 on every joint, final (2026-12-15): as J1's; a quiet hold stays under ~25 mA (J3, api_tests/59). -->
+            <contact_torque_nm>0.35</contact_torque_nm> <!-- safety monitor CONTACT_WARNING: the external torque estimate (momentum observer) minus the baseline taken at rest before the move, Nm; 0 = unchecked. ONE value for every PAR6 (2026-12-14): the WORST of three arms on firmware 112 with the friction standard live, 2x the moving p99 of api_tests/76 (clean windows: this joint moving, the others still; runs 20261214_211134 / 215444 / 220525, recomputed 2026-12-16 with J6's viscous 0.040, the value unchanged; 0.56 with 0.082); per arm 0.35 / 0.28 / 0.24. Was 0.34 (one arm, 2026-10-17). Re-measure after a model / friction / gain change. -->
+            <collision_torque_nm>0.52</collision_torque_nm> <!-- safety monitor COLLISION (system.xml <collision>: warn | stop): the same, the larger of 2x the moving max and 1.5x contact, the worst of the same three arms (recomputed 2026-12-16, as above); per arm 0.52 / 0.42 / 0.36. Was 0.51. 0 = unchecked. -->
             <encoder>14</encoder>
             <sector_home_master_position>3956 </sector_home_master_position>
             <sector_home_offset>0 </sector_home_offset>
             <home_offset>1.86159 </home_offset>  <!-- -1.28 -->
+            <calibration_screw_rad>3.141592654</calibration_screw_rad>  <!-- 180 deg. -->
             <home_offset_gripper_dependent>0</home_offset_gripper_dependent>   <!-- 1 = use home_offset from the active gripper XML instead of this value -->
             <homing_speed>12000</homing_speed>   <!-- Motor velocity in ticks/s during homing -->
             <homing_direction>0</homing_direction>   <!-- 0=positive motor direction, 1=negative; tune per joint -->
             <homing_current_ma>800</homing_current_ma>   <!-- Current threshold in mA — above this (with stall) = endstop hit -->
             <homing_timeout_s>15</homing_timeout_s>   <!-- Homing timeout in seconds -->
+            <homing_max_travel_deg>150</homing_max_travel_deg>
             <homing_backoff_s>0.3</homing_backoff_s>   <!-- Time to reverse after hitting endstop (seconds) -->
-            <homing_two_pass>0</homing_two_pass>   <!-- 0 = single pass (Hall sensor joints skip two-pass regardless) -->
+            <homing_two_pass>0</homing_two_pass> <!-- NOT USED for an arm joint: two-pass homing is always on (a Hall-sensor joint skips it); only the gripper XML's is read (review K6, 2026-11-20) -->
             <homing_two_pass_max_diff>1500</homing_two_pass_max_diff>   <!-- Max allowed difference in encoder ticks between pass 1 and pass 2. Exceeding this fails homing. -->
             <has_hall_sensor>1</has_hall_sensor>   <!-- 1 if this joint uses Hall sensor for homing, 0 for endstop/stall -->
             <homing_release_current_ma>0</homing_release_current_ma>
@@ -396,35 +642,69 @@
             <gear_ratio>10</gear_ratio>
             <gear_efficiency>0.95</gear_efficiency>
             <dir>1</dir>
-            <joint_type>revolute</joint_type>
+            <positive_direction>the gripper turns counter-clockwise, seen from the elbow looking toward it</positive_direction>
+            <first_run_move amplitude_deg="10" speed_dps="5" current_ma="400" friction_deg="22.5"/>
+            <joint_type>revolute</joint_type> <!-- NOT USED: no code reads it; every joint is revolute (review K6, 2026-11-20) -->
+            <friction_static_nm>0.111</friction_static_nm> <!-- Nm, 'breakaway' from 54's ramp (0.06-0.19; informational once friction_sliding_nm is set; 2026-10-02) -->
+            <friction_coulomb_nm>0.081</friction_coulomb_nm> <!-- Nm, sliding (Coulomb) friction, THE STANDARD FOR EVERY PAR6 (2026-12-14, the user: the MEDIAN of three arms, no per-arm friction): a line through the middle arm's friction at 2, 5, 10, 20, 40 deg/s, three arms on firmware 112 (api_tests/77 in its thorough mode, runs 20261214_143546 / 20261214_160802 / 20261214_194401; per arm 0.143 + 0.009v, 0.086 + 0.030v, 0.072 + 0.097v). Was 0.109 (one arm, 2026-10-17). The friction model of utility/friction_model.py: feedforward, external torque, freedrive -->
+            <friction_viscous_nm_s>0.040</friction_viscous_nm_s> <!-- Nm.s/rad: the friction grows by this x speed. 0.040 (2026-12-16), not the median line's 0.082: 77's slides end at 40 deg/s, J6 moves to 227 deg/s; the three arms' api_tests/76 J6 captures replayed offline put the false external torque (moving p99) at 0.175 / 0.140 / 0.120 Nm with 0.040, 0.173 / 0.172 / 0.153 with 0.050 (2026-12-14), 0.380 / 0.207 / 0.193 with no model (runs 20261214_211134 / 215444 / 220525); lower is worse on the first arm, whose J6 friction does rise with speed. Was 0.025 (one arm, 2026-10-17) -->
+            <friction_load_per_nm>0.000</friction_load_per_nm> <!-- Nm of friction per Nm of the gravity model's torque on the joint (api_tests/77; 0 = no load effect worth a term) -->
+            <gravity_error_nm>0.106</gravity_error_nm> <!-- Nm, the LARGEST gravity-model error of the three arms while sliding, any pose and speed (2026-12-14, the same runs; per arm 0.106 / 0.075 / 0.096; was 0.105): a margin that covers every arm. Freedrive friction compensation gives back 0.5 x (sliding friction - this) -->
+            <freedrive_wall at="auto" frequency_hz="auto" damping_ratio="auto" filter_ms="auto" max_torque_nm="auto" breakthrough_deg="auto" freedrive="warn" scaling="auto"/> <!-- freedrive wall (docs/safety_zones.md §2b); the dashboard's Walls tab writes this -->
 
         </joint>
     </joints>
 
     <safety>
-        <max_joint_velocity>8.0</max_joint_velocity>
-        <joint_velocity_sustain_ticks>80</joint_velocity_sustain_ticks>
-        <warn_motor_temperature>90</warn_motor_temperature>
-        <max_motor_temperature>100</max_motor_temperature>
-        <current_spike_factor>4.0</current_spike_factor>
-        <current_spike_lookback>30</current_spike_lookback>
-        <collision_torque_threshold>15.0</collision_torque_threshold>
-        <vibration_speed_variance_threshold>100000000</vibration_speed_variance_threshold>
-        <vibration_lookback>40</vibration_lookback>
-        <loop_overrun_limit>200</loop_overrun_limit>
-        <can_error_limit>5</can_error_limit>
-        <warning_speed_scale>0.9</warning_speed_scale>
-        <!-- Per-check enable flags: 1 = active, 0 = disabled -->
-        <check_joint_position>0</check_joint_position>
-        <check_joint_velocity>0</check_joint_velocity>
-        <check_motor_temperature>0</check_motor_temperature>
-        <check_current_spike>0</check_current_spike>
-        <check_torque_discontinuity>0</check_torque_discontinuity>
-        <check_vibration>0</check_vibration>
-        <check_loop_overrun>0</check_loop_overrun>
-        <check_can_health>0</check_can_health>
-        <check_estop>0</check_estop>
+        <!-- Robot-SPECIFIC safety numbers. The safety monitor's on/off switches and time windows are
+             <safety_monitor> in config/system.xml (robot-independent policy). The thresholds of the old
+             run_safety_checks() were removed with it on 2026-09-30 — that function was never called. -->
+        <!-- TCP translational speed limit in m/s, 0 = DISABLED. One number, two consumers:
+             the RTI handler's Cartesian velocity cap (prevention, live) and the safety monitor's
+             TCP_OVERSPEED check (detection; also off until <safety_monitor><tcp_speed>). Joint
+             velocity limits do NOT bound TCP speed near a singularity — that is the case
+             this exists for. Shipped 0 until a value is verified on hardware; 1.5 is a
+             reasonable first setting for this arm's reach. Runtime override:
+             rti_set_tcp_vel_limit over TCP. -->
+        <max_tcp_velocity>0</max_tcp_velocity>
+        <!-- SOFT_RTI only: the most a streaming PC may widen the command watchdog to, in SECONDS.
+             Hard RTI is fixed at 40 ms and can only be tightened; SOFT_RTI is position-only, so
+             a stale target converges and holds and a longer window is safe. 0.25 rides out
+             ~12 missed commands at 50 Hz. The declared rate always keeps its own 3 intervals
+             (5 Hz needs 0.6 s just to be healthy), so this limits EXTRA slack, not the contract.
+             Clamped to 0.04 .. 1.0. Runtime request: rti_set_command_timeout. -->
+        <max_soft_rti_timeout>0.25</max_soft_rti_timeout>
+        <!-- Safety monitor: how far past a SOFT limit the MEASURED position may go before OUT_OF_RANGE
+             trips. Smaller than the 5 deg soft-to-hard margin, so an excursion is caught well before
+             the endstop. -->
+        <joint_limit_tolerance_deg>2.0</joint_limit_tolerance_deg>
+        <!-- Safety monitor: how far past a HARD limit (an endstop) the MEASURED position may read before
+             BEYOND_ENDSTOP (homing invalidated). Generous on purpose: homing differs between robots and
+             an endstop hit hard reads a few degrees past it (J3 read 2.5 deg past after a hand pushed
+             through its wall, 2026-10-01). Only a reading no real arm reaches means the reference is wrong. -->
+        <endstop_tolerance_deg>10.0</endstop_tolerance_deg>
+        <!-- The heaviest part a program may declare with set_payload (kg) — robotclient / dashboard "Payload".
+             0.75 kg: the user's working limit for PAR6 (2026-10-04, "for now"); a claim above it is refused
+             (PAYLOAD_LIMIT). Missing in a robot XML -> 1.0. -->
+        <max_payload_kg>0.5</max_payload_kg> <!-- 2026-12-10 ~15:40 (the user: "max payload should stay 0.5"): after J5's
+             0.5 kg lifts with drive firmware 112's encoder table all passed (TODO/top_speed_accel_plan.md, the 112 entry).
+             The table is in J5's RAM only on the first arm: a power cycle drops it. -->
+        <!-- Before: 2026-12-10 (the user): 0.4 until J5's motor-angle fix (drive firmware 112): with
+             0.5 kg J5 broke loose on both arms (TODO/top_speed_accel_plan.md, 2026-12-09). The speed and acceleration limits
+             above were confirmed WITH 0.5 kg (0.5 here from 2026-12-06 for that stage), so they hold at 0.4.
+             0.75 until 2026-10-18; lowered by the user "until more testing": api_tests/78
+             hung 0.5 kg at the TCP — J4 / J5 vibrated, stick-slipped and needed support with it held sideways (~0.70 Nm
+             at a ~14 cm lever + the gripper's ~0.25 of their ~1.5 Nm); 150 g was fine. -->
     </safety>
 
+    <!-- Self-collision geometry (2026-10-06; refitted 2026-10-07 from Source Robotics' PAR6 description package 2.0 —
+         ~/Desktop/PAR6 Description): the arm's convex pieces, fitted from the CAD meshes by
+         tools/self_collision_capsules.py (export), in robots/PAR6_collision.json. Frames: 0 = base, 1-5 = the links
+         after joints 1-5 (shoulder, upper arm, forearm, wrist 1, wrist 2), 6 = the tool (its pieces come from the gripper XML). Pairs close BY DESIGN, measured over
+         20 000 random poses inside the soft limits (the tool's `map`): -->
+    <self_collision file="PAR6_collision.json">
+        <pair a="2" b="4" planner_mm="3" monitor_mm="1"/>   <!-- upper arm vs wrist 1: the folded elbow brings them within 15 mm in 23 % of poses; the CAD meshes never touch (9.4 mm at J3 375 deg); the pieces read 4.5 mm at their closest over 5000 poses and within ~1 mm of the meshes since the 2026-10-07 refit (was up to 24 mm: long CAD triangles, now split before grouping) -->
+        <pair a="0" b="2" planner_mm="8"/>                  <!-- base vs upper arm: 15 mm apart at home by construction -->
+    </self_collision>
 </robot>
 

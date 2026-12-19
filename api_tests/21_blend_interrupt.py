@@ -175,8 +175,8 @@ def run():
 
         robot.stop(wait=True)
         status = robot.get_status()
-        check("mode is IDLE after stop", status.get("mode") == "IDLE",
-              f"mode={status.get('mode')!r}")
+        check("mode is EXEC after stop — braked along the path, holding (2026-10-14; it used to be IDLE)",
+              status.get("mode") == "EXEC" and not status.get("exec_stopping"), f"mode={status.get('mode')!r}")
 
         # THE CHECK THIS TEST EXISTS FOR. A chain is sent WHOLE, so a stop that does not flush
         # RTI leaves a long stale trajectory sitting in its buffer, and the next move replays it.
@@ -221,7 +221,7 @@ def run():
             robot.enter_exec_mode(wait=True)
             target = list(stopped)
             target[1] += 3.0                      # a small, unambiguous J1 nudge
-            robot.move_joints(*target, profile="trapezoid", speed=args.start_speed)
+            robot.move_joints(*target, speed=args.start_speed)
             robot.wait_idle(timeout=60.0)
             landed = np.array([float(v) for v in robot.get_joints()])
             rerr = float(np.abs(landed - np.array(target)).max())

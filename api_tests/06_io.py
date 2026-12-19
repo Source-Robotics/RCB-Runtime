@@ -22,7 +22,7 @@ worth re-running on new gripper hardware or new firmware.
     python3 api_tests/06_io.py --gripper-object --go     # needs an object in the jaws
     python3 api_tests/06_io.py --gripper-timeout --go    # needs the jaws blocked
 
-Position is a RAW 0-255 scale (1 = fully open, 254 = fully closed), NOT
+Position is a RAW 0-255 scale (0 = fully open, 255 = fully closed), NOT
 millimeters — firmware-mode grippers expose no verified mm conversion.
 """
 import time
@@ -112,7 +112,7 @@ def _pos():
     return int(_gripper_shm()['gripper_position'][0])
 
 
-_DETECT_MEANING = {0: "moving", 1: "object while opening", 2: "object while closing",
+_DETECT_MEANING = {0: "moving", 1: "object while closing", 2: "object while opening",   # the firmware's (2026-11-15)
                    3: "reached target, no object"}
 
 
@@ -147,7 +147,7 @@ def _summarise(trace, label):
 
 
 def _errors_collector(robot):
-    """Capture motion errors so SUPERSEDED / GRIPPER_TIMEOUT can be asserted."""
+    """Capture motion errors so SUPERSEDED / GRIPPER_SETTLE_TIMEOUT can be asserted."""
     seen = []
     robot.on_motion_error(lambda info: seen.append(info))
     return seen
@@ -249,14 +249,14 @@ def test_gripper_supersede(robot, args):
 
 
 def test_gripper_timeout(robot, args):
-    """Probe the GRIPPER_TIMEOUT path. Not in the checklist.
+    """Probe the GRIPPER_SETTLE_TIMEOUT path. Not in the checklist.
 
     HARDWARE FINDING 2026-08-06: blocking the jaws does NOT reach this path. The
-    gripper reports "object detected while closing" (code 2) for an obstruction
+    gripper reports "object detected while closing" (code 1 since Spectral_BLDC 1.21; 2 before) for an obstruction
     exactly as it does for a part — it cannot tell them apart, and should not
     have to. So the command completes normally in ~0.4 s, correctly.
 
-    GRIPPER_TIMEOUT fires only when the gripper reports NOTHING for
+    GRIPPER_SETTLE_TIMEOUT fires only when the gripper reports NOTHING for
     GRIPPER_SETTLE_TIMEOUT_S — a CAN dropout or a firmware hang mid-move, not a
     mechanical obstruction. Staging that by hand means pulling the gripper's CAN
     connection while a move is in flight, which also disturbs every joint on the
@@ -267,7 +267,7 @@ def test_gripper_timeout(robot, args):
     of wedging the motion queue, and reports the reason.
     """
     print("\n=== GRIPPER TIMEOUT (jaws must be BLOCKED for this to mean anything) ===")
-    print("  Expecting GRIPPER_TIMEOUT after GRIPPER_SETTLE_TIMEOUT_S (5s default).")
+    print("  Expecting GRIPPER_SETTLE_TIMEOUT after GRIPPER_SETTLE_TIMEOUT_S (5s default).")
 
     # OPEN FIRST. Without this the test is a no-op: if the gripper is already
     # closed (which it is, after every other test in this suite), the close
@@ -302,7 +302,7 @@ def test_gripper_timeout(robot, args):
               f"{outcome.code}), not a timeout.")
         print("  A blocked jaw and a gripped part are the same signal; the gripper")
         print("  cannot distinguish them. The queue resolved cleanly, which is the")
-        print("  property that matters here. GRIPPER_TIMEOUT needs a gripper that")
+        print("  property that matters here. GRIPPER_SETTLE_TIMEOUT needs a gripper that")
         print("  reports NOTHING (CAN dropout / firmware hang) — see the docstring.")
     elif not codes:
         print("  Completed with no error and no object reported — unexpected.")
@@ -439,11 +439,11 @@ def run():
                    help="RUN THIS FIRST: does gripper_object_detection reset on a new "
                         "move? Everything else assumes it does. Must run ON the robot.")
     p.add_argument("--gripper-positions", type=int, nargs="+", metavar="POS",
-                   help="raw 0-255 targets to sweep, e.g. --gripper-positions 1 64 128 200 254")
+                   help="raw 0-255 targets to sweep, e.g. --gripper-positions 0 64 128 200 255")
     p.add_argument("--gripper-supersede", action="store_true",
                    help="queue two gripper commands; the first must report SUPERSEDED")
     p.add_argument("--gripper-timeout", action="store_true",
-                   help="BLOCK THE JAWS first: expect GRIPPER_TIMEOUT, not a hang")
+                   help="BLOCK THE JAWS first: expect GRIPPER_SETTLE_TIMEOUT, not a hang")
     p.add_argument("--gripper-object", action="store_true",
                    help="prompts you to place an object: expect detect 1/2, not 3")
     p.add_argument("--gripper-sequencing", action="store_true",
@@ -456,7 +456,7 @@ def run():
     if args.gripper_all:
         args.gripper_signal = args.gripper = args.gripper_supersede = True
         if not args.gripper_positions:
-            args.gripper_positions = [1, 64, 128, 200, 254]
+            args.gripper_positions = [0, 64, 128, 200, 255]
 
     robot = connect(args)
     pins = _pins(args)

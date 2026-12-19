@@ -1,8 +1,24 @@
 """Serialise Joint_data deques to compact strings for telemetry / logging."""
 
+from __future__ import annotations
+
+from collections.abc import Sequence
+from collections import deque
+
 import numpy as np
 
 DEFAULT_PRECISION = 3
+
+# The telemetry / RTI state packet format's version (2026-10-21, versioning V3): "tag:v1,v2,...,tag2:v,..." — a flat
+# comma-separated list where only the first value of a vector carries its tag (robotclient/rti_client.py
+# parse_state_packet reads it). Raise it ONLY for an incompatible change of that layout: another separator, a tag that
+# changes its meaning or unit, a value order changed. A new tag is NOT a new version (a reader ignores tags it does not
+# know; a recipe picks the tags). robotclient/version.py keeps the client's copy; RTIClient.connect refuses a robot whose
+# number differs.
+# 2 (2026-11-26): the binary format (utility/binary_packet.py: a header, the map, float64 values) next to the text, and
+# the DEFAULT (system.xml <telemetry format>); text stays one command away (set_telemetry_format). A client of format 1
+# cannot read binary; a client of format 2 reads both, so it also accepts a robot of format 1.
+TELEMETRY_FORMAT = 2
 
 
 def serialize_joint_data(Joint_data, fields, precision_map=None):
@@ -45,7 +61,7 @@ def serialize_joint_data(Joint_data, fields, precision_map=None):
     return ",".join(parts)
 
 
-def serialize_optimized(Joint_data, fields, precision_map=None):
+def serialize_optimized(Joint_data: deque, fields: Sequence[str], precision_map: dict | None = None) -> str:
     """Faster serialiser — avoids np.array2string overhead for arrays."""
     if not Joint_data:
         return ""
@@ -69,6 +85,21 @@ def serialize_optimized(Joint_data, fields, precision_map=None):
 
         parts.append(f"{field}:{value_str}")
 
+    return ",".join(parts)
+
+
+def serialize_trace(row, columns: dict, fields: Sequence[str], precision_map: dict | None = None) -> str:
+    """The tags whose text comes from the tick's row of RTI's trace (src "trace", 2026-11-26): `row` the newest row
+    (TraceWriter.last), `columns` {tag: (start, size)} (TraceWriter.columns). The same wire form as the others:
+    "tag:v1,v2,..." — a value the row holds as NaN is written "nan". A tag the row lacks is left out."""
+    parts = []
+    for field in fields:
+        col = columns.get(field)
+        if col is None:
+            continue
+        start, size = col
+        precision = precision_map.get(field, DEFAULT_PRECISION) if precision_map else DEFAULT_PRECISION
+        parts.append(f"{field}:" + ",".join([f"{v:.{precision}f}" for v in row[start:start + size].tolist()]))
     return ",".join(parts)
 
 
@@ -150,7 +181,7 @@ def _serialize_motor_tag(motor_buffers, tag, precision, node_ids):
     return f"{tag}:" + ",".join(formatted)
 
 
-def serialize_motor_data(motor_buffers, fields, precision_map, joint_num):
+def serialize_motor_data(motor_buffers: dict, fields: Sequence[str], precision_map: dict, joint_num: int) -> str:
     """Serialise the latest raw motor sample per arm joint to "tag:v0,v1,...".
 
     motor_buffers is a dict of {"data", "temperature", "voltage"} → per-node
@@ -197,7 +228,7 @@ _CONFIG_TAG_KEY = {
 }
 
 
-def serialize_motor_config(motor_buffers, fields, precision_map, joint_num):
+def serialize_motor_config(motor_buffers: dict, fields: Sequence[str], precision_map: dict, joint_num: int) -> str:
     """Serialise arm motor PID/limit config — one value per joint per tag.
 
     Reads from motor_buffers["config"], which is the shared_data.motor_config
@@ -220,7 +251,7 @@ def serialize_motor_config(motor_buffers, fields, precision_map, joint_num):
     return ",".join(parts)
 
 
-def serialize_gripper_config(motor_buffers, fields, precision_map):
+def serialize_gripper_config(motor_buffers: dict, fields: Sequence[str], precision_map: dict) -> str:
     """Serialise gripper PID/limit config — single value per tag.
 
     Reads from motor_buffers["config"]. Gripper config arrays are length 1.
@@ -241,7 +272,7 @@ def serialize_gripper_config(motor_buffers, fields, precision_map):
     return ",".join(parts)
 
 
-def serialize_gripper_motor_data(motor_buffers, fields, precision_map, gripper_id):
+def serialize_gripper_motor_data(motor_buffers: dict, fields: Sequence[str], precision_map: dict, gripper_id: int) -> str:
     """Serialise raw motor-side data for the gripper CAN node.
 
     Same motor_buffers dict as serialize_motor_data, but iterates only the

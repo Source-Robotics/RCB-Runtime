@@ -12,6 +12,8 @@ choice (SeededIKPathSolver's `solver` arg, from a command's ik_solver option):
 Some fields therefore apply to only one engine (slimit/ilimit -> rtb; dls_* -> both).
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 import numpy as np
@@ -51,6 +53,10 @@ class IKConfig:
                                     # threshold: a rejection criterion and a solver step size
                                     # are unrelated concerns.
     dls_iterations: int = 80
+    # A single target (move_pose's endpoint) is no path: no branch to stay on, so its fallback may travel as far as it
+    # takes — 2000 steps x 0.02 rad = 40 rad. It stops earlier once its error stops shrinking (review M6, 2026-11-22:
+    # with the path budget, 1.6 rad, a target more than ~92 deg away in any joint was IK_POSE_ERROR).
+    dls_pose_iterations: int = 2000
     dls_damping: float = 1e-3
 
     # --- singularity WARNING thresholds (emit IK_SINGULARITY_WARNING; do NOT reject) ---
@@ -103,7 +109,7 @@ DEFAULT_IK_CONFIG = IKConfig()
 SINGULAR_CONDITION_REPORT_CAP = 1e12
 
 
-def json_safe_metric(value, is_condition=False):
+def json_safe_metric(value: float | None, is_condition: bool = False) -> float | None:
     """Make one singularity metric safe to put in the status JSON.
 
       NaN  (metric unavailable)   -> None

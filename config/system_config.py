@@ -15,23 +15,26 @@ License: GNU General Public License v3.0
 Contact: petar@source-robotics.com
 """
 
+import ctypes
 import logging
 import os
 import re
+import resource
+import sys
 import psutil
 import platform
 import distro
 from gpiozero import pi_info
 import numpy as np
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("proc")  # docs/logging.md "Logger names"
 
 
 # ==========================================================================
 # System Configuration
 # ==========================================================================
 
-def setup_realtime_process(cpu_core=3, priority=99):
+def setup_realtime_process(cpu_core=3, priority=99, enforce=False):
     """
     Configure process for real-time operation.
 
@@ -52,16 +55,23 @@ def setup_realtime_process(cpu_core=3, priority=99):
         is visible even if this function runs before setup_logging() attaches
         a file handler — useful during process startup before the logger
         is fully wired.
+   
+        enforce (2026-10-03, as industrial real-time interfaces do): when the result is not EXACTLY
+        SCHED_FIFO at `priority` on `cpu_core`, raise RuntimeError instead of carrying on without
+        real-time guarantees. RTI passes <realtime_required> from config/system.xml (default 1).
+
+    Returns:
+        True when the full real-time setup applied, False when running degraded (enforce=False).
     """
     pid = os.getpid()
 
+    setup_error = None
     try:
         psutil.Process(pid).cpu_affinity([cpu_core])
         os.sched_setscheduler(pid, os.SCHED_FIFO, os.sched_param(priority))
     except Exception as e:
-        logger.warning(f"Failed to set real-time parameters: {e}")
-        logger.warning("Running without real-time guarantees")
-        print(f"[RT setup] FAILED: {e}")
+        setup_error = e
+        logger.warning(f"real-time setup FAILED to set the real-time parameters: {e} — running without real-time guarantees")
 
     # Verify what actually applied — single source of truth post-call
     actual_policy = os.sched_getscheduler(pid)
@@ -75,11 +85,94 @@ def setup_realtime_process(cpu_core=3, priority=99):
 
     summary = f"SCHED_{policy_name} prio={actual_prio} affinity={actual_aff}"
     if actual_policy == os.SCHED_FIFO and actual_prio == priority and actual_aff == [cpu_core]:
-        logger.info(f"[RT setup] OK — {summary}")
-        print(f"[RT setup] OK — {summary}")
+        logger.info(f"real-time setup OK — {summary}")
     else:
-        logger.warning(f"[RT setup] DEGRADED — wanted SCHED_FIFO {priority} on core {cpu_core}, got {summary}")
-        print(f"[RT setup] DEGRADED — wanted SCHED_FIFO {priority} on core {cpu_core}, got {summary}")
+        logger.warning(f"real-time setup DEGRADED — wanted SCHED_FIFO {priority} on core {cpu_core}, got {summary}")
+        if enforce:
+            raise RuntimeError(realtime_refusal(summary, priority, cpu_core, actual_aff, setup_error))
+        return False
+    return True
+
+
+def realtime_refusal(summary, priority, cpu_core, actual_aff, setup_error=None):
+    """RTI's refusal text when it did not get SCHED_FIFO `priority` on `cpu_core`: what it got, and the fix.
+
+    2026-11-18 (a builder's report): the text said "run under the service (root)" or "set <realtime_required>0" —
+    the service runs as the robot's user, not root, and running without real time is what makes the CAN replies late.
+    A core the process may not use (an RTI started from a shell after the first one confined the sessions to the
+    general cores, README "Manual Run") fails the affinity call before the priority is even asked for, so that case
+    gets its own fix; anything else is the permission: the capability on the Python binary, or the service's
+    LimitRTPRIO. Read by RTI's start only (never in the loop).
+    """
+    exe = os.path.realpath(sys.executable)
+    soft, hard = resource.getrlimit(resource.RLIMIT_RTPRIO)
+    why = f" ({setup_error})" if setup_error else ""
+    if sorted(actual_aff) != [cpu_core]:
+        fix = (f"Core {cpu_core} is not available to this process: start RTI through the robot service "
+               f"(sudo systemctl restart autorun.service) — an RTI started from a shell cannot get its core "
+               f"(README 'Manual Run').")
+    else:
+        fix = (f"The Python running RTI ({exe}) lacks the real-time permission (RLIMIT_RTPRIO {soft} / {hard}): run "
+               f"'sudo bash scripts/setup_system.sh' (cap_sys_nice on that binary, LimitRTPRIO=99 for "
+               f"autorun.service) or 'sudo setcap cap_sys_nice=eip {exe}', then restart the service. An apt upgrade "
+               f"of Python replaces the binary and removes cap_sys_nice: run the setup script again after one.")
+    return (f"[RT setup] real-time scheduling is required and not available: wanted SCHED_FIFO {priority} on core "
+            f"{cpu_core}, got {summary}{why}. {fix} Setting <realtime_required>0</realtime_required> in "
+            f"config/system.xml only hides this: the loop then runs without real-time guarantees (other programs "
+            f"delay it and its CAN replies) — for development without the arm.")
+
+
+# <sys/mman.h> on Linux (arm64 and x86 use these values)
+MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT = 1, 2, 4
+MEMLOCK_FIX = ("the service needs LimitMEMLOCK=infinity: /etc/systemd/system/autorun.service.d/memlock.conf with "
+               "'[Service]' and 'LimitMEMLOCK=infinity', then 'sudo systemctl daemon-reload' and a restart")
+
+
+def _libc():
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def locked_mb():
+    """The RAM this process has locked, in MB ("Locked:" in /proc/self/smaps_rollup — the resident pages), or None.
+    Not VmLck: that counts every address range marked for locking (all ~1.1 GB of RTI's with MCL_ONFAULT), not RAM."""
+    try:
+        with open("/proc/self/smaps_rollup") as f:
+            for line in f:
+                if line.startswith("Locked:"):
+                    return int(line.split()[1]) / 1024.0
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def lock_memory():
+    """Keep RTI's memory in RAM (2026-10-16). Never raises; returns True when locked (`locked_mb()` then says how
+    much RAM).
+
+    Why: on 2026-10-16 a test process ran the Pi (4 GB, no swap) out of memory; the kernel dropped RTI's code pages
+    to make room, every tick then waited for them to be read back from the SD card, and the loop stalled 194 s (the
+    drives' watchdogs tripped, J3 sank). Real-time loops lock their memory for this reason (mlockall).
+
+    MCL_ONFAULT: the pages RTI has touched are locked now and every page it touches later as it is touched — not the
+    whole address space (RTI maps ~1.1 GB but uses ~250 MB; MCL_CURRENT | MCL_FUTURE alone would pin all 1.1 GB and
+    every new thread stack in full). MCL_CURRENT is checked against the process's whole address space, so it needs
+    RLIMIT_MEMLOCK above that (the service's LimitMEMLOCK; 8 MB by default -> ENOMEM)."""
+    try:
+        libc = _libc()
+        if libc.mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0:
+            err = os.strerror(ctypes.get_errno())
+            soft = resource.getrlimit(resource.RLIMIT_MEMLOCK)[0]
+            limit = "unlimited" if soft == resource.RLIM_INFINITY else f"{soft / 1048576:.0f} MB"
+            logger.error(f"memory NOT locked ({err}; the locked-memory limit is {limit}) — a memory shortage on this "
+                         f"Pi can stall the loop; {MEMLOCK_FIX}")
+            return False
+    except Exception as e:
+        logger.error(f"memory NOT locked: {e!r} — a memory shortage on this Pi can stall the loop")
+        return False
+    mb = locked_mb()
+    logger.info(f"memory locked (mlockall on fault): {'?' if mb is None else f'{mb:.0f}'} MB of RAM now, and every "
+                f"page it touches from here on")
+    return True
 
 
 def get_system_info():
@@ -280,41 +373,12 @@ def setup_numpy_printing():
     logger.info("NumPy print options configured")
 
 
-def initialize_system(cpu_core=3, rt_priority=99, verbose=True):
-    """
-    Complete system initialization for RTI.
-    
-    Args:
-        cpu_core (int): CPU core for affinity (default: 3)
-        rt_priority (int): Real-time priority (default: 99)
-        verbose (bool): Print system information (default: True)
-    """
-    if verbose:
-        print_system_info()
-    
-    setup_realtime_process(cpu_core, rt_priority)
-    setup_numpy_printing()
-    
-    if verbose:
-        logger.info("System initialization complete")
-
-
-# ==========================================================================
-# CAN Interface Management — canonical implementation in hardware/can_hardware.py
-# ==========================================================================
-from hardware.can_hardware import (
-    is_can_interface_up,
-    start_can_interface,
-    stop_can_interface,
-)
-
 
 # ==========================================================================
 # Logging Setup – use logger_setup.setup_logging() instead
 # ==========================================================================
 # Duplicate removed: this module no longer defines setup_logging().
 # Import from logger_setup:  from logger_setup import setup_logging
-
 
 
 if __name__ == "__main__":

@@ -11,6 +11,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from robotclient import RobotClient, CommandRejected, RobotTimeout, RobotError
+from motion.exec_commands import DEFAULT_PROFILE, SUPPORTED_PROFILES
+
+# set_profile() changes the EXECUTOR's default for every client until it restarts (block programs, the dashboard). These
+# tests used to call it with "trapezoid" every run, which quietly undid the ruckig default (2026-10-11). Now the default
+# is the executor's own, set_profile() is called only for an explicit other --profile, and finish() puts it back.
+_profile_changed = False
 
 
 # Canonical start pose for every movement test. Confirmed safe in the workspace
@@ -18,16 +24,21 @@ from robotclient import RobotClient, CommandRejected, RobotTimeout, RobotError
 # reproducible — the same command gives different results from different poses, which
 # has silently invalidated predictions more than once. Always begin from here.
 #
-# Properties (measured):
-#   TCP           : x=0mm, y=203mm, z=299mm  (x=0, so +/-X is a clean lateral line)
-#   Jacobian cond : ~33  (well conditioned; nowhere near the 1000 warn threshold)
-#   joint margins : >= 34.8 deg from the nearest limit (tightest is J2)
+# Since 2026-11-30 it IS the robot's standby pose (robots/PAR6.xml <pose name="standby">, where homing ends; the user:
+# "switch to standby", TODO/named_poses_plan.md; dummy_test_scripts/test_named_poses.py checks the two agree). It was
+# [90, -105, 165, 0, -30, 180]: J1 now 0 (the arm faces +X, so +X is radial and +/-Y the lateral line), J5 -40.
 #
-# It also reaches the wrist singularity cleanly by moving J5 alone:
+# Properties (computed on the model, 2026-11-30):
+#   TCP           : x=244mm, y=0mm, z=216mm with the MSG gripper (Flange: 198 / 0 / 291) — y=0, so +/-Y is a clean
+#                   lateral line
+#   Jacobian cond : ~26  (well conditioned; nowhere near the 1000 warn threshold)
+#   joint margins : >= 31 deg from the nearest soft limit (tightest is J2); J5 56 deg from its limit, 40 from 0
+#
+# It also reaches the wrist singularity cleanly by moving J5 alone (J1 does not change these):
 #   J5 =  2.0 deg -> condition  ~474   (approaching)
 #   J5 =  0.5 deg -> condition ~1896   (near-singular; matches TODO/singularity.md §3.6)
 #   J5 =  0.0 deg -> condition ~1e17   (EXACT singularity: J4/J6 coaxial)
-START_POSE_DEG = [90.0, -105.0, 165.0, 0.0, -30.0, 180.0]
+START_POSE_DEG = [0.0, -105.0, 165.0, 0.0, -40.0, 180.0]
 
 
 def parser(description):
@@ -37,7 +48,9 @@ def parser(description):
     p.add_argument("--sync", action="store_true", help="use RobotClient(sync=True)")
     p.add_argument("--go", action="store_true", help="allow hardware-affecting actions")
     p.add_argument("--speed", type=float, default=10.0, help="joint speed percent")
-    p.add_argument("--profile", default="trapezoid", choices=["trapezoid", "quintic", "s_curve", "toppra"])
+    p.add_argument("--profile", default=DEFAULT_PROFILE, choices=list(SUPPORTED_PROFILES),
+                   help=f"motion profile (default: the EXEC default, {DEFAULT_PROFILE}); another one is set for this "
+                        f"test only")
     p.add_argument("--ik", default="pinocchio", choices=["pinocchio", "rtb"])
     p.add_argument("--timeout", type=float, default=20.0)
     p.add_argument("--assume-ready", action="store_true",
@@ -117,26 +130,45 @@ def _assert_ready(robot):
     return status
 
 
+def _set_profile_for_test(robot, args):
+    global _profile_changed
+    if args.profile != DEFAULT_PROFILE:
+        robot.set_profile(args.profile)
+        _profile_changed = True
+
+
 def prepare_exec(robot, args):
     if getattr(args, "assume_ready", False):
         status = _assert_ready(robot)
         robot.set_joint_speed(args.speed)
-        robot.set_profile(args.profile)
+        _set_profile_for_test(robot, args)
         robot.set_ik_solver(args.ik)
         show("ready", status)
         return
 
     robot.clear_errors(wait=True)
     robot.enable(wait=True)
-    robot.home(wait=True)
+    # In EXEC the arm is homed (EXEC needs it) and home() is refused there since 2026-10-23 (REJECTED; it used to be
+    # refused silently by the robot after a 3 s wait, so a test started in EXEC never re-homed): keep that.
+    if robot.latest_status().get("mode") != "EXEC":
+        robot.home(wait=True)
     robot.enter_exec_mode(wait=True)
     robot.set_joint_speed(args.speed)
-    robot.set_profile(args.profile)
+    _set_profile_for_test(robot, args)
     robot.set_ik_solver(args.ik)
     show("prepared", robot.get_status())
 
 
 def finish(robot):
+    global _profile_changed
+    if _profile_changed:
+        try:
+            robot.set_profile(DEFAULT_PROFILE)
+            print(f"EXEC default profile put back to {DEFAULT_PROFILE!r}.")
+            _profile_changed = False
+        except Exception as exc:
+            print(f"!!! could not put the EXEC default profile back to {DEFAULT_PROFILE!r} ({exc}) — restart the "
+                  f"executor (tools/restart_gui_and_executor.sh) before running programs.")
     try:
         show("final status", robot.get_status())
     finally:
@@ -155,3 +187,16 @@ def main_guard(fn):
     except RobotError as exc:
         print(f"ROBOT ERROR: {exc}")
         raise SystemExit(4)
+
+
+def interrupt_on_hangup() -> None:
+    """A hang-up (the SSH session dropped) or a stop request (SIGTERM) raises KeyboardInterrupt, as Ctrl-C does, so a
+    script's finally blocks put back what it changed (review 2026-11-25, F14: they were skipped — a fixed exposure
+    stayed in system.xml, an output could stay on)."""
+    import signal
+
+    def _raise(signum, _frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+    for name in ("SIGHUP", "SIGTERM"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _raise)

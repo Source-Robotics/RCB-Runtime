@@ -1,8 +1,25 @@
 """DH model definition for the PAR6 6-axis robot arm (Source Robotics)."""
 
+import os
+
 import numpy as np
+import utility.quiet_imports  # noqa: F401,E402  # first: imports roboticstoolbox without NumPy's 1.x stderr block
 from roboticstoolbox import DHRobot, RevoluteDH
 import time
+
+
+def _software_joint_limits():
+    """[[lo, hi], ...] per joint, from this robot's XML (the one source of joint limits)."""
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if root not in sys.path:            # `python3 robots/PAR6.py` run directly
+        sys.path.insert(0, root)
+    from config.xml_parser import load_software_joint_limits
+    lo, hi = load_software_joint_limits(os.path.join(os.path.dirname(__file__), "PAR6.xml"))
+    if np.any(np.isnan(lo)) or np.any(np.isnan(hi)):
+        raise ValueError("robots/PAR6.xml must declare software_joint_limit_negative/positive "
+                         "for every joint")
+    return [[float(a), float(b)] for a, b in zip(lo, hi)]
 
 
 class PAR6(DHRobot):
@@ -83,18 +100,14 @@ class PAR6(DHRobot):
         # Gear ratios
         # In this case gear ratio is negative which means that motor controllers sense
         # of positive rotation is the oposite to the kinematic convention for the robot.
-        GearRatio = [6.4, 20, -20*(38/42), -4, -4, -10]
+        # J2 was 20 here while robots/PAR6.xml says 25 (found 2026-10-01; only the rotor term Jm*G^2 of the
+        # inertia uses it — gravity does not). test_joint_limit_config.py now checks |G| against the XML.
+        GearRatio = [6.4, 25, -20*(38/42), -4, -4, -10]
         
-        # Software joint limits from robots/PAR6.xml. These are the normal
-        # planning envelope; hard limits are reserved for physical endstops.
-        qlim = [
-            [-2.8647335, 2.8647335],
-            [-2.4407335, -0.1122665],
-            [1.9912665, 6.5627335],
-            [-2.6147335, 2.5547335],
-            [-1.73, 1.6],
-            [-0.85, 7.14],
-        ]
+        # Joint limits = the SOFTWARE limits in robots/PAR6.xml, read from the file rather than
+        # copied here, so the planner and IK can never disagree with RTI and JOG. They used to be
+        # a hand-typed copy of those values (2026-09-30).
+        qlim = _software_joint_limits()
 
         # inertia tensor of link with respect to
         # center of mass I = [L_xx, L_yy, L_zz, L_xy, L_yz, L_xz]
@@ -136,11 +149,21 @@ class PAR6(DHRobot):
 
         # Initialize grippers
         self._grippers = self._define_grippers(symbolic=symbolic)
+        # Review K5 (2026-11-20): a malformed gripper file is skipped (it stopped every start, also when nobody selected
+        # it) — but the ACTIVE gripper's still stops the start, with its own reason: never a silent Flange instead.
+        if gripper_name in self._broken_grippers:
+            raise ValueError(self._broken_grippers[gripper_name])
 
-        # Add initial gripper / flange. Gripper XML supplies the tool-link
-        # geometry and the wrist rotation limit because J6 range is tool-dependent.
+        # Add initial gripper / flange. Gripper XML supplies the tool-link geometry.
         initial_gripper = self._grippers.get(gripper_name, self._grippers["Flange"])
         L.extend(initial_gripper)
+        # J6's limit is tool-dependent in principle (a gripper cable limits wrist rotation), and
+        # every gripper XML carries a <qlim_deg>. But those values are unverified — +/-160 deg in
+        # every tool file, centred on 0 while the arm's own J6 range is centred near 180 — and only
+        # the planner/IK ever read them, while RTI and JOG used the robot XML. Until real per-tool
+        # values exist, J6 uses the robot XML range for every tool, the same as RTI and JOG
+        # (2026-09-30; TODO/safety_stack_research.md).
+        L[5].qlim = qlim[5]
 
         # Initialize the robot
         super().__init__(
@@ -153,7 +176,9 @@ class PAR6(DHRobot):
 
         # Configurations
         self.qr = np.array([0, pi, -pi/2, 0, 0, 0]) # robot arm horizontal (max reach and motor load)
-        self.qs = np.array([0, -pi/2, pi, 0, 0, pi]) # robot arm standby pose
+        # the DH reference pose (robots/PAR6.xml <pose name="dh_reference">); was labelled "standby" — the standby pose is
+        # [0, -105, 165, 0, -40, 180] deg since 2026-11-30 (robots/PAR6.xml, robotics/named_poses.py)
+        self.qs = np.array([0, -pi/2, pi, 0, 0, pi])
         self.qz = np.zeros(6) # zero joint angle configuration
         self.addconfiguration("qr", self.qr)
         self.addconfiguration("qs", self.qz)
@@ -163,10 +188,11 @@ class PAR6(DHRobot):
         import os
         import glob
         import xml.etree.ElementTree as ET
-        from math import pi
 
-        deg = pi / 180
+        from utility.tool_link import tool_link_params
+
         grippers = {}
+        self._broken_grippers = {}              # name -> why (review K5): skipped here, refused if it is the active one
         gripper_dir = os.path.join(os.path.dirname(__file__), "..", "grippers")
 
         for xml_path in sorted(glob.glob(os.path.join(gripper_dir, "*.xml"))):
@@ -174,26 +200,23 @@ class PAR6(DHRobot):
                 root = ET.parse(xml_path).getroot()
             except ET.ParseError:
                 continue
-            kin = root.find("kinematics")
-            if kin is None:
-                continue
             name = root.get("name")
+            # one reader of a gripper's tool link for the model and for RTI's live gripper swap (utility/tool_link.py)
+            try:
+                p = tool_link_params(root)
+            except ValueError as e:             # a malformed <kinematics> block: this gripper only (review K5)
+                if name:
+                    self._broken_grippers[name] = f"{os.path.basename(xml_path)}: {e}"
+                import logging
+                logging.getLogger("config").warning("%s skipped: %s", os.path.basename(xml_path), e)
+                continue
+            if p is None:
+                continue
             if not name:
                 continue
-            d     = float(kin.findtext("d"))
-            a     = float(kin.findtext("a", default="0"))
-            alpha = float(kin.findtext("alpha", default=str(pi)))
-            m     = float(kin.findtext("mass"))
-            r     = [float(x) for x in kin.findtext("com").split()]
-            I     = [float(x) for x in kin.findtext("inertia").split()]
-            Jm    = float(kin.findtext("Jm", default="1.5e-6"))
-            G     = float(kin.findtext("G",  default="10"))
-            B     = float(kin.findtext("B",  default="1e-4"))
-            Tc    = [float(x) for x in kin.findtext("Tc", default="0.02 -0.02").split()]
-            qlim  = [float(x) * deg for x in kin.findtext("qlim_deg").split()]
             grippers[name] = [
-                RevoluteDH(d=d, a=a, alpha=alpha, m=m, r=r, I=I,
-                           Jm=Jm, G=G, B=B, Tc=Tc, qlim=qlim)
+                RevoluteDH(d=p["d"], a=p["a"], alpha=p["alpha"], m=p["m"], r=p["r"], I=p["I"],
+                           Jm=p["Jm"], G=p["G"], B=p["B"], Tc=p["Tc"], qlim=p["qlim"])
             ]
 
         return grippers
@@ -215,17 +238,15 @@ if __name__ == "__main__":
     # Initialize robot with default gripper
     par6 = PAR6(symbolic=False, gripper_name="Flange")
     print("Initial configuration (Flange):")
-    print(par6.dynamics_list())
+    par6.dynamics_list()          # it prints the table itself and returns None (mypy, roboticstoolbox 1.5)
     print(par6)
     print("flange")
     rne_test = par6.rne(q=par6.qs,qd=[0,0,0,0,0,0], qdd=[0,0,0,0,0,0])
     print(rne_test)
-    #robot_plot = par6.plot(par6.qs)
-    #time.sleep(4)
 
     par6 = PAR6(symbolic=False, gripper_name="SSG48")
     print("\nAfter switching to SSG48:")
-    print(par6.dynamics_list())
+    par6.dynamics_list()          # it prints the table itself and returns None (mypy, roboticstoolbox 1.5)
     print(par6)
     print("ssg48")
     rne_test = par6.rne(q=par6.qs,qd=[0,0,0,0,0,0], qdd=[0,0,0,0,0,0])
@@ -241,12 +262,13 @@ if __name__ == "__main__":
     
 
 
-# Payload has an error where it replaces the mass of the last link
-# NOTE Payload will be added to the COM of the end effector / last link
-# NOTE Setting payload(0) will remove the mass from end effector / last link
+# Since roboticstoolbox 1.5, payload(m, p) ADDS a point mass m at p (in the last link's frame) to the last link:
+# mass, centre of mass and inertia are combined. A second call replaces the first payload; payload(0) restores the
+# link's own values. (Our earlier toolbox fork replaced the link's mass instead.) The runtime does not use it:
+# utility/payload.py combines the part with the gripper's body itself.
 """
-robot.payload(m = (payload + m1), p = [-lc1, 0, 0]) 
-print(f"gravload is",robot.gravload([0]))
-robot.payload(m = m1, p = [-lc1, 0, 0])
-print(f"gravload is",robot.gravload([0]))
+robot.payload(m=payload, p=[-lc1, 0, 0])
+print(f"gravload is", robot.gravload([0]))
+robot.payload(0)
+print(f"gravload is", robot.gravload([0]))
 """

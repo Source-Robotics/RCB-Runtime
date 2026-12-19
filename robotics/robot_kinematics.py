@@ -14,14 +14,19 @@ License: GNU General Public License v3.0
 Contact: petar@source-robotics.com
 """
 
+import logging
+
 import numpy as np
 from spatialmath import SE3
 
 from utility.kinematics_backend import (
     require_selected_backend_available,
     should_use_pinocchio,
-    write_rpy_xyz,
+    pose_angles,
+    write_pose_angles,
 )
+
+logger = logging.getLogger("kin")  # docs/logging.md "Logger names"
 
 
 # ==========================================================================
@@ -45,44 +50,51 @@ def calculate_forward_kinematics(robot, joint_position):
     return robot.fkine(joint_position)
 
 
-def get_tcp_pose_rpy(robot, joint_position, order='xyz'):
+def get_tcp_pose_rpy(robot, joint_position):
     """
-    Get TCP pose as [x, y, z, roll, pitch, yaw].
+    Get TCP pose as [x, y, z, rx, ry, rz].
     
     Args:
         robot: Robot object
         joint_position (np.array): Joint positions in radians
-        order (str): Rotation order for RPY (default: 'xyz')
     
     Returns:
-        np.array: 6-element array [x, y, z, rx, ry, rz] in meters and radians
+        np.array: 6-element array [x, y, z, rx, ry, rz] in meters and radians, R = Rx(rx) Ry(ry) Rz(rz)
+        (utility/kinematics_backend.py "The pose angles")
     """
     TT = calculate_forward_kinematics(robot, joint_position)
-    rpy_angles = TT.rpy(order=order)  # Returns [roll, pitch, yaw] in radians
+    rpy_angles = pose_angles(TT.A)
     translation_xyz = TT.t  # Returns [x, y, z] translation
     
     return np.concatenate((translation_xyz, rpy_angles))
 
 
-def get_tcp_pose_matrix(robot, joint_position):
-    """
-    Get TCP pose as flattened 4x4 transformation matrix.
-    
-    Args:
-        robot: Robot object
-        joint_position (np.array): Joint positions in radians
-    
-    Returns:
-        np.array: 16-element flattened 4x4 matrix
-    """
-    TT = calculate_forward_kinematics(robot, joint_position)
-    pose_matrix_4x4 = TT.A  # Convert to numpy format
-    return pose_matrix_4x4.flatten()
-
-
 # ==========================================================================
 # Inverse Kinematics
 # ==========================================================================
+
+def ik_lm(robot, target, **kwargs):
+    """The toolbox's Levenberg-Marquardt IK through the robot's IK chain, built once per robot object (2026-11-15).
+    Returns (q, success).
+
+    The chain (robot.ets()) is what robot.ik_LM solves on; roboticstoolbox 1.5 rebuilds it at every robot.ik_LM call
+    (~0.5 ms on a PC, the solve itself ~5 us), our earlier fork kept it. It changes only with the robot's geometry:
+    a gripper change builds a new robot object (utility/robot_factory.create_robot) with its own chain; nothing in
+    the runtime sets robot.tool / base or edits links' kinematics on a live robot (if you ever do:
+    `del robot._rcb_ik_chain`). One robot object is used by one thread.
+
+    Both result shapes are read: 1.5's IKSolution (.q, .success) and the fork's tuple (q, success, ...) — whose
+    success is an int 0 / 1, which calculate_inverse_kinematics missed (a failed solve came back as an answer, up to
+    65 cm off: TODO/reference/rtb_baseline_fork_2026-11-15.json)."""
+    chain = getattr(robot, "_rcb_ik_chain", None)
+    if chain is None:
+        chain = robot.ets()
+        robot._rcb_ik_chain = chain
+    sol = chain.ik_LM(target, **kwargs)
+    if hasattr(sol, "success"):
+        return sol.q, bool(sol.success)
+    return sol[0], bool(sol[1])
+
 
 def calculate_inverse_kinematics(robot, target_pose, q0=None, method='chan',
                                  ilimit=25, slimit=25, k=0.1, tol=1e-4):
@@ -103,26 +115,10 @@ def calculate_inverse_kinematics(robot, target_pose, q0=None, method='chan',
         np.array: Joint positions solution, or None if failed
     """
     try:
-        solution = robot.ik_LM(
-            target_pose,
-            q0=q0,
-            ilimit=ilimit,
-            slimit=slimit,
-            k=k,
-            method=method,
-            tol=tol
-        )
-        if hasattr(solution, 'success') and not bool(solution.success):
-            return None
-        if hasattr(solution, 'q'):
-            return solution.q
-        if isinstance(solution, (tuple, list)) and solution:
-            if len(solution) > 1 and isinstance(solution[1], (bool, np.bool_)) and not bool(solution[1]):
-                return None
-            return solution[0]
-        return solution
+        q, success = ik_lm(robot, target_pose, q0=q0, ilimit=ilimit, slimit=slimit, k=k, method=method, tol=tol)
+        return q if success else None
     except Exception as e:
-        print(f"[Kinematics][WARNING] IK failed: {e}")
+        logger.warning(f"IK failed: {e}")   # was a print: a real warning hidden in stdout (2026-10-15)
         return None
 
 
@@ -152,47 +148,9 @@ def calculate_jacobian(robot, joint_position, T=None):
     return robot.jacob0(q=joint_position, T=T)
 
 
-def calculate_analytical_jacobian(robot, joint_position, representation='rpy/xyz', T=None):
-    """
-    Calculate analytical Jacobian matrix.
-    
-    Args:
-        robot: Robot object
-        joint_position (np.array): Joint positions in radians
-        representation (str): Representation type (default: 'rpy/xyz')
-                             Options: 'rpy/xyz', 'rpy/zyx', 'eul', 'exp'
-        T (SE3): Transformation matrix (optional)
-    
-    Returns:
-        np.array: 6xN analytical Jacobian matrix
-    """
-    if T is None:
-        T = robot.fkine(joint_position)
-    
-    return robot.jacob0_analytical(q=joint_position, representation=representation, T=T)
-
-
 # ==========================================================================
 # TCP Velocity Calculations
 # ==========================================================================
-
-def calculate_tcp_velocity(robot, joint_position, joint_speed, T=None):
-    """
-    Calculate TCP velocity from joint velocities using Jacobian.
-    
-    Args:
-        robot: Robot object
-        joint_position (np.array): Joint positions in radians
-        joint_speed (np.array): Joint speeds in rad/s
-        T (SE3): Transformation matrix (optional)
-    
-    Returns:
-        np.array: 6x1 TCP velocity [vx, vy, vz, wx, wy, wz]
-                 Linear velocities in m/s, angular in rad/s
-    """
-    J = calculate_jacobian(robot, joint_position, T)
-    return J @ joint_speed
-
 
 # ==========================================================================
 # Manipulability
@@ -215,21 +173,6 @@ def calculate_manipulability_yoshikawa(robot, joint_position, J=None):
     
     w = np.sqrt(np.linalg.det(J @ J.T))
     return w
-
-
-def calculate_manipulability(robot, joint_position, J=None):
-    """
-    Calculate manipulability using robot's built-in method.
-    
-    Args:
-        robot: Robot object
-        joint_position (np.array): Joint positions
-        J (np.array): Jacobian matrix (optional)
-    
-    Returns:
-        float: Manipulability measure
-    """
-    return robot.manipulability(q=joint_position, J=J)
 
 
 def calculate_condition_number(J):
@@ -285,13 +228,15 @@ def calculate_all_kinematics(
         T = SE3(pose_4x4, check=False) if return_transform else None
         tcp_pose = np.empty(6, dtype=np.float64)
         tcp_pose[:3] = pose_4x4[:3, 3]
-        write_rpy_xyz(pose_4x4, tcp_pose, start=3)
+        write_pose_angles(pose_4x4, tcp_pose, start=3)
         tcp_pose_matrix = pose_4x4.reshape(16)
     else:
         # Forward kinematics - single fkine call, reused by the Jacobian.
         T_full = robot.fkine(joint_position)
         T = T_full if return_transform else None
-        tcp_pose = np.concatenate((T_full.t, T_full.rpy(order="xyz")))
+        tcp_pose = np.empty(6, dtype=np.float64)
+        tcp_pose[:3] = T_full.t
+        write_pose_angles(T_full.A, tcp_pose, start=3)
         tcp_pose_matrix = T_full.A.flatten()
         J = robot.jacob0(q=joint_position, T=T_full)
 

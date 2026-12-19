@@ -9,11 +9,16 @@
                   SKAR   ->  robots/SKAR.xml
          ==================================================================== -->
     <active_robot>PAR6</active_robot>
-    <!-- BENCH RIG (2026-08-03): temporarily SSG48 because the test stack's node 6 is a
-         Spectral BLDC board, and SSG48.xml is the gripper that declares
-         driver_type=spectral-bldc. RESTORE TO MSG_small_motor_150mm_rail BEFORE USING THE
-         REAL ARM — this also selects gripper kt/stroke/homing offsets, not just driver type. -->
     <active_gripper>MSG_small_motor_150mm_rail</active_gripper> <!--  MSG_small_motor_150mm_rail Name of the active gripper. Must match a filename in the grippers/ folder (e.g. SSG48 -> grippers/SSG48.xml) -->
+
+    <!-- ====================================================================
+         Safety zones: which CELL the robot stands in. A file name in config/cells/
+         without .xml (example -> config/cells/example.xml). EMPTY = no zones, and
+         the only position limits are the joint limits. Zones are in the robot base
+         frame, metres (what get_pose() reports). See docs/safety_zones.md.
+         After editing the cell file, `reload_zones` applies it without a restart.
+         ==================================================================== -->
+    <active_cell></active_cell>
 
     <!-- ====================================================================
          Kt source selection
@@ -22,6 +27,75 @@
          xml  : always use the Kt values from the robot XML, skip CAN fetch.
          ==================================================================== -->
     <kt_source>auto</kt_source>
+    <!-- With kt_source auto: a drive's Kt further than this fraction from the robot XML's is not used — the XML value
+         stays and a warning names the joint (2026-11-15). Kt scales every torque the runtime sends and estimates; a
+         reflash or recalibration can change what a drive reports. 0.05 .. 1.0. -->
+    <kt_tolerance>0.3</kt_tolerance>
+
+    <!-- Real-time scheduling is REQUIRED (1): RTI refuses to start when SCHED_FIFO 99 on its core is not
+         available, instead of logging "DEGRADED" and running a 4 ms control loop without guarantees
+         (2026-10-03, as industrial real-time interfaces do). 0 = run anyway (development box). -->
+    <realtime_required>1</realtime_required>
+
+    <!-- The CAN tick order RTI starts in (2026-10-12, TODO/can_tx_timing_plan.md §9-9.11). 1 = read first, send early
+         ("option B"): each tick RTI reads the joints' CAN replies first, computes the commands from them and sends them
+         at once (the rest of the tick's work after the send) — half the loop delay of the old order (3.8 vs 7.8 ms from
+         a joint's reply to the command computed from it), measured with no more late replies and the same tracking.
+         0 = the old order (the read after dispatch). Homing always uses the old order. robot.set_can_read_first()
+         switches it at runtime; RTI.log says which order it started in. -->
+    <can_read_first>1</can_read_first>
+
+    <!-- RTI's state and telemetry packets at every start (2026-11-26). One packet a tick, the active recipe's values, to
+         the PC paired in RTI / SOFT_RTI mode, to the destination below over UDP, and to a recorder connected over TCP
+         (port 30004). format: binary = a map of the tags, then every value exact (the default since 2026-11-26: measured
+         on the arm, the text of the record recipe cost RTI ~0.48 ms more a tick); text = "tag:v,v,..." (each value
+         rounded to the recipe's decimals; for a program that reads the text itself). robotclient reads both.
+         destination: where the UDP copy goes (port 30003). 127.0.0.1 = the robot itself (the default since 2026-12-03:
+         nothing goes onto the network; a program on the robot reads it there, a PC reads the recorder link or asks for
+         the packets with robot.set_telemetry_destination()). One PC's IPv4 address = that PC only. broadcast
+         (255.255.255.255) = every device on the network, one packet a tick (250 a second): a Wi-Fi router repeats each
+         one at its slowest rate, which took a 2.4 GHz network down (2026-12-03) — only for a wired network with no
+         Wi-Fi on it; RTI.log warns. Missing or unreadable -> 127.0.0.1. robot.set_telemetry_format() and
+         robot.set_telemetry_destination() change them while RTI runs. -->
+    <telemetry format="binary" destination="127.0.0.1"/>
+
+    <!-- Every drive's CAN watchdog, in ms (2026-10-13; was 5000 per drive in the robot / gripper XMLs, a bring-up value
+         that is no longer read). A drive that gets no command or poll from RTI for this long goes idle (the joints
+         brake and sink slowly, the gripper coasts), so no drive can keep running RTI's last speed or torque once RTI
+         is gone (a crash, a hang, a pulled cable). RTI sends every drive a command every tick (4 ms); its longest
+         normal silence is the tick-50/150/300 configuration bursts (~35-40 ms). 100 ms = 25 ticks, where industrial
+         real-time interfaces and fieldbus defaults land (20-100 ms). 80-1000; anything else -> 100 with a warning
+         (0 would switch the watchdog off). An RTI stop or restart leaves the arm unheld ~0.1 s after RTI stops (it
+         was 5 s): support or park the arm first. -->
+    <drive_watchdog_ms>100</drive_watchdog_ms>
+
+    <!-- How long homing waits for the answer to its question — a joint that homed off where this arm's joint always
+         homes (review D7, 2026-11-20): unanswered this long, the homing ends not homed, as a Stop does (the arm holds
+         meanwhile). Seconds; 0 = wait for ever. A script that exited after home() left the arm homing until someone
+         pressed Stop. -->
+    <homing_question_timeout_s>600</homing_question_timeout_s>
+
+    <!-- The kind of stop a program's stop() / pause() and enter_idle_mode() brake with when they do not name one
+         (2026-12-11, TODO/smooth_stop_plan.md): "smooth" (the normal stop: a gentle ramp, on a PAR6 a quarter of the joints' move jerk) or
+         "quick" (the shortest distance under control: the same braking with a ~30 ms ramp), or since 2026-12-12 a
+         percent between them, 0 = smooth .. 100 = quick (e.g. 50: the braking's build-up time and the braking halfway
+         between the two). How each joint brakes in each kind: the robot XML's <stop_limits>. Missing or anything else
+         -> smooth (with a warning). A program can still ask for any kind per call: stop(kind="quick"), stop(kind=50). -->
+    <stop_kind>smooth</stop_kind>
+
+    <!-- The time zone the dashboard and the tools SHOW times in (2026-10-09, user: "it is annoying that this shows UTC
+         while I am in Europe/Zagreb"). An IANA name (Europe/Zagreb, America/New_York, UTC) or "system" = the Pi's own
+         zone. Display only: logs keep their UTC timestamps (unambiguous, safe across the summer-time change). Set it in
+         the dashboard (System Info tab, "Time" card); the zone database is on the Pi, so no internet is needed. -->
+    <display_timezone>Europe/Zagreb</display_timezone>
+
+    <!-- The control-box PCB fitted. The board does not report its version over UART (yet — see
+         TODO/control_box_firmware_wishlist.md), so it is declared here and hardware/control_box.py says what each
+         version can do. v1: E-stop channel 2 is unusable (layout fault) — the software E-stop reads channel 1 only.
+         v2 (planned): both channels read and cross-checked. Wrong value = wrong E-stop policy: keep it right. -->
+    <control_box>
+        <pcb_version>1</pcb_version>
+    </control_box>
 
     <!-- ====================================================================
          JOG defaults — initial slider/toggle values for the GUI and for the
@@ -51,7 +125,11 @@
              40 ms is 10 ticks at 250 Hz, chosen because 20 ms would be only 5 ticks
              and a single non-RT scheduling hiccup on the controlling PC would then be
              indistinguishable from a dead link.
-             Also acts as a MINIMUM COMMAND RATE: 1/0.040 = 25 Hz. -->
+             Also acts as a MINIMUM COMMAND RATE: 1/0.040 = 25 Hz.
+             Hard RTI's watchdog, set at every entry into RTI mode; at most 0.040 (a larger value is
+             logged and 0.040 used: a stale velocity / torque command keeps driving for the whole
+             window). A PC can tighten it further, never widen it. SOFT_RTI sizes its own from the
+             PC's rate. -->
         <command_timeout_s>0.040</command_timeout_s>
         <!-- Hold position this long after any stop, clean or error. -->
         <stopping_hold_s>0.5</stopping_hold_s>
@@ -91,4 +169,253 @@
              `set_mode:FLASHING:FORCE`. -->
         <flash_park_max_gravity_nm>1.0</flash_park_max_gravity_nm>
     </maintenance_defaults>
+
+    <!-- ====================================================================
+         Haptic walls: in IDLE gravity-comp FREEDRIVE you FEEL limits instead of
+         crossing them (utility/haptic_walls.py, docs/safety_zones.md):
+           * every zone of <active_cell> with haptic="1" (the default) pushes back
+             like a spring-damper as you drag the TCP / a tool sphere into it;
+           * every JOINT gets the same wall in joint space, scaled by its inertia:
+             at its SOFT limit, J6 (no endstop) at its HARD limit (the cable
+             wind-up boundary). Per joint: <freedrive_wall> in the robot XML,
+             tuned live in the dashboard's Walls tab (docs/safety_zones.md 2b).
+         It cannot make a limit impassable: push harder and you go through. Past
+         <breakthrough> (zones) / a joint's breakthrough the reaction is a warning
+         by default (zone attribute freedrive="stop" / the joint's freedrive="stop").
+
+         STABILITY LIMITS THE STIFFNESS. At 250 Hz a stiff wall on a light arm
+         vibrates: along J5's direction of travel the arm weighs ~0.13 kg at the
+         TCP, and the first default (1000 N/m) buzzed on the arm. Settings are
+         checked against a simulated table (config/xml_parser/zones.py HAPTIC_STABLE);
+         outside it they fall back to these defaults with a warning. Stable for
+         stiffness 200 / 300 / 500 N/m with a 4 ms filter: damping 2-18 / 3-18 /
+         5-14 N.s/m. Tune it by feel: api_tests/51_haptic_wall.py, tune option.
+         reload_zones applies changes without a restart.
+         ==================================================================== -->
+    <!-- Friction compensation in FREEDRIVE (utility/friction_comp.py, TODO/friction_compensation_plan.md) — PARKED
+         2026-10-02 (no real effect felt): no dashboard button; the switch (set_friction_comp) starts OFF at every RTI
+         start. A push in the direction each joint is already moving: fraction x (its measured SLIDING friction - its
+         gravity-model error while sliding) — robot XML <friction_sliding_nm> / <gravity_error_nm>, from
+         api_tests/54. Zero at rest (never breaks a joint loose), full beyond band_dps, fading out between
+         fade_start_dps and fade_end_dps. -->
+    <!-- Inertia M(q)·q̈ and Coriolis C(q, q̇)·q̇ feedforward on the COMMANDED motion (2026-10-10,
+         utility/mode_dispatch._add_dynamics_ff; TODO/dynamics_feedforward_plan.md): the state both switches START in at
+         every RTI start (the dashboard's Inertia / Coriolis buttons, set_inertia_comp / set_coriolis_comp switch them at
+         runtime). Measured on the arm: inertia cuts J1's path error 59 % at full speed; Coriolis is harmless but not
+         measurable at normal speeds. 1 = on, 0 = off; missing = on. -->
+    <dynamics_feedforward>
+        <inertia>1</inertia>
+        <coriolis>1</coriolis>
+        <!-- Friction feedforward (2026-10-17, utility/friction_model.py): the robot XML's measured friction model
+             (<friction_coulomb_nm> / <friction_viscous_nm_s> / <friction_load_per_nm>, api_tests/77) on the COMMANDED
+             speed, in EXEC / JOG / RTI-SOFT_RTI position and velocity commands — no feedback, so it cannot run away;
+             the drive's own loop corrects whatever is left. It follows the control law (2026-12-16): PD control (jogs
+             set to "pd") ALWAYS has it, there it cuts the lag 4-10 x. <friction> is its start state in PID control: OFF,
+             api_tests/66 measured no gain there; robot.set_friction_ff() switches that at runtime.
+             friction_fraction: the share of the model it gives back, in both, 0-1. -->
+        <friction>0</friction>
+        <friction_fraction>1.0</friction_fraction>
+    </dynamics_feedforward>
+    <friction_comp>
+        <fraction>0.5</fraction>
+        <sliding_ratio>0.7</sliding_ratio>   <!-- a joint with no measured sliding friction: sliding = this x its
+                                                  breakaway (1.0 trusts the breakaway: J5 could then glide, simulated ~28 deg/s) -->
+        <model_share>0.7</model_share>       <!-- the share of the robot XML's friction model (the TYPICAL friction,
+                                                  api_tests/77) freedrive relies on: measured friction went down to 0.69x
+                                                  it (J4 at 0 deg, 2026-10-17); a joint released while moving still stops
+                                                  where its friction is at least this x the model, at its worst gravity
+                                                  error. c = fraction x max(0, this x friction - gravity error) -->
+        <band_dps>2</band_dps>
+        <fade_start_dps>20</fade_start_dps>
+        <fade_end_dps>40</fade_end_dps>
+    </friction_comp>
+
+    <haptic_walls>
+        <enabled>1</enabled>
+        <stiffness>200</stiffness>             <!-- N/m: 0.2 N per mm past the wall -->
+        <damping>6</damping>                   <!-- N.s/m, both ways inside the wall; never pulls -->
+        <max_force>15</max_force>              <!-- N per robot sphere in contact -->
+        <breakthrough>0.03</breakthrough>      <!-- m past the zone's surface = pushed through -->
+        <velocity_tau>0.004</velocity_tau>     <!-- s, the wall's own filter on the RAW speed (0-8 ms): the zone walls', and every joint wall's unless its <freedrive_wall filter_ms> says otherwise -->
+        <zone_mass_scaled>1</zone_mass_scaled> <!-- 1: a zone wall's stiffness/damping above are for 0.1 kg (7.1 Hz, damping ratio 0.67) and are applied x the contact point's effective mass along the push / 0.1 kg — the same feel-dynamics in every direction and pose, up to ~10x stiffer where the arm is heavy (docs/safety_zones.md §2a). 0: the fixed N/m everywhere -->
+        <joint_walls>1</joint_walls>           <!-- every joint: a wall at its soft limit (J6: hard) -->
+        <joint_max_torque>20</joint_max_torque>         <!-- Nm: the CEILING for a joint wall's max torque setting (auto stays at most 5 Nm) -->
+        <joint_breakthrough>15</joint_breakthrough>     <!-- deg: auto breakthrough, at most (a soft wall: the margin to the hard limit) -->
+    </haptic_walls>
+
+    <safety_monitor>
+        <!-- utility/safety_monitor.py — the independent check on what the arm ACTUALLY does, every
+             tick, in every mode (not homing / flashing / booting / safety-stop, and only once homed).
+             A trip latches an error: the robot disables and holds, and needs Clear Errors.
+             Robot-independent POLICY lives here; the robot-specific numbers (tolerance, per-joint
+             tracking limits, TCP limit) live in the robot XML. Not a safety-rated function: the
+             physical E-stop is. See TODO/safety_stack_research.md. -->
+        <enabled>1</enabled>
+        <!-- OUT_OF_RANGE: measured position past a soft limit + tolerance. Trips when a joint
+             CROSSES out, never for already being out (an arm resting just outside must still start).
+             Only in ACTIVE modes (JOG/EXEC/RTI): in IDLE (freedrive) and ACTIVE_ERROR the robot commands
+             no motion, so a soft limit is only a live SOFT_LIMIT_WARNING there; J6 (no endstop) still
+             stops at its hard limit (HARD_LIMIT, the cable wind-up boundary). -->
+        <joint_limit>1</joint_limit>
+        <!-- BEYOND_ENDSTOP: measured position past a hard limit + the robot XML's endstop_tolerance_deg
+             (10 deg on PAR6), endstop joints only. Impossible unless the position reference is wrong, so
+             homing is invalidated. -->
+        <endstop>1</endstop>
+        <!-- How long a position must stay out before it counts: one impossible sample must not trip.
+             0.012 s = 3 ticks on PAR6. -->
+        <position_sustain_s>0.012</position_sustain_s>
+        <!-- The three speed-dependent checks below take a MODE: off | warn | stop (0/1 = off/stop).
+             warn = a live warning, and RTI.log gets the excursion's peak when it clears; never a stop.
+             Switch a check to stop once normal use shows no false warnings (2026-10-01).
+             OVERSPEED on the FILTERED speed (never raw: J6's raw speed reads 1.2x its ceiling in
+             normal motion) against the robot XML's <joint_velocity_limit> x margin.
+             2026-12-01 (TODO/gains_tuning_plan.md T0 decision 2, before the voltage limits go up — in PD and
+             current mode the drive has no speed cap of its own): <overspeed> = where the ROBOT drives the arm
+             (EXEC, JOG, RTI, SOFT_RTI): stop; <overspeed_freedrive> = IDLE (freedrive / velocity hold) and
+             ACTIVE_ERROR: warn — 453 of the 457 warnings 2026-11-14..12-01 were joints moved fast BY HAND in
+             freedrive, none in a commanded mode. Missing <overspeed_freedrive> = <overspeed>'s value. -->
+        <overspeed>stop</overspeed>
+        <overspeed_freedrive>warn</overspeed_freedrive>
+        <overspeed_margin>1.2</overspeed_margin>
+        <overspeed_sustain_s>0.020</overspeed_sustain_s>
+        <!-- TRACKING: |commanded - measured| above the robot XML's per-joint <tracking_limit_deg>, in
+             EXEC. Catches a bump, collision or stall. J1-J3 limits are provisional (5 deg) until measured. -->
+        <tracking>warn</tracking>
+        <tracking_sustain_s>0.040</tracking_sustain_s>
+        <!-- TCP_OVERSPEED: filtered TCP speed above <safety><max_tcp_velocity> x margin. Also needs
+             that limit to be non-zero (it ships 0, and the same number turns on RTI's TCP speed cap). -->
+        <tcp_speed>off</tcp_speed>
+        <tcp_speed_margin>1.1</tcp_speed_margin>
+        <tcp_speed_sustain_s>0.020</tcp_speed_sustain_s>
+        <!-- COMMAND_JUMP (2026-10-27): what the robot COMMANDS, not what the arm does — in EXEC / JOG / RTI /
+             SOFT_RTI each tick the commanded speed, the speed its position step implies, its acceleration and the
+             commanded position, against the robot XML's <joint_velocity_limit> / <joint_acceleration_limit> x margin
+             and the soft limits + tolerance. Every mode plans within those, so a command beyond them is a bug of
+             ours (a jump). Homing is not checked. Shipped warn: switch to stop once normal use shows no warnings. -->
+        <command_check>warn</command_check>
+        <command_check_margin>1.2</command_check_margin>
+        <!-- ZONE_VIOLATION / ZONE_WARNING: the measured TCP and tool spheres against the zones of
+             <active_cell> (none = nothing to check). Trips past the zone's surface + this tolerance
+             (metres; the zone's margin is for the planner's prevention, not counted here).
+             Edge-triggered like OUT_OF_RANGE, but it trips AGAIN if the robot is driven deeper
+             in by more than the tolerance (JOG does not stop at zone walls yet). -->
+        <zones>1</zones>
+        <zone_tolerance>0.005</zone_tolerance>
+        <!-- HOLD_OSCILLATION_WARNING (2026-10-06): a joint commanded to stand still whose motor current keeps
+             swinging fast — the drive fighting itself, the whine of too-high PID gains (J3: ~230 mA of ripple
+             buzzing, <= 25 mA quiet, api_tests/59_hold_noise.py). off | warn (warn-only, never a stop). The
+             current's part above hold_oscillation_hz, averaged over 0.1 s, above the robot XML's per-joint
+             <hold_oscillation_ma> for hold_oscillation_sustain_s, while the joint is commanded slower than
+             hold_still_dps. The sustain must outlast the kick a hold gives as it engages (0.25-0.5 s) — and a buzz
+             that dies out by itself: one did after ~0.8 s (2026-10-06), so 1.5 s, not 1.0 (user). -->
+        <hold_oscillation>warn</hold_oscillation>
+        <hold_oscillation_hz>25</hold_oscillation_hz>
+        <hold_oscillation_sustain_s>1.5</hold_oscillation_sustain_s>
+        <hold_still_dps>0.5</hold_still_dps>
+        <!-- JOINT_SWING (2026-12-08): a joint commanded to stand still that swings without end — its motor pushes at 80 %
+             or more of its current limit one way, the other way and back, each push within 2 s of the last. A Stop
+             harder than the joint can brake, or a hard knock, can start it; it does not end by itself (J1 with 0.5 kg).
+             off | warn | stop. stop: the error's hold (every joint at speed 0) ends the swing. EXEC, JOG, RTI, SOFT_RTI. -->
+        <joint_swing>stop</joint_swing>
+        <!-- CONTACT_WARNING / COLLISION (2026-10-16): the external joint torque the momentum observer estimates, minus a
+             baseline taken AT REST before each move, against the robot XML's per-joint <contact_torque_nm> (a live
+             warning) and <collision_torque_nm> (this mode: off | warn | stop — stop = the normal safety stop: a latched
+             error, the robot holds, Clear Errors to go on). Only in EXEC, JOG, RTI and SOFT_RTI, while a joint is
+             commanded faster than hold_still_dps and collision_settle_s after; never in freedrive or homing.
+             warn until normal use shows no false warnings (user, 2026-10-16). A PC program that pushes on purpose
+             switches it: robot.set_collision_detection("off" | "warn" | "stop"), until RTI restarts. -->
+        <collision>warn</collision>
+        <collision_sustain_s>0.012</collision_sustain_s>
+        <collision_settle_s>0.5</collision_settle_s>
+    </safety_monitor>
+
+    <self_collision>
+        <!-- Self-collision checking (TODO/self_collision_plan.md, docs/self_collision.md, 2026-10-06). The arm's convex
+             pieces are in robots/<robot>_collision.json, the gripper's in grippers/<gripper>_collision.json (fitted from
+             the meshes by tools/self_collision_capsules.py, proven never optimistic). Two margins, model distances:
+             planner_margin_mm — a planned move whose path brings two links closer than this is REFUSED before it starts
+               (SELF_COLLISION, like JOINT_LIMIT); the larger one: it keeps real distance for the tracking error and for
+               what the CAD lacks (cables, connectors);
+             monitor_margin_mm — the MEASURED pose closer than this -> the SELF_COLLISION error (stop); the smaller one,
+               "about to touch". Must be <= the planner's.
+             jog_margin_mm (2026-10-07, user: jogs stopped too soon at 15 mm) — a jog is blocked when the pose it would
+               STOP at (its stopping distance x the look-ahead) is closer than this; between the two others: above the
+               monitor's (the parser adds 3 mm if not — a jog must rest before the trip line), at most the planner's. With
+               15 / 8 / 5 a 20 % jog rested ~10-14 mm from real contact (15 mm: 12-20). Per pair it is clamped between
+               that pair's own monitor and planner margins.
+             Per-pair overrides (links that are close by design) live in the robot / gripper XML.
+             The check runs in the collision worker process (self_collision_worker.py, another core) at worker_hz:
+             100 Hz costs 3 mm of margin per cycle at jog speed, 14 mm with every joint at its ceiling. -->
+        <enabled>1</enabled>
+        <!-- 2026-10-07 (user, "5 mm for now and see how it goes"): planner 5 / jog 5 / monitor 2 mm — planned moves and
+             jogs come to 5 mm, the stop sits 3 mm below so legal motion never trips it. Was 15 / 8 / 5 (the parser's
+             fallback when this block is missing). Pairs close by design keep their own numbers (robot / gripper XML). -->
+        <planner_margin_mm>5</planner_margin_mm>
+        <monitor_margin_mm>2</monitor_margin_mm>
+        <jog_margin_mm>5</jog_margin_mm>
+        <worker_hz>100</worker_hz>
+        <reaction>stop</reaction>
+        <!-- 2026-10-07 (S3f): the gripper's jaws for the worker (the jog and the stop; the planner always uses swept).
+             swept    — each jaw over its whole stroke (MSG 52.5 mm, SSG48 23.5 mm): right for any opening.
+             measured — where the gripper says they are, fresh CAN data and: firmware mode, calibrated (its 0-255 position
+                        is linear between the two endstops it found when it calibrated: 0 open, 255 closed — read from the
+                        STEPFOC / Spectral firmware), or motor mode, homed toward its open end (<homing_direction> 0) with the
+                        robot HOMED (the opening in metres from that endstop); anything else -> swept. Widened by jaw_band_mm along the travel
+                        (calibration vs CAD, the jaws moving up to ~190 mm/s during one cycle).
+             2026-10-08: MEASURED — the user compared the dashboard's CAD jaw view (Gripper tab) with the real gripper at
+             several openings: they match. Swept was the default until then (a closed gripper rested 28-31 mm early). -->
+        <jaws>measured</jaws>
+        <!-- 2026-10-08 (user): 1 mm — 3 mm put jog stops 7.7 / 9.4 mm from the CAD (closed / open jaws) where the jog margin
+             is 5; 1 mm: ~6.2 / 7.4 mm (replayed through the worker's own scan). The mapping was checked on the arm; the
+             jaws moving during a cycle (<= ~2 mm at top speed) stay inside the 3 mm between the jog's rest and the stop line. -->
+        <jaw_band_mm>1</jaw_band_mm>
+        <!-- 2026-10-07 (S3g): the dashboard's readout names the pair nearest its own jog margin when it is within this
+             many mm above it (computed every 20th worker cycle, 5 Hz) -->
+        <readout_mm>30</readout_mm>
+    </self_collision>
+    <!-- 2026-10-16: the recorder (recorder.py) — incident dumps and captures from RTI's shared-memory trace.
+         Incidents: before_s / after_s: seconds kept before / after a fault (1-30 / 0.5-10); incident_keep: files kept
+         (1-50, the oldest deleted first); min_interval_s: at most one incident file per this many seconds (1-600).
+         Captures: capture_before_s: seconds kept before the request (0-30); capture_keep: files kept (1-20).
+         Applied within ~1 s of a change; the dashboard's Recordings tab edits it (utility/recorder_settings.py). -->
+    <recorder before_s="5" after_s="2" incident_keep="20" min_interval_s="10" capture_before_s="5" capture_keep="10"/>
+    <!-- Sound through the motors (2026-11-17, user: "all of them, each can be switched on and off"; utility/sound.py).
+         A drive plays only while it holds: enabled or disabled, not with the motors off. boot / homing_done / error /
+         identify / programs: 1 on, 0 off (boot: when the robot is ready, ~13 s after it starts; homing done: a rising
+         chime; error: a low double tone when an error latches; identify: identify_arm() and the dashboard's button;
+         programs: beep() / play_tune()). axis: the robot's own sounds' axis — q = louder, the tone is a torque at its
+         pitch (they play at rest); d = no torque, quieter. Programs' tones always play on d (they can sound during a
+         move, where the contact checks read the current). current_ma: the loudness (10-1000). node: the drive that
+         plays (0 = J1; 1 = J2, the loudest on PAR6). limit_mv: the sound's voltage at most (the drive's parameter 81,
+         500-6000). boot_tune / homing_done_tune / error_tune / identify_tune: the tune each plays, one of power_up,
+         rise, low_double, fanfare, sweep_up, sweep_down, ding_dong, double_beep, chirp, fall, minor, alarm,
+         triple_low, heartbeat, arpeggio (utility/sound.py TUNES; the Sound card plays each). The dashboard's Sound card
+         changes these values here. -->
+    <sound>
+        <boot>0</boot>
+        <homing_done>1</homing_done>
+        <error>1</error>
+        <identify>1</identify>
+        <programs>1</programs>
+        <axis>q</axis>
+        <current_ma>290</current_ma>
+        <node>1</node>
+        <limit_mv>3600</limit_mv>
+        <boot_tune>arpeggio</boot_tune>
+        <homing_done_tune>rise</homing_done_tune>
+        <error_tune>low_double</error_tune>
+        <identify_tune>fanfare</identify_tune>
+    </sound>
+    <!-- The camera server (camera_server.py, 2026-11-24, TODO/camera_plan.md): the gripper's USB camera relayed over
+         the network (one HTTP port, 30050: /frames with RTI's tick for programs, /stream, /preview, /snapshot.jpg), never
+         re-encoded. The dashboard's Camera tab writes this element; the server reads it within ~1 s
+         (utility/camera_settings.py documents every attribute):
+           enabled      1 = stream whenever a camera is found, 0 = leave it closed
+           device       auto = the camera the active gripper's XML declares (its camera element with a usb_id — the MSG does);
+                        usb:vvvv:pppp = the first camera with that USB id; or a /dev path
+           width, height, fps   the MJPEG mode asked for (the camera takes the nearest it has)
+           preview_fps  the dashboard preview's rate (the raw stream always carries every frame)
+           controls     the camera's own controls, key=value;key=value (keys as the Camera tab lists them), applied
+                        at every open; the default turns the dynamic frame rate off (16.6 fps in the dark) -->
+    <camera enabled="1" device="auto" width="1280" height="720" fps="30" preview_fps="15" controls="exposure_dynamic_framerate=0;white_balance_temperature=4240"/>
 </system>

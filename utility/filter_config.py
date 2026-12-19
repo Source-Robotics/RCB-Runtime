@@ -23,13 +23,16 @@ raises on a bad kind / missing tau / even window etc. — so a broken config fai
 load, never silently at runtime.
 """
 
+from __future__ import annotations
+
 import logging
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from config.schema_versions import check_schema
 from utility.signal_filters import FILTER_KINDS, create_filter_bank
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("filters")  # docs/logging.md "Logger names"
 
 # Signals grouped by channel count: per-joint (joint_num), the 6-DOF Cartesian signals, and
 # the single-channel gripper.
@@ -48,7 +51,7 @@ def _channels(signal, joint_num):
     return joint_num
 
 
-def default_filter_config():
+def default_filter_config() -> dict:
     """The starting recommendation, used when no filter XML is present.
 
     Grounded in the 2026-07-17 rest-noise measurement + the poles==differentiations rule:
@@ -113,7 +116,7 @@ def _parse_signal(el, channels):
     return specs
 
 
-def parse_filter_config(source, joint_num):
+def parse_filter_config(source: str | Path | ET.Element, joint_num: int) -> dict:
     """Parse a <filters> config into {signal: [spec per channel]}.
 
     `source` may be a path (str/Path) or an already-parsed ElementTree Element. Any signal
@@ -126,6 +129,8 @@ def parse_filter_config(source, joint_num):
         root = source
     if root.tag != "filters":
         raise ValueError(f"filter config root must be <filters>, got <{root.tag}>")
+    # A newer format: a ValueError like any malformed file, so the callers keep / fall back to working filters.
+    check_schema(root, "filters", source if isinstance(source, (str, Path)) else "filters (parsed element)")
 
     defaults = default_filter_config()
     config = {}
@@ -139,7 +144,7 @@ def parse_filter_config(source, joint_num):
     return config
 
 
-def build_filter_banks(config, joint_num, dt):
+def build_filter_banks(config: dict, joint_num: int, dt: float) -> dict:
     """Turn a parsed config into ready-to-run banks: {signal: bank}. STARTUP/RELOAD only.
 
     Delegates every spec to create_filter_bank, so an invalid combination (median with an
@@ -152,7 +157,7 @@ def build_filter_banks(config, joint_num, dt):
     return banks
 
 
-def load_filter_banks(path, joint_num, dt):
+def load_filter_banks(path: str | Path, joint_num: int, dt: float) -> tuple[dict, str]:
     """Best-effort load: parse `path` if it exists and is valid, else fall back to defaults.
 
     Never raises — a missing or broken filter file must not stop the robot from booting; it
@@ -164,9 +169,9 @@ def load_filter_banks(path, joint_num, dt):
             banks = build_filter_banks(config, joint_num, dt)
             return banks, str(path)
         except (ET.ParseError, ValueError, OSError) as e:
-            logger.error(f"[filters] '{path}' invalid ({e}) — falling back to default filters")
+            logger.error(f"'{path}' invalid ({e}) — falling back to default filters")
     else:
-        logger.info("[filters] no filter config file — using default filters")
+        logger.info("no filter config file — using default filters")
     banks = build_filter_banks(
         {s: [dict(default_filter_config()[s])] * _channels(s, joint_num)
          for s in ALL_SIGNALS},

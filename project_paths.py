@@ -13,6 +13,7 @@ Usage:
     xml_path = ROBOTS_DIR / "PAR6.xml"
 """
 
+import os
 from pathlib import Path
 
 # Root of the RCB Control Runtime project
@@ -32,8 +33,31 @@ IMAGES_DIR       = PROJECT_ROOT / "images"
 TEMP_DATA_DIR    = PROJECT_ROOT / "temp_data"
 DUMMY_TESTS_DIR  = PROJECT_ROOT / "dummy_test_scripts"
 
+# ─── Simulated robot (utility/sim_mode.py, 2026-10-13) ───────────────────────
+# RCB_SIM=1: the runtime talks to the simulated drives, and everything it WRITES — logs, incident dumps, the homing
+# arm table, markers — goes under temp_data/sim/, so a simulated run never touches the real arm's records.
+SIMULATION = os.environ.get("RCB_SIM", "") == "1"
+if SIMULATION:
+    LOGS_DIR      = PROJECT_ROOT / "temp_data" / "sim" / "logs"
+    TEMP_DATA_DIR = PROJECT_ROOT / "temp_data" / "sim" / "data"
+    os.makedirs(LOGS_DIR, exist_ok=True)
+    os.makedirs(TEMP_DATA_DIR, exist_ok=True)
+
+# ─── Offline tests (tools/run_nets.py, 2026-10-13) ───────────────────────────
+# RCB_LOGS_DIR: the folder every log below goes to. The test runner sets it per test, so a test that runs the real
+# error pass or the planner cannot write its FAKE events (CAN_LOST, ESTOP, MOTION_ABORTED, ...) into the robot's own
+# logs/activity_rti.log next to real incidents — 16 tests did. Unset (the robot's processes): nothing changes.
+if os.environ.get("RCB_LOGS_DIR"):
+    LOGS_DIR = Path(os.environ["RCB_LOGS_DIR"])
+    os.makedirs(LOGS_DIR, exist_ok=True)
+
 # ─── Common files ────────────────────────────────────────────────────────────
 SYSTEM_XML     = CONFIG_DIR  / "system.xml"           # Top-level: selects active robot
+CELLS_DIR      = CONFIG_DIR  / "cells"                # Safety-zone cell files, chosen by <active_cell>
+# Source Robotics' PAR6 description package (URDFs + meshes) — the source of the self-collision geometry (user,
+# 2026-10-07: "use it for everything"); outside the repo. tools/self_collision_capsules.py and the dashboard's jaw view.
+PAR6_DESCRIPTION_DIR = PROJECT_ROOT.parent / "PAR6 Description" / "urdf" / "par6_description"
+FILTER_CONFIG_PATH = CONFIG_DIR / "filters.xml"       # Per-signal filter specs (utility/filter_config.py); hot-reloaded by reload_filters
 PAR6_XML       = ROBOTS_DIR / "PAR6.xml"             # Direct path kept for tools/tests
 DATA_RECIPE_DIR  = PROJECT_ROOT / "data_recipe"       # Directory of per-recipe *.xml files
 JOBLIB_DATA      = TEMP_DATA_DIR / "joblib_data.pkl"  # Cached trajectory data
@@ -55,13 +79,9 @@ MOTOR_DATA_LOG   = LOGS_DIR / "motor_data.log"
 CRITICAL_LOG     = LOGS_DIR / "critical_errors.log"   # Persistent critical error log
 ACTIVITY_RTI_LOG  = LOGS_DIR / "activity_rti.log"     # Unified activity log — RTI-owned entries
 ACTIVITY_EXEC_LOG = LOGS_DIR / "activity_exec.log"    # Unified activity log — EXEC-owned entries
+ACTIVITY_REC_LOG  = LOGS_DIR / "activity_rec.log"     # Unified activity log — the recorder's (captures; 2026-10-16)
 
 # ─── Font / assets ───────────────────────────────────────────────────────────
 OLED_FONT        = IMAGES_DIR / "Roboto-VariableFont_wdth,wght.ttf"
 OLED_UI_FONT     = IMAGES_DIR / "DejaVuSans.ttf"   # supervisor OLED menu UI font
 
-
-def ensure_dirs():
-    """Create any missing project directories (call at startup if needed)."""
-    for d in [LOGS_DIR, TEMP_DATA_DIR]:
-        d.mkdir(parents=True, exist_ok=True)

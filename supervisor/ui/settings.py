@@ -14,6 +14,7 @@ Description:
 """
 
 from supervisor import state
+from supervisor import data_sources as data
 
 SETTINGS = []   # list of item dicts, in display order
 
@@ -49,8 +50,17 @@ def action(label, run, confirm=False):
     })
 
 
+def switch(label, get, set_, value):
+    """An on/off item that is not one of state.settings: get() / set_(bool) do the work, value() is its text."""
+    SETTINGS.append({
+        "label": label, "type": "toggle", "get": get, "set": set_, "value": value,
+    })
+
+
 def value_str(item):
     """Right-hand text for an item in the list."""
+    if "value" in item:
+        return item["value"]()
     if item["type"] == "toggle":
         return "ON" if item["get"]() else "OFF"
     if item["type"] == "number":
@@ -61,12 +71,23 @@ def value_str(item):
 # ==========================================================================
 # The settings (edit this list to add/remove/reorder)
 # ==========================================================================
+# The box's own Wi-Fi network (2026-12-10): a phone or a laptop joins it and opens the dashboard; the Info page
+# "Wi-Fi" shows its name, password and address. Only on a box that has the system's helper (the card image).
+_HOTSPOT_TEXT = {"on": "ON", "off": "OFF", "starting": "...", "stopping": "...", "failed": "ERR"}
+if data.hotspot_available():
+    switch("Wi-Fi hotspot", lambda: data.hotspot().get("state") in ("on", "starting"), data.hotspot_set,
+           lambda: _HOTSPOT_TEXT.get(data.hotspot().get("state"), "..."))
+# The way back from a fixed Ethernet address set in the dashboard (2026-12-10), for when the box cannot be reached on
+# its network any more: automatic again (the router's address, else 169.254.x.x), at once and kept. Info > Network
+# shows which one is set.
+if data.ethernet_available():
+    action("Ethernet to auto", data.ethernet_auto, confirm=True)
 number("Contrast",   "contrast",   0,   255, step=16,  fmt="{:.0f}")
 number("Blink rate",  "blink_time", 0.1, 5.0, step=0.1, fmt="{:.1f}s")
-toggle("Simulate",    "simulate")
-action("Restart RTI", lambda: state.action_queue.put(("restart", "RTI")))
-action("Restart GUI", lambda: state.action_queue.put(("restart", "GUI")))
-action("Restart HL",  lambda: state.action_queue.put(("restart", "HIGH_LEVEL")))
+# confirmed since 2026-11-18 (review G2: one hold restarted RTI — the drives let go; it is refused while ENABLED)
+action("Restart RTI", lambda: state.action_queue.put(("restart", "RTI")), confirm=True)
+action("Restart GUI", lambda: state.action_queue.put(("restart", "GUI")), confirm=True)
+action("Restart HL",  lambda: state.action_queue.put(("restart", "HIGH_LEVEL")), confirm=True)
 # --- destructive: gated behind the CONFIRM screen ---
 action("Stop all",    lambda: state.action_queue.put(("stop_all",)),  confirm=True)
 action("Reboot Pi",   lambda: state.action_queue.put(("reboot",)),    confirm=True)

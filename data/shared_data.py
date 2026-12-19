@@ -12,28 +12,112 @@ Description:
     Supports runtime joint count change via shared_data.setup(joints=N)
 """
 
+import logging
 import numpy as np
 from multiprocessing import shared_memory, resource_tracker
 import json
 import argparse
+import os
+
+from utility import safety_publish as _safety_publish   # the Safety tab's layout (imports nothing of the runtime)
+
+# Test namespace (2026-10-02, TODO/refactor_plan.md Phase 0.2). Segment names are fixed, so any process that calls
+# setup() on the robot attaches to RTI's LIVE memory — including an offline test net, which then reads or WRITES
+# the running robot's state (test_kt_source.py wrote motor_Kt_source[:] = 9). With RCB_SHM_PREFIX set, every
+# segment name gets that prefix: a net creates its own private segments and cannot reach the robot's. tools/run_nets.py
+# sets it per net; dummy_test_scripts/_shm_sandbox.py sets it for a net run by hand. Unset (the robot's processes,
+# the dashboard, the api_tests) = the names are exactly what they always were.
+_SHM_PREFIX = os.environ.get("RCB_SHM_PREFIX", "")
+
+# This module logs, it does not print (2026-10-15): under the supervisor a print only reached logs/<NAME>.out.log
+# (~200 lines per process start, 29,046 in GUI.out.log) and the supervisor's went to the journal. The per-block
+# attach / create lines are DEBUG (off at the default INFO level); setup() logs ONE summary with the counts — a process
+# that CREATED blocks it should have attached (RTI not running) shows there. A process that sets up its shared memory
+# before its logging (RTI, the supervisor, the dashboard) loses the summary; a wrong-size block is a WARNING and
+# reaches stderr even then (Python's last-resort handler).
+logger = logging.getLogger("shm")  # docs/logging.md "Logger names"
+_blocks_attached = 0   # counted per setup(); the summary line reports them
+_blocks_created = 0
+# Review I3 (2026-11-20): the shared memory has a LAYOUT — every segment's name and size. RTI owns it (RTI.py sets
+# RCB_SHM_OWNER before this import; read once and removed, so nothing RTI starts inherits it): the owner may recreate
+# a segment of another size and publishes the layout's hash in "shm_layout"; every other process refuses a segment of
+# another size or a different hash, and tells the operator to restart the robot service. Before, any process
+# recreated a mismatched segment — after an update that changed a count, restarting only the executor + dashboard
+# left the executor reading an orphan of zeros for ever (one warning), with RTI writing the old one. Only the owner
+# resets the one-shot signals too (every importer zeroed them: a pending Clear Errors could be wiped).
+_OWNER = os.environ.pop("RCB_SHM_OWNER", "") == "1"
+_layout_entries: list = []      # (name, kind, size) of every segment setup() made, for the layout hash
+_in_setup = False
+_reconfiguring = False          # setup(joints=N) of THIS process changing its own joint count: it may recreate
+
+
+def _may_recreate() -> bool:
+    return _OWNER or _reconfiguring
+
+
+def _reset_one_shot_signals(*signals) -> None:
+    """The one-shot signals to "0" — by the owner (RTI), or for a segment just created (review I3): every importer reset
+    them, so a pending Clear Errors could be wiped by another program starting."""
+    for sig in signals:
+        if _OWNER or sig.created:
+            sig.set("0")
+
+
+def _unlink_quiet(shm) -> None:
+    """Remove a segment this process already un-registered from the resource tracker: SharedMemory.unlink() would
+    un-register it a second time, which the tracker reports as a KeyError traceback on stderr."""
+    try:
+        os.unlink("/dev/shm/" + shm._name.lstrip("/"))  # type: ignore[attr-defined]  # nosec B108 — POSIX shm's own folder
+    except FileNotFoundError:
+        pass
+
+
+class LayoutMismatch(RuntimeError):
+    """This process's shared memory layout is not the running RTI's (an update changed it): restart the service."""
+
+
+def _mismatch(name, what):
+    raise LayoutMismatch(f"shared memory '{name}' {what} — this program's layout is not the running RTI's (an update "
+                         f"changed it): restart the robot service (sudo systemctl restart autorun.service), not this "
+                         f"program alone")
 
 # ======================= SharedString Class ==========================
+GET_JSON_TRIES = 5                       # get_json: reads before it falls back to the last value read whole
+
+
 class SharedString:
     """A wrapper for string shared memory with 4-byte length prefix."""
     def __init__(self, name: str, size: int = 256):
+        global _blocks_attached, _blocks_created
+        name = _SHM_PREFIX + name
         self.size = size
+        self._last_raw = b""                                 # the last JSON read whole (get_json)
         try:
             self.shm = shared_memory.SharedMemory(name=name, create=True, size=size)
-            self.shm.buf[:size] = b'\x00' * size
+            self.shm.buf[:size] = b'\x00' * size  # type: ignore[index]  # SharedMemory.buf is typed Optional; a created segment always has one
             self.created = True
-            print(f"[INFO] Shared string '{name}' created ({size} bytes).")
+            _blocks_created += 1
+            logger.debug(f"string '{name}' created ({size} bytes)")
         except FileExistsError:
             self.shm = shared_memory.SharedMemory(name=name)
             self.created = False
-            print(f"[INFO] Shared string '{name}' attached (already exists).")
+            if self.shm.size != size:                        # review I3: a string that grew raised on every write
+                if not _may_recreate():
+                    self.shm.close()
+                    _mismatch(name, f"holds {self.shm.size} bytes, this program expects {size}")
+                logger.warning(f"string '{name}' has {self.shm.size} bytes, expected {size} — recreating it")
+                self.shm.close()
+                self.shm.unlink()
+                self.shm = shared_memory.SharedMemory(name=name, create=True, size=size)
+                self.shm.buf[:size] = b'\x00' * size  # type: ignore[index]  # a created segment always has a buffer
+                self.created = True
+            _blocks_attached += 1
+            logger.debug(f"string '{name}' attached")
+        if _in_setup:
+            _layout_entries.append((name[len(_SHM_PREFIX):], "str", int(size)))
         # Prevent resource_tracker from unlinking this segment on process exit;
         # lifetime is managed explicitly (shared across processes).
-        resource_tracker.unregister(self.shm._name, "shared_memory")
+        resource_tracker.unregister(self.shm._name, "shared_memory")  # type: ignore[attr-defined]  # the private name the resource tracker registered
         self.name = name
 
     def set_json(self, data):
@@ -42,29 +126,52 @@ class SharedString:
         self.set(json_str)
 
     def get_json(self):
-        """Reads from memory and converts JSON back to Python objects."""
-        raw = self.get()
-        if not raw or raw == "":
-            return []  # Return empty list if memory is empty
-        try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
-            return []
+        """Reads from memory and converts JSON back to Python objects; [] when the block is empty.
+
+        A read that meets a write half-done (the new length with the old bytes) is read again: the bytes must read the
+        same twice in a row and decode (review I7, 2026-11-21 — a torn error list decoded as [], "no errors", and a cut
+        UTF-8 character raised). After GET_JSON_TRIES reads that never settle, the last value this process read whole."""
+        for _ in range(GET_JSON_TRIES):
+            raw = self._raw()
+            if raw != self._raw():
+                continue
+            if not raw:
+                return []
+            try:
+                value = json.loads(raw.decode("utf-8"))
+            except ValueError:                               # JSONDecodeError and UnicodeDecodeError are ValueErrors
+                continue
+            self._last_raw = raw
+            return value
+        return json.loads(self._last_raw.decode("utf-8")) if self._last_raw else []
+
+    def _raw(self) -> bytes:
+        length = min(int.from_bytes(self.shm.buf[:4], "little"), self.size - 4)  # type: ignore[index]  # a created or attached segment always has a buffer
+        return bytes(self.shm.buf[4:4 + length])  # type: ignore[index]  # a created or attached segment always has a buffer
 
 
     def set(self, value: str):
         byte_data = value.encode("utf-8")
         if len(byte_data) > self.size - 4:
             raise ValueError("String too long for shared memory block")
-        self.shm.buf[:4] = len(byte_data).to_bytes(4, "little")
-        self.shm.buf[4:4+len(byte_data)] = byte_data
+        self.shm.buf[:4] = len(byte_data).to_bytes(4, "little")  # type: ignore[index]  # SharedMemory.buf is typed Optional; a created segment always has one
+        self.shm.buf[4:4+len(byte_data)] = byte_data  # type: ignore[index]  # SharedMemory.buf is typed Optional; a created segment always has one
         end = 4 + len(byte_data)
         pad_len = self.size - end
-        self.shm.buf[end:end+pad_len] = b"\x00" * pad_len
+        self.shm.buf[end:end+pad_len] = b"\x00" * pad_len  # type: ignore[index]  # SharedMemory.buf is typed Optional; a created segment always has one
+
+    def set_truncated(self, value: str):
+        """set(), cut to fit the block at a character boundary — for DISPLAY strings that must never raise.
+        RTI.py copies every received command into robot_command (256 bytes) before handling it; a 1.1 kB
+        set_joint_walls message made set() raise there and killed RTI (2026-10-01)."""
+        data = value.encode("utf-8")
+        if len(data) > self.size - 4:
+            value = data[:self.size - 4].decode("utf-8", "ignore")
+        self.set(value)
 
     def get(self) -> str:
-        length = int.from_bytes(self.shm.buf[:4], "little")
-        return bytes(self.shm.buf[4:4+length]).decode("utf-8")
+        length = int.from_bytes(self.shm.buf[:4], "little")  # type: ignore[index]  # SharedMemory.buf is typed Optional; a created segment always has one
+        return bytes(self.shm.buf[4:4+length]).decode("utf-8")  # type: ignore[index]  # SharedMemory.buf is typed Optional; a created segment always has one
 
     def close(self):
         self.shm.close()
@@ -78,16 +185,26 @@ joint_num = 6
 _initialized = False
 
 # Global containers – filled by setup()
+# The segments as dicts of arrays, by name. A bare annotation creates no name: they exist once setup() has run, as
+# before; declared here for readers and the type checker (2026-10-13).
+motor: dict[str, np.ndarray]
+joint: dict[str, np.ndarray]
+tcp: dict[str, np.ndarray]
+rti: dict[str, np.ndarray]
+gripper: dict[str, np.ndarray]
 robot_mode = robot_state = error_state = None
 homed_state = sim_mode = robot_command = None  # SharedString globals
+force_confirm_who = None                   # SharedString: who is asking to force a control
+                                            # takeover ("ip:port"), for the OLED prompt
 motor_shms = motor_arrays = joint_shms = joint_arrays = None
-tcp_shms = tcp_arrays = ext_shms = ext_arrays = None
+tcp_shms = tcp_arrays = None
 shm_GPIO = gpio_states = None
 control_board_shms = None
 control_board = {}
 control_board_data = None   # flat (4,) int32 — backward-compatible PCB register array
 cb_command_ = cb_status = cb_current_error = None
 active_recipe = None                       # SharedString: name of the active data recipe
+telemetry_status = None                    # SharedString: RTI's packets as JSON (format, destination, recorder link)
 recipe_reload_signal = None                # SharedString: set to "1" to trigger recipe_mgr.reload()
 filter_reload_signal = None                # SharedString: set to "1" to rebuild filter banks from config/filters.xml (hot reload, no restart)
 clear_error_signal = None                  # SharedString: GUI sets to "1" to clear the RTI error latch
@@ -101,35 +218,47 @@ motor_config = {}  # Per-joint PID gains and limits currently loaded to motor dr
 
 # ======================= Helper ==========================
 def _attach_or_create(name: str, dtype, count: int):
+    global _blocks_attached, _blocks_created
+    name = _SHM_PREFIX + name
     try:
         shm = shared_memory.SharedMemory(name=name)
         # --- FIX FOR LINUX ---
         # Stop the resource tracker from destroying this memory when this process exits
-        resource_tracker.unregister(shm._name, "shared_memory")
+        resource_tracker.unregister(shm._name, "shared_memory")  # type: ignore[attr-defined]  # the private name the resource tracker registered
 
         expected_size = np.dtype(dtype).itemsize * count
         if shm.size != expected_size:
-            # Stale segment with wrong size (e.g. dtype changed) — recreate it.
-            print(f"[WARN] Shared memory '{name}' has wrong size "
-                  f"({shm.size} bytes, expected {expected_size}). Unlinking and recreating.")
+            # Stale segment with wrong size (e.g. dtype changed). Only the owner (RTI) recreates it (review I3): another
+            # process unlinking it orphaned RTI's — the two then wrote and read different memory for ever.
+            if not _may_recreate():
+                shm.close()
+                _mismatch(name, f"holds {shm.size} bytes, this program expects {expected_size}")
+            logger.warning(f"'{name}' has the wrong size ({shm.size} bytes, expected {expected_size}) — "
+                           f"unlinking and recreating")
             shm.close()
-            shm.unlink()
+            _unlink_quiet(shm)   # already un-registered above: unlink() would do it twice (a KeyError traceback)
             raise FileNotFoundError  # fall through to create branch
 
         arr = np.ndarray((count,), dtype=dtype, buffer=shm.buf)
-        print(f"[INFO] Attached to existing shared memory: {name}")
+        _blocks_attached += 1
+        logger.debug(f"attached {name}")
     except FileNotFoundError:
         size = np.dtype(dtype).itemsize * count
         shm = shared_memory.SharedMemory(create=True, size=size, name=name)
         # --- FIX FOR LINUX ---
         # Stop the resource tracker from destroying this memory when this process exits
-        resource_tracker.unregister(shm._name, "shared_memory")
-        
+        resource_tracker.unregister(shm._name, "shared_memory")  # type: ignore[attr-defined]  # the private name the resource tracker registered
+
         arr = np.ndarray((count,), dtype=dtype, buffer=shm.buf)
         arr[:] = 0
-        print(f"[INFO] Created new shared memory: {name} ({size} bytes)")
+        _blocks_created += 1
+        logger.debug(f"created {name} ({size} bytes)")
+    except LayoutMismatch:
+        raise
     except Exception as e:
         raise RuntimeError(f"Failed to attach/create {name}: {e}")
+    if _in_setup:
+        _layout_entries.append((name[len(_SHM_PREFIX):], np.dtype(dtype).str, int(count)))
     return shm, arr
 
 
@@ -147,30 +276,42 @@ def setup(joints: int = 6, force_reinit: bool = False):
     """
     global joint_num, _initialized
     global robot_mode, robot_state, error_state, homed_state, sim_mode, robot_command
+    global force_confirm_who
     global motor_shms, motor, joint_shms, joint
     global tcp_shms, tcp
     global shm_GPIO, gpio_states
     global control_board_shms, control_board, control_board_data
     global cb_command_, cb_status, cb_current_error, active_recipe, recipe_reload_signal, filter_reload_signal, clear_error_signal
+    global telemetry_status
     global loop_stats_reset_signal
     global rti, rti_shms, gripper_shms, gripper
     global system_info_shms
     global motor_config_shms, motor_config
+    global _blocks_attached, _blocks_created
 
     if _initialized and not force_reinit and joints == joint_num:
         return
 
     # Clean up old per-joint blocks if changing joint count
+    global _reconfiguring
+    _reconfiguring = False
     if _initialized and joints != joint_num:
-        print(f"[RTI] Reconfiguring from {joint_num} → {joints} joints – cleaning old blocks...")
-        for shm in motor_shms.values():
+        _reconfiguring = True            # review I3: its own blocks — it may recreate them
+        logger.info(f"reconfiguring from {joint_num} to {joints} joints — closing the old blocks")
+        for shm in motor_shms.values():  # type: ignore[attr-defined]  # only reached after setup() filled it (re-setup with another joint count)
             shm.close()
-        for shm in joint_shms.values():
+        for shm in joint_shms.values():  # type: ignore[attr-defined]  # only reached after setup() filled it (re-setup with another joint count)
             shm.close()
-        ext_shms["torque_external"].close()
+        # torque_external is the one per-joint array in the TCP block (2026-11-21: this closed ext_shms, a name never
+        # assigned — every change of the joint count crashed here)
+        tcp_shms["torque_external"].close()  # type: ignore[index]  # only reached after setup() filled it (re-setup with another joint count)
 
     joint_num = max(1, joints)
-    print(f"\n[RTI] Initializing shared memory for {joint_num}-DOF robot...\n")
+    _blocks_attached = _blocks_created = 0
+    global _in_setup
+    _layout_entries.clear()
+    _in_setup = True                     # review I3: the layout is what setup() makes
+    logger.debug(f"setting up the shared memory of a {joint_num}-DOF robot")
 
     # ========================= String-based states =========================
     robot_mode  = SharedString("robot_mode", 256)
@@ -179,13 +320,18 @@ def setup(joints: int = 6, force_reinit: bool = False):
     error_state = SharedString("error_state", 4096)
     homed_state = SharedString("homed_state", 256)
     robot_command = SharedString("robot_command", 256)
+    # Who is asking to take control, e.g. "192.168.1.50:51377". The OLED must NAME them:
+    # granting blind is how the wrong session ends up with the arm.
+    force_confirm_who = SharedString("force_confirm_who", 256)
 
     strings_created = force_reinit or any(
-        ref.created for ref in (robot_mode, sim_mode, robot_state, error_state, homed_state, robot_command)
+        ref.created for ref in (robot_mode, sim_mode, robot_state, error_state, homed_state,
+                                robot_command, force_confirm_who)
     )
     if strings_created:
-        sim_mode.set("ON")
+        sim_mode.set("OFF")             # RTI writes the truth at its start (RCB_SIM; the dashboard's SIMULATION badge)
         robot_command.set("HOME")
+        force_confirm_who.set("")
         robot_mode.set("IDLE")
         robot_state.set("DISABLED") # 2 States: "DISABLED" and "ENABLED"
         homed_state.set("NOT HOMED") # 2 States: "HOMED" and "NOT HOMED"
@@ -196,7 +342,7 @@ def setup(joints: int = 6, force_reinit: bool = False):
     """
                 [
             {
-                "key": "J0:WATCHDOG",
+                "key": "J1:WATCHDOG",
                 "timestamp": 1711468800.123456,
                 "tick": 21,
                 "description": "watchdog error — motor did not receive a command in time."
@@ -254,8 +400,20 @@ def setup(joints: int = 6, force_reinit: bool = False):
         ("BATCH_DATE",          np.int32),
         ("SOFTWARE_VERSION",    np.int32),
         ("SERIAL_NUMBER",       np.int32),
+        # What the drive does when idle, from its identity reply (2026-11-16): 2 = brake, 1 = coast, 0 = not read
+        # (data/update_shared_data.idle_brake_code)
+        ("motor_idle_brake",    np.int32),
+        # The drive's board id (parameter 86) and calibration id (87), 0 = not read (2026-11-16: the arm is recognised
+        # by its boards, robotics/homing_arms.recognise_boards). int64: a board id is an unsigned 32-bit number.
+        ("motor_board_id",      np.int64),
+        ("motor_calibration_id", np.int64),
         ("HALL_INDEX",          np.int32),
         ("ADDITIONAL_PIN2",     np.int32),
+        # When the reply that carried motor_position arrived: the kernel's receive time, put on RTI's own clock
+        # (time.perf_counter, the clock of the trace rows and the camera's frame times); NaN before the first reply.
+        # The drive measured that angle REPLY_AFTER_MEASURE_S before (utility/joint_times.py). The camera's true
+        # timing (TODO/camera_review_plan.md, option A, 2026-11-25) pairs each joint with a picture on this time.
+        ("motor_reply_time",    np.float64),
         ("HALL_EDGE_DETECT",    np.int32),
         # ---- What was actually PUT ON THE CAN WIRE this tick (motor space) ----
         # Everything else in motor[] is measured FROM the driver; these three are what RTI
@@ -347,6 +505,9 @@ def setup(joints: int = 6, force_reinit: bool = False):
         ("joint_acceleration_target", np.float64, joint_num),
         ("joint_torque_target",     np.float64, joint_num),
         ("joint_gravity_torque", np.float64, joint_num),  # gravity compensation torque in Nm (joint space)
+        ("joint_friction_comp_torque", np.float64, joint_num),  # friction compensation added this tick, Nm (0 when off)
+        ("joint_inertia_torque",   np.float64, joint_num),  # inertia feedforward M(q)·qdd added this tick, Nm (0 when off)
+        ("joint_coriolis_torque",  np.float64, joint_num),  # Coriolis feedforward C(q, qd)·qd added this tick, Nm (0 when off)
         ("compensation_torque",  np.int32,   joint_num),  # gravity compensation current in motor mA (motor space)
         ("jog_blocked",          np.int8,    joint_num),
     ]:
@@ -363,7 +524,7 @@ def setup(joints: int = 6, force_reinit: bool = False):
         ("robot_pose_matrix",          np.float64, 16),
         # Same measured orientation as the two above, as a unit quaternion.
         # ⚠️ ORDER IS (w, x, y, z) — SCALAR FIRST (spatialmath/Eigen/MATLAB convention,
-        # which is what this stack already uses). ROS/tf2 and SciPy want (x, y, z, w) —
+        # which is what this stack already uses). Many other libraries want (x, y, z, w) —
         # reorder with q[[1, 2, 3, 0]]. Mixing them up yields a wrong rotation, not an error.
         # Canonicalized to w >= 0. Unlike robot_pose's RPY this has no gimbal lock, so it is
         # the channel to use for orientation error / SLERP. Measured only: the commanded and
@@ -448,25 +609,26 @@ def setup(joints: int = 6, force_reinit: bool = False):
 
     # ========================= Active data recipe =========================
     active_recipe = SharedString("active_recipe", 64)
-    active_recipe.set("standard")   # default recipe — override from GUI
+    if active_recipe.created or not active_recipe.get():
+        active_recipe.set("standard")   # the default for a new segment only; RTI sets it at its own start (2026-10-24)
+    # RTI's packets (2026-11-26, TODO/p4_recording_plan.md 2B): {"format": "text" | "binary", "destination": the UDP
+    # address, "port": its port, "tcp_port": the recorder link's port, "tcp_peer": "ip:port" or "", "tcp_drops": n}.
+    # RTI sets it at its start and when one of them changes (never per tick); the executor's status shows it.
+    telemetry_status = SharedString("telemetry_status", 512)
 
     # Signal flag: GUI sets to "1" after uploading a new recipe XML file;
     # RTI calls recipe_mgr.reload() and clears it back to "0".
+    # The four one-shot signals: set to "1" by a client, reset to "0" by RTI after handling. Zeroed here only by RTI
+    # (the owner) or when just created (review I3: every importer zeroed them — a pending Clear Errors could be wiped).
     recipe_reload_signal = SharedString("recipe_reload_signal", 8)
-    recipe_reload_signal.set("0")
-
     filter_reload_signal = SharedString("filter_reload_signal", 8)
-    filter_reload_signal.set("0")
-
     # GUI sets to "1" to request an error latch clear; RTI resets it to "0" after handling.
     clear_error_signal = SharedString("clear_error_signal", 8)
-    clear_error_signal.set("0")
-
     # GUI/client sets to "1" to zero the "since start" loop-timing peaks
     # (max_jitter/max_loop_period/max_loop_execution_time/overrun_count) and the
     # rolling p95/p99 window; RTI resets it to "0" after handling.
     loop_stats_reset_signal = SharedString("loop_stats_reset_signal", 8)
-    loop_stats_reset_signal.set("0")
+    _reset_one_shot_signals(recipe_reload_signal, filter_reload_signal, clear_error_signal, loop_stats_reset_signal)
 
     # ========================= RTI Process Data =========================
 
@@ -483,7 +645,7 @@ def setup(joints: int = 6, force_reinit: bool = False):
         # -1 = nothing heard from that node yet. See error_checks.py for how it gates errors.
         ("node_error_bits", joint_num + 1),
         ("CAN_node_connection_error", 16),
-        ("homing_status",     joint_num + 1),   # joints + gripper slot: 0=idle,1=running,2=done,3=failed
+        ("homing_status",     joint_num + 1),   # joints + gripper slot: 0=idle,1=running,2=done,3=failed,4=question
         ("joint_homed",      joint_num + 1),   # joints + gripper slot: 0=not homed, 1=homed
         ("gripper_ctrl_mode", 1),              # 0=no gripper, 1=motor mode, 2=firmware mode
         # JOG live state — mirror of JogHandler config so new GUI tabs can read
@@ -491,6 +653,7 @@ def setup(joints: int = 6, force_reinit: bool = False):
         # on every set_* call from the ZMQ command handler.
         ("jog_profile_idx",  1),               # 0=trapezoidal, 1=scurve
         ("jog_control_mode", 1),               # 0=pid, 1=pd
+        ("exec_control_mode", 1),              # 0=pid, 1=pd: programs (ExecHandler.set_control_mode; 0 at every RTI start)
     ]:
         shm, arr = _attach_or_create(name, np.int32, count)
         rti_shms[name] = shm
@@ -547,14 +710,83 @@ def setup(joints: int = 6, force_reinit: bool = False):
         "software_estop",           # GUI sets to 1 to assert software e-stop; 0 to release
         "robot_can_connected",      # 1.0 if all motor joints have no CAN errors, 0.0 otherwise
         "gravity_comp_enabled",     # 1.0 = gravity compensation active, 0.0 = zeroed (hold with vel=0 in IDLE)
+        "friction_comp_enabled",    # 1.0 = friction compensation in freedrive (utility/friction_comp.py); starts 0
+        # Inertia M(q)·qdd and Coriolis C(q, qd)·qd feedforward on the COMMANDED motion (utility/mode_dispatch.py
+        # _add_dynamics_ff, 2026-10-10) — two separate operator switches; RTI sets their start state from system.xml.
+        "inertia_comp_enabled",
+        "coriolis_comp_enabled",
+        # Friction feedforward on the commanded speed (utility/mode_dispatch._add_friction_ff, 2026-10-17) in PID control:
+        # 1.0 = on. RTI sets its start state from system.xml <dynamics_feedforward><friction> (0 as shipped). PD control
+        # always has it, whatever this says (2026-12-16).
+        "friction_ff_enabled",
+        # Collision detection's reaction in force (utility/safety_monitor.py, 2026-10-16): 0 off, 1 warn, 2 stop. RTI
+        # writes it at start (system.xml <safety_monitor><collision>) and on the collision_detection command; status().
+        "collision_mode",
+        # The three switchable safety checks' modes in force (utility/safety_monitor.set_check_mode, 2026-12-10): 0 off,
+        # 1 warn, 2 stop. RTI writes them at start (system.xml <safety_monitor>) and on the safety_check command; status().
+        "overspeed_mode",
+        "joint_limit_mode",
+        "joint_swing_mode",
+        # Runtime payload (utility/payload.py, set_payload): the part the gripper holds — mass [kg] and its centre
+        # of mass [m] in the tool link's frame. 0 at every RTI start (not persisted). Read by status() and the GUI.
+        "payload_mass",
+        "payload_com_x",
+        "payload_com_y",
+        "payload_com_z",
+        # RTI's locked memory (config/system_config.lock_memory, 2026-10-16): the RAM locked at its start [MB]; 0 = the
+        # lock failed (the service's LimitMEMLOCK), -1 = not tried (simulation). The health summary reads it.
+        "memory_locked_mb",
+        # --- Self-collision (utility/self_collision.py, self_collision_worker.py; TODO/self_collision_plan.md 2026-10-06) ---
+        # Written by the collision WORKER process (another core, ~100 Hz) from the measured pose; read by RTI's safety
+        # monitor and jog handler each tick. Frames: 0 = base, 1-5 = the links after joints 1-5, 6 = the tool.
+        "sc_heartbeat",             # monotonic counter, +1 per worker cycle; RTI treats a stalled one as SELF_COLLISION_STALE
+        "sc_hit",                   # 1.0 = two links are within the MONITOR margin on the measured pose (-> SELF_COLLISION)
+        "sc_pair_a",                # the deepest flagged pair's frames (0-6), valid while sc_hit
+        "sc_pair_b",
+        "sc_min_gap",               # m: the flagged pair's gap (the deepest, negative = overlap) while sc_hit, else the planner margin
+        # The jog's ray (robotics/jog.py, 2026-10-07): the jog handler publishes its session (rti['jog_ref'] /
+        # rti['jog_dir'] arrays below, then this number); the worker answers with the free length along it.
+        "jog_session",              # written by RTI's jog handler: +1 per new jog direction (a "session" = one ray)
+        "sc_ray_session",           # the session the worker's answer is for (written AFTER sc_ray_free / sc_ray_done)
+        "sc_ray_free",              # rad along the ray from jog_ref: free of the jog margin (a frontier, then the exact entry)
+        "sc_ray_done",              # 1.0 = sc_ray_free is final (the margin's entry, or the scan reached the soft limits)
+        # The worker's state for the dashboard (2026-10-07, S3f / S3g) — written by the worker only, read by the GUI and
+        # api_tests; RTI never reads them.
+        "sc_near_a",                # the link pair nearest its own JOG margin (frames 0-6), -1 when none within readout_mm
+        "sc_near_b",
+        "sc_near_gap",              # m: that pair's gap (+inf when none); refreshed every 20th worker cycle (5 Hz)
+        "sc_near_margin",           # m: that pair's jog margin (where a jog stops)
+        "sc_jaw_closed",            # the closing fraction (0 open .. 1 closed) the worker places the jaws at; -1 = swept
+        "sc_cycle_ms",              # the worker's slowest recent cycle (ms; decays over ~1 s)
+        # --- Physical confirmation for a FORCED control takeover (arbitration plan 4.4) ---
+        # Industrial arms commonly require a physical action at the robot (a button on the arm, a
+        # pendant's enabling device) before one session can take control from another. We have neither, so without
+        # this any machine on the network can seize control from any other — which matters
+        # more now that the IP allowlist can be turned off entirely.
+        #
+        # Only a FORCED takeover is gated. A first claim on an idle robot needs no press, and
+        # should not: ownership attaches on the first owned command so a single-client setup
+        # behaves exactly as it always did.
+        "force_confirm_enabled",    # 1.0 = a forced takeover needs a button press. Operator
+                                    #   toggle, set from the GUI. Ships 0 so behaviour does
+                                    #   not change under anyone until it has run on the arm.
+        "force_confirm_pending",    # 1.0 = the executor is WAITING for a press right now.
+                                    #   Supervisor draws the OLED prompt while this is set;
+                                    #   the executor clears it on grant, refusal or timeout.
+        "force_confirm_deadline",   # time.monotonic() (system-wide on Linux; NOT time.time(),
+                                    #   which NTP can step) by which the press must arrive, so the OLED
+                                    #   can count down and a crashed executor's stale pending
+                                    #   flag is visibly expired rather than prompting forever.
         # JOG live state — mirror of JogHandler config (see int32 block above for profile/control_mode)
         "jog_speed_pct",            # 0.0–1.0, last speed-slider value
         "jog_accel_time",           # seconds, ramp duration from 0 to full speed
         "jog_jerk_factor",          # jerk = accel * factor (S-curve only)
         # EXEC live state — mirrors ExecHandler state (RTI-process-local) so
         # command_executor (separate process) can report it in status events.
-        "exec_paused",              # 1.0 = ExecHandler frozen mid-batch, 0.0 = running
+        "exec_paused",              # 1.0 = paused AT REST (braked along the path; resumable), 0.0 = running
         "exec_settling",            # 1.0 = final target settle check active
+        "exec_stopping",            # 1.0 = a stop is braking / dropping the program (2026-10-14)
+        "exec_stop_seq",            # the stop epoch of the last COMPLETED stop (command_executor waits for it)
         "exec_completion_policy_idx", # 0=commanded, 1=settled, 2=strict
         "exec_samples_remaining",   # samples RTI still has buffered (current+next), for the
                                     # planner's rolling-buffer deadline cross-check
@@ -563,6 +795,8 @@ def setup(joints: int = 6, force_reinit: bool = False):
                                     # command_executor thread. RTI's EXEC-link watchdog trips
                                     # if it stops advancing during active EXEC motion (the
                                     # executor died/wedged). See gui_executor_migration_plan.md P5.
+        "exec_watch_beat",          # +1 per pass of the executor's status watcher (~50 Hz): its WORK loop, which
+                                    # exec_heartbeat's own thread is not — the supervisor's hang check (review I4)
         # --- RTI (real-time interface) mode live state ---
         # Fraction of RT ticks that received a valid UDP command while control was
         # claimed. The link-quality metric for an external control session.
@@ -612,6 +846,86 @@ def setup(joints: int = 6, force_reinit: bool = False):
         rti_shms[name] = shm
         rti[name] = arr
 
+    # Self-collision per link pair (2026-10-07, the escape rule): sc_pair_gaps[a * 7 + b] = that pair's gap (m,
+    # negative = overlap) while it is within the MONITOR margin on the measured pose, +inf otherwise. Written by the
+    # collision worker; RTI's monitor keeps what was already within the margin when an active mode began and
+    # stops only if a pair gets closer than that, or another pair comes within the margin.
+    # can_read_first: 1 while RTI runs option B's tick order (read first, send early), 0 in the normal order (also
+    # read by tools/loop_delay.py, the on-request loop delay; RTI's live loop_delay / loop_delay_max fields went
+    # 2026-10-25 with the meter that stalled the tick). command_valid (2026-10-27, utility/mode_dispatch): 1 when this
+    # tick's commanded [0] position / [1] speed came from the mode (0 = the fallback: the measured value) — the safety
+    # monitor's command check judges only those.
+    # The Hall sensor check (robotics/hall_check.py, 2026-10-13): hall_check_joint = the limp joint's number (1-based)
+    # while the check runs, 0 = off; hall_check_pin = its Hall pin (0 / 1), -1 = not read yet; hall_check_changes = pin
+    # changes seen; hall_check_edge_deg = the joint's angle (deg) at the last change to 0 / to 1 (NaN = none yet).
+    # free_joint (robotics/free_joint.py, 2026-10-18): the joint freed for hand turning (1-based), 0 = none.
+    # joint_test (robotics/joint_test.py, 2026-10-18): a test move's joint, state, amplitude, moved, max error, peak
+    # current, end error, seq (RESULT_FIELDS there).
+    # homing_question (robotics/homing/controller.py, 2026-11-16): [0] = 1 while homing waits for an answer about a
+    # joint that homed off where this arm's joint always homes, else 0; [1 + j] = joint j's distance from that spot
+    # (deg) while it is in the question, NaN otherwise.
+    for name, count in [("sc_pair_gaps", 49), ("jog_ref", joint_num), ("jog_dir", joint_num),
+                        ("can_read_first", 1), ("command_valid", 2), ("homing_question", 1 + joint_num),
+                        # every drive's parameters read on demand (utility/drive_params.py, 2026-11-16): values and
+                        # their state [node * 256 + number], the read's progress, each node's read time
+                        ("drive_params", (joint_num + 1) * 256), ("drive_params_state", (joint_num + 1) * 256),
+                        ("drive_params_read", 5), ("drive_params_time", joint_num + 1),
+                        # a drive's own recording of its fault (utility/drive_capture.py, 2026-11-17)
+                        ("drive_capture", 3 * 1024), ("drive_capture_meta", 12),
+                        # one capture ON DEMAND (utility/drive_capture.py request(), 2026-11-30: loop tuning): the
+                        # samples as the drive sent them, and [seq, state, request, node, count, trigger index, divider,
+                        # loop rate Hz, signal ids A / B / C, trigger, level, pre-trigger, lost, Unix time it ended]
+                        ("drive_scope", 3 * 1024), ("drive_scope_meta", 16),
+                        # a drive's encoder table written or read (utility/encoder_table.py, 2026-12-10; drive firmware
+                        # 112): the 128 entries last read from the drive, and [seq, state, request, node, 1 write /
+                        # 0 read, parameter 102 as read (-1 not read), parameter 53 (-1 not read), Unix time it ended]
+                        ("encoder_table", 128), ("encoder_table_meta", 8),
+                        # the gripper drive's tool id against the gripper XML's (utility/drive_checks.py, 2026-11-17):
+                        # [the drive's (-1 not known), the XML's (-1 none declared), TOOL_STATES code]
+                        ("gripper_tool", 3),
+                        # the Change-gripper mode: 1 while the gripper is being swapped (TODO/live_gripper_swap_plan.md)
+                        ("gripper_change", 1),
+                        ("hall_check_joint", 1), ("hall_check_pin", 1), ("hall_check_changes", 1),
+                        ("hall_check_edge_deg", 2), ("free_joint", 1), ("joint_test", 8),
+                        # the joint whose freedrive wall is suspended (utility/joint_wall_suspend.py, 2026-11-29;
+                        # suspend_joint_wall): its number, 0 = none
+                        ("joint_wall_suspended", 1),
+                        # the SD card nearly full (review I6, 2026-11-20): [1 = low, the free MB] — the supervisor
+                        # writes it every DISK_CHECK_S, RTI's error pass shows DISK_LOW_WARNING (never a file system
+                        # call in RTI's loop)
+                        ("disk_low", 2),
+                        # a program stuck but alive (review I4, 2026-11-22; supervisor/hang_check.py): [0] how many
+                        # are hung, [1..6] seconds hung per program (RTI, executor, self-collision worker, recorder,
+                        # dashboard, camera server — the last since 2026-11-24, TODO/camera_plan.md D1; 0 = fine) —
+                        # the supervisor writes it, RTI's error pass shows P_<NAME>:PROCESS_HUNG_WARNING, the health
+                        # card reads it (also when RTI itself is stuck)
+                        ("process_hung", 7),
+                        # the last isolated output RTI switched (write_all_outputs, 2026-11-24, TODO/camera_plan.md D2):
+                        # [how many switches so far, the output (1-3), its new level, CLOCK_MONOTONIC right after the
+                        # pin's write (time.perf_counter(): the clock of the camera's frame times)] — the LED timing
+                        # check (api_tests/81_camera_led_timing.py) lines a switch up with the camera's rows
+                        ("output_switch", 4),
+                        # the home offset (rad) each arm joint's reference was set with at its last homing — the
+                        # robot XML's / gripper XML's, or this arm's mastered value (robotics/mastering.py,
+                        # 2026-11-28); RTI writes the file's values at start. The Mastering tab judges a reading
+                        # against it (gui_mastering_tab.py)
+                        ("home_offset_used", joint_num),
+                        # the arm joints' drive board ids (parameter 86) RTI STARTED with, 0 = none read (2026-11-28,
+                        # utility/runtime_restart.py): the dashboard compares them with motor['motor_board_id'] (the
+                        # drives connected now) and asks for a restart when another arm is plugged in
+                        ("start_board_id", joint_num),
+                        # the dashboard's Safety tab (utility/safety_publish.py, 2026-12-13): per check row and joint
+                        # [row * joints + j] the value the safety monitor compares this tick (NaN = not judged), the
+                        # value it acts at, the largest since the last reset; every check's mode (0 off, 1 warn,
+                        # 2 stop); the reset counter the dashboard adds 1 to
+                        ("safety_value", len(_safety_publish.ROWS) * joint_num),
+                        ("safety_limit", len(_safety_publish.ROWS) * joint_num),
+                        ("safety_peak", len(_safety_publish.ROWS) * joint_num),
+                        ("safety_mode", len(_safety_publish.MODES)), ("safety_peak_reset", 1)]:
+        shm, arr = _attach_or_create(name, np.float64, count)
+        rti_shms[name] = shm
+        rti[name] = arr
+
     # ========================= Gripper Data =========================
     gripper_shms = {}
     gripper = {}
@@ -641,6 +955,7 @@ def setup(joints: int = 6, force_reinit: bool = False):
         "gripper_motor_hw_version",
         "gripper_motor_sw_version",
         "gripper_motor_serial",
+        "gripper_motor_idle_brake",      # 2 = brakes when idle, 1 = coasts, 0 = not read (as motor_idle_brake)
         "gripper_motor_temp_error",
         "gripper_motor_enc_error",
         "gripper_motor_vbus_error",
@@ -664,6 +979,7 @@ def setup(joints: int = 6, force_reinit: bool = False):
         "gripper_ticks_per_meter",       # Conversion factor: encoder ticks per meter of stroke
         "gripper_gear_r",                # Gear pitch radius (m), loaded from XML
         "gripper_stroke_m",              # Full stroke length (m), loaded from XML
+        "gripper_motor_board_id",        # the gripper drive's board id (parameter 86), 0 = not read (2026-11-16)
     ]:
         shm, arr = _attach_or_create(name, np.float64, 1)
         gripper_shms[name] = shm
@@ -681,13 +997,65 @@ def setup(joints: int = 6, force_reinit: bool = False):
         "gripper_joint_position_commanded",  # When in motor mode (Unit: m)
         "gripper_joint_speed_commanded",     # When in motor mode (Unit: m/s)
         "gripper_joint_force_commanded",     # When in motor mode (Unit: N)
+        # Firmware mode (2026-11-26, TODO/p4_recording_plan.md 2B): what RTI asks the gripper for — position and speed
+        # on the firmware's 0-255 scale, current in mA, action 1 = move / hold, 0 = idle; NaN outside firmware mode.
+        # RTI writes them every tick from its command state, just before the trace row.
+        "gripper_position_target",
+        "gripper_speed_target",
+        "gripper_current_target",
+        "gripper_action_target",
+        # When the gripper's latest reply arrived, on RTI's clock (as motor_reply_time); NaN before the first reply.
+        "gripper_reply_time",
     ]:
         shm, arr = _attach_or_create(name, np.float64, 1)
         gripper_shms[name] = shm
         gripper[name] = arr
 
+    _in_setup = False
+    _reconfiguring = False
+    _check_layout()
     _initialized = True
-    print("All shared memory elements are attached or created successfully.\n")
+    logger.info(f"{_blocks_attached + _blocks_created} blocks ready for a {joint_num}-DOF robot: "
+                f"{_blocks_attached} attached, {_blocks_created} created")
+
+
+LAYOUT_DIGEST = None                     # this process's layout hash (setup())
+
+
+def layout_digest(entries) -> str:
+    """The hash of a layout: every segment's (name, kind, size), order-free."""
+    import hashlib
+    return hashlib.sha1(json.dumps(sorted(entries)).encode()).hexdigest()[:16]  # nosec B324 — a name, not security
+
+
+def _check_layout():
+    """Review I3: the owner (RTI) publishes its layout's hash; any other process compares — a different one refuses to
+    start (LayoutMismatch). An empty one (RTI not started yet, or an RTI from before this check) is accepted."""
+    global LAYOUT_DIGEST
+    LAYOUT_DIGEST = layout_digest(_layout_entries)
+    published = SharedString("shm_layout", 64)
+    if _OWNER:
+        published.set(LAYOUT_DIGEST)
+        return
+    theirs = published.get()
+    if theirs and theirs != LAYOUT_DIGEST:
+        _mismatch("shm_layout", f"says RTI runs layout {theirs}, this program has {LAYOUT_DIGEST}")
+
+
+DRIVE_IDENTITY_KEYS = ("HARDWARE_VERSION", "BATCH_DATE", "SOFTWARE_VERSION", "SERIAL_NUMBER", "motor_idle_brake")
+GRIPPER_IDENTITY_KEYS = ("gripper_motor_hw_version", "gripper_motor_sw_version", "gripper_motor_serial",
+                         "gripper_motor_idle_brake")
+
+
+def forget_drive_identity():
+    """RTI at its start, before it hears a drive: every drive's versions, serial and idle-brake code read 0, "not
+    reported" (2026-11-21). The last run's numbers stay in shared memory and passed for this run's until the drives
+    answered: after every simulator run (its drives report firmware 103) the executor warned that all seven drives
+    were too old."""
+    for key in DRIVE_IDENTITY_KEYS:
+        motor[key][:] = 0
+    for key in GRIPPER_IDENTITY_KEYS:
+        gripper[key][0] = 0
 
 
 def cleanup():
@@ -727,7 +1095,7 @@ def cleanup():
             try: shm.close()
             except Exception: pass
 
-    print("[shared_data] Shared memory handles closed.")
+    logger.debug("handles closed")
 
 
 # Allow RTI(7) shortcut

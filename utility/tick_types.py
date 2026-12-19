@@ -6,7 +6,7 @@ that need these types but are also imported by mode_dispatch.py.
 """
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
@@ -26,7 +26,7 @@ class TickContext:
     active_CAN_gripper: int
 
     # State
-    shared_data: object
+    shared_data: Any             # the data.shared_data module (its segment dicts: rti, joint, ...)
     robot: object
     delta_t: float
 
@@ -48,10 +48,26 @@ class TickContext:
     # Defaulted so existing TickContext(...) construction stays valid.
     motor_buffers: object = None
 
+    # This tick's state packet (bytes / bytearray: text or binary), built ONCE by RTI.py's _state_payload after the
+    # measurement (2026-11-26) and sent to the paired PC (rti_handler) and the telemetry. None: not built this tick.
+    payload: object = None
+
     # How many UDP packets drain_rti_udp() pulled off the socket this tick, accepted or
     # not. Only the NEWEST can be applied, so anything above 1 was discarded — and that is
     # invisible in every other metric: success rate still reads 100%, misses still read 0.
     rti_udp_count: int = 0
+
+    # Haptic zone walls (utility/haptic_walls.py) for IDLE gravity-comp freedrive. None = no walls.
+    haptic_walls: Any = None
+
+    # The Hall sensor check (robotics/hall_check.py): the joint that gets the Hall-index command instead of its data
+    # pack while the check runs; -1 = none (every tick but those).
+    hall_check_joint: int = -1
+    # A test move (robotics/joint_test.py): the joint that gets Position=joint_test_pos (raw motor ticks; None = not
+    # yet) and Speed=joint_test_speed instead of its own command; -1 = none.
+    joint_test_joint: int = -1
+    joint_test_pos: Any = None
+    joint_test_speed: int = 0
 
 
 @dataclass
@@ -59,6 +75,11 @@ class TickResult:
     """Value returned by every handler step()."""
     pending_mode: object = None   # RobotMode | None — request a mode transition
     gripper_owned: bool = False   # True = this handler sent gripper CAN commands
+
+
+# How the drives follow a commanded position: "pid" (position and speed loops with an integral, Send_data_pack_1) or "pd"
+# (stiffness and damping, no integral, Send_data_pack_PD). The index is what shared memory shows.
+CONTROL_MODES = ("pid", "pd")
 
 
 @dataclass
@@ -120,6 +141,15 @@ class ControlOutput:
     target_TCP_pose:        Optional[np.ndarray] = None   # 6-vec [x, y, z, rx, ry, rz]
     target_TCP_speed:       Optional[np.ndarray] = None   # 6-vec twist [v, ω]
     target_TCP_pose_matrix: Optional[np.ndarray] = None   # 16-vec flattened 4x4 SE(3)
+
+    # Whether acc_rad may become inertia / Coriolis FEEDFORWARD torque (utility/mode_dispatch._add_dynamics_ff).
+    # False: acc_rad is still published (joint_acceleration_commanded, telemetry j_ac) but nothing is fed forward.
+    # The RTI handler sets it False (2026-10-11): its generator's acceleration is the planner's own state, switching
+    # between its limits as it chases each new target — fed forward it was up to ±1.8 Nm of 7-100 Hz torque on J1.
+    acc_feedforward: bool = True
+    # In PD the friction model's torque is always added (utility/mode_dispatch._add_friction_ff) — unless this is False: a
+    # PC that streams positions and computes its own dynamics (rti_set_dynamics_ff "off", 2026-12-16). PID has its switch.
+    friction_feedforward: bool = True
 
 
 # Sentinel returned by handlers that own their own multi-phase CAN sends

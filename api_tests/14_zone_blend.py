@@ -39,8 +39,11 @@ def run():
     p.add_argument("--rect", action="store_true",
                    help="trace a closed Cartesian RECTANGLE (4 corners) — clearest way to see "
                         "rounded vs sharp corners. Uses move_linear; --plane / --rect-mm size it.")
-    p.add_argument("--plane", default="xz", choices=["xy", "xz"],
-                   help="rectangle plane (--rect): 'xz' = vertical, 'xy' = horizontal")
+    p.add_argument("--plane", default="yz", choices=["yz", "xz", "xy"],
+                   help="rectangle plane (--rect): 'yz' = vertical, across the arm (the default); 'xz' = vertical, "
+                        "along the arm; 'xy' = horizontal. Since 2026-11-30 the start pose faces +X (J1 0), so 'yz' "
+                        "is the old default 'xz' turned with it — 'xz' now runs radially and a 100 mm square leaves "
+                        "the arm's reach.")
     p.add_argument("--rect-mm2", type=float, default=None,
                    help="SECOND rectangle side length in mm (--rect). Default None = square. "
                         "USE THIS to exercise asymmetric blend fractions: the planner sets "
@@ -147,7 +150,9 @@ def _run_rectangle(robot, args):
     s = args.rect_mm / 1000.0                                    # mm -> m
     s2 = (args.rect_mm2 if args.rect_mm2 is not None else args.rect_mm) / 1000.0
     # Four world-frame relative legs forming a closed rectangle (returns to start).
-    if args.plane == "xz":
+    if args.plane == "yz":     # vertical, across the arm (the start pose faces +X): the old 'xz' turned with J1
+        legs = [(0, -s, 0), (0, 0, s2), (0, s, 0), (0, 0, -s2)]
+    elif args.plane == "xz":   # vertical, along the arm
         legs = [(s, 0, 0), (0, 0, s2), (-s, 0, 0), (0, 0, -s2)]  # vertical rectangle
     else:  # xy
         legs = [(s, 0, 0), (0, s2, 0), (-s, 0, 0), (0, -s2, 0)]  # horizontal rectangle

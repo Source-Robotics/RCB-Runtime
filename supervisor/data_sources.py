@@ -18,6 +18,8 @@ import psutil
 from data import shared_data
 from data.shared_memory_index import ESTOP_1
 from utility.system_temperature import get_raspberry_pi_temperature
+from utility import hotspot as hotspot_mod      # not "hotspot": that is the getter below
+from utility import ethernet as ethernet_mod    # (the same rule: no getter may be named like a module)
 from supervisor import state
 
 _ip = {"v": "—", "t": 0.0}
@@ -42,7 +44,62 @@ def ip():
     return _ip["v"]
 
 
+def force_confirm():
+    """(pending, who, seconds_left) for a forced control takeover awaiting a button press.
+
+    Returns (False, "", 0.0) when nothing is pending, when the fields do not exist yet
+    (an older RTI that has not been restarted since the field was added), or on any read
+    error — a prompt that cannot be read must not become a prompt that never clears.
+    """
+    try:
+        rti = shared_data.rti
+        if float(rti["force_confirm_pending"][0]) < 0.5:
+            return False, "", 0.0
+        # monotonic: must match the clock command_executor._await_physical_confirm writes.
+        left = float(rti["force_confirm_deadline"][0]) - time.monotonic()
+        if left <= 0:
+            return False, "", 0.0     # stale: the executor died mid-request
+        return True, shared_data.force_confirm_who.get() or "unknown", left
+    except Exception:
+        return False, "", 0.0
+
+
 def hostname(): return _safe(socket.gethostname)
+
+
+# --- the box's own Wi-Fi hotspot (utility/hotspot.py: cached, never blocks the panel) ---
+def hotspot_available():
+    return _safe(hotspot_mod.available, False)
+
+
+def hotspot():
+    """{state, ssid, password, address, clients, error}; {} when it cannot be read."""
+    return _safe(hotspot_mod.status, {})
+
+
+def hotspot_set(on):
+    hotspot_mod.set_on(bool(on))
+
+
+# --- the Ethernet address, automatic or fixed (utility/ethernet.py: reads files, changes in the background) ---
+def ethernet_available():
+    return _safe(ethernet_mod.available, False)
+
+
+def ethernet_mode():
+    """'auto', 'fixed', 'trying' (a change from the dashboard, not kept yet) or '...'."""
+    return _safe(ethernet_mod.panel_mode)
+
+
+def ethernet_auto():
+    ethernet_mod.panel_auto()
+
+
+def web_port80():
+    """The card image sends port 80 to the dashboard: addresses need no ':8081' (a file check, no process)."""
+    return _safe(ethernet_mod.web_port_enabled, False)
+
+
 def mem_pct():  return _safe(lambda: f"{psutil.virtual_memory().percent:.0f}%")
 def load1():    return _safe(lambda: f"{os.getloadavg()[0]:.2f}")
 

@@ -1,5 +1,14 @@
 # RCB Control Runtime Python dependencies
-# Created: 2026-06-29 UTC; last reviewed: 2026-08-08 UTC.
+# Created: 2026-06-29 UTC; last reviewed: 2026-12-18 UTC.
+#
+# 2026-12-18 — the release-updater branch merged with 5.0.0: requirements-lock.txt follows Spectral_BLDC 1.24.
+# 2026-12-13 — the motor driver library 1.22 -> 1.24, released with drive firmware 112: it only adds the names of
+#   parameters 94-105, buffer 5 and the encoder-table helpers; its dependencies are unchanged.
+# 2026-12-11 — pinokin removed: nothing imports it (motion/cartesian_paths.py moved to spatialmath before 2026-08-08;
+#   0.1.8, pinned 2026-10-06 for its collision checker, was never used: the self-collision check uses coal directly).
+#   It was the only package not on PyPI. numba, which came with it, is pinned on its own. And requirements-lock.txt
+#   now pins every package these pull in (126 in all): see it and the README, "Dependency Policy".
+# 2026-11-27 — + mcap / zstandard / lz4: the PC recorder's MCAP files, robotclient/recording (the last section).
 #
 # 2026-08-08 — audited every third-party import in the tree against this file. Added
 #   `pinokin` (see below): it was imported by motion/cartesian_paths.py and installed in
@@ -18,28 +27,41 @@
 #   cascade that does not converge. It is now load-bearing for safety, not a nicety.
 #
 # Pinned to the versions verified on the robot, in .venv.
-# Install with:  pip install -r requirements.txt
+# Install with:  pip install -r requirements.txt -c requirements-lock.txt   (scripts/install.sh does)
 #
 # Target: Raspberry Pi 5, Python 3.11+ (RT kernel, Ubuntu).
 # Versions are pinned (==) for reproducible installs. Bump deliberately.
 
 # ── Robot core (custom Source Robotics libraries, on PyPI) ───────────────────
-Spectral_BLDC==1.20                              # Spectral BLDC motor driver (CAN)
+Spectral_BLDC==1.24                              # Spectral BLDC motor driver (CAN). 1.21+ reports the gripper's
+                                                 # object codes as the firmware sends them (1.20 swapped 1 and 2):
+                                                 # 1 = object while closing, 2 = while opening (2026-11-15).
+                                                 # 1.24 (2026-12-13): drive firmware 112's parameters 102-105 and
+                                                 # the host encoder table (buffer 5) by name
 SourceRoboticsToolbox==1.3                       # Source Robotics Toolbox
 
 # ── Robotics / kinematics / dynamics ─────────────────────────────────────────
-# NOTE: custom robotics-toolbox FORK; imports as `roboticstoolbox`, NOT the
-# upstream 'roboticstoolbox-python'.
-roboticstoolbox-python-source-robotics==1.3.0.post2
-spatialmath-python==1.1.16
-pin==3.9.0                                       # Pinocchio — default FK/Jacobian backend
+# The official robotics toolbox (imports as `roboticstoolbox`). It replaced our fork
+# roboticstoolbox-python-source-robotics 1.3.0.post2 on 2026-11-15; never install both:
+# they write the same roboticstoolbox/ folder (scripts/install.sh removes the fork first).
+roboticstoolbox-python==1.5.0
+spatialmath-python==1.1.19                       # 1.5 needs >= 1.1.18
+# What 1.5 imports in EVERY robot process (RTI included: `import roboticstoolbox` loads its URDF models, which import
+# xacrodoc -> xacro, rospkg) plus its data and graph packages — pinned at what the Pi installed on 2026-11-15, so a
+# fresh install cannot pull a newer release that stops RTI from starting.
+spatialgeometry==1.4.2
+rtb-data==2.0.0
+pgraph-python==1.0.0
+xacrodoc==2.0.2
+xacro==2.1.1
+rospkg==1.6.3
+catkin-pkg==1.1.1
+pin==3.9.0                                       # Pinocchio — default FK/Jacobian backend; brings coal, the
+                                                 # self-collision check's distance queries (utility/self_collision.py)
 cmeel-urdfdom==4.0.1                             # ABI match for pin==3.9.0 (liburdfdom_sensor.so.4.0)
 cmeel-tinyxml2==10.0.0                           # ABI match for pin==3.9.0 (libtinyxml2.so.10)
-pinokin==0.1.6                                   # SE(3) helpers on top of Pinocchio; imported
-                                                 # by motion/cartesian_paths.py. Added to this
-                                                 # file 2026-08-08 — it had been installed by
-                                                 # hand in .venv and never pinned, so a clean
-                                                 # install could not plan Cartesian motion.
+numba==0.68.1                                    # speeds up tools/self_collision_capsules.py (offline; it runs
+                                                 # without numba, slowly). Came with pinokin until 2026-12-11.
 
 # ── Numerics ─────────────────────────────────────────────────────────────────
 numpy==2.3.5
@@ -77,3 +99,13 @@ pyserial==3.5                                    # imports as `serial`
 psutil==7.0.0                                    # process monitoring / CPU affinity
 joblib==1.5.3                                    # trajectory serialization / caching
 distro==1.7.0                                    # Linux distro info (system_config.py)
+
+# ── The PC recorder (robotclient/recording, 2026-11-27) ──────────────────────
+# It runs on the PC that records (python -m robotclient.recording); the robot itself never imports it. Pinned here
+# so the robot's nets (dummy_test_scripts/test_recording.py) and a recording on the Pi itself work. On a PC:
+# pip install mcap (it brings the other two). The LeRobot export / `--format lerobot` (robotclient/recording/export.py)
+# run on the PC only: LeRobot 0.7 needs Python 3.12+ (this Pi has 3.11), `pip install "lerobot[dataset]" mcap` there;
+# not installed here (the net uses a stand-in for its writer).
+mcap==1.6.0                                      # MCAP files (mcap.dev): one per recorded episode
+zstandard==0.25.0                                # mcap's zstd chunk compression
+lz4==4.4.5                                       # mcap's other compression (imported by it)

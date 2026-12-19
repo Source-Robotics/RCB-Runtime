@@ -6,6 +6,10 @@ PathBuilder / TimeParameterizer / IK plumbing one stable internal shape while ke
 legacy dict commands working in tests during the transition.
 """
 
+from __future__ import annotations
+
+import math
+
 from dataclasses import dataclass, replace
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
@@ -21,12 +25,20 @@ _PROFILE_ALIASES = {
     "scurve": "s_curve",
     "smoothstep7": "s_curve",
     "toppra": "toppra",
-    # Ruckig — jerk-limited (3rd-order) POINT-TO-POINT timing. Opt-in; trapezoid stays the
-    # default. Cannot zone-blend (target-following, not path-following) — that is TOPPRA's
+    # Ruckig — jerk-limited (3rd-order) POINT-TO-POINT timing, the DEFAULT since 2026-10-11.
+    # Cannot zone-blend (target-following, not path-following) — that is TOPPRA's
     # lane and always will be. See blending_design.md 10.
     "ruckig": "ruckig",
 }
 SUPPORTED_PROFILES = tuple(dict.fromkeys(_PROFILE_ALIASES.values()))
+
+# The profile of every EXEC move that names none — ONE value, read by command_executor's defaults, the dry run
+# (Plan Preview, the Blocks tab's Check), MotionOptions and the planner's fallbacks, so a preview always plans what the
+# robot runs. "ruckig" since 2026-10-11 (user): on the arm (api_tests/66, J1 at 100 %) the trapezoid's abrupt end of
+# braking left J1 ringing ~0.2 s (overshoot 0.076 deg); ruckig settled at once (0.014 deg) for ~1.6x the move time.
+# `robot.set_profile("trapezoid")` (until the executor restarts) or a per-move profile="trapezoid" brings the old
+# behaviour back. TODO/dynamics_feedforward_plan.md F4.
+DEFAULT_PROFILE = "ruckig"
 
 # The IK "solver" selects the IK ENGINE (and, with it, the FK/Jacobian backend the
 # solve runs on):
@@ -97,7 +109,7 @@ SUPPORTED_SINGULARITY_STRATEGIES = tuple(dict.fromkeys(_SINGULARITY_STRATEGY_ALI
 IMPLEMENTED_SINGULARITY_STRATEGIES = ("stop",)
 
 
-def normalize_profile_name(profile):
+def normalize_profile_name(profile: object) -> str:
     key = str(profile).strip().lower()
     try:
         return _PROFILE_ALIASES[key]
@@ -107,7 +119,7 @@ def normalize_profile_name(profile):
             f"(expected one of {', '.join(SUPPORTED_PROFILES)})")
 
 
-def normalize_singularity_strategy(strategy):
+def normalize_singularity_strategy(strategy: object) -> str:
     key = str(strategy).strip().lower()
     try:
         canonical = _SINGULARITY_STRATEGY_ALIASES[key]
@@ -122,7 +134,7 @@ def normalize_singularity_strategy(strategy):
     return canonical
 
 
-def normalize_ik_solver_name(solver):
+def normalize_ik_solver_name(solver: object) -> str:
     key = str(solver).strip().lower()
     try:
         return _IK_SOLVER_ALIASES[key]
@@ -132,7 +144,7 @@ def normalize_ik_solver_name(solver):
             f"(expected one of {', '.join(SUPPORTED_IK_SOLVERS)})")
 
 
-def normalize_blend_mode_name(mode):
+def normalize_blend_mode_name(mode: object) -> str:
     key = str(mode).strip().lower()
     try:
         return _BLEND_MODE_ALIASES[key]
@@ -140,6 +152,86 @@ def normalize_blend_mode_name(mode):
         raise ValueError(
             f"unknown blend mode '{mode}' "
             f"(expected one of {', '.join(SUPPORTED_BLEND_MODES)})")
+
+
+# The moves a blend chain can hold (the planner's _chain_family: move_joints, or the move_linear family).
+BLEND_CHAIN_COMMANDS = ("move_joints", "move_linear", "move_linear_rel_world", "move_linear_rel_tool")
+
+
+def blend_problem(cmd: str, options: "MotionOptions") -> str | None:
+    """Why this move cannot have the blend its options ask for, or None (2026-11-19, review M2).
+
+    A zone / tolerance blend needs profile 'toppra' and ruckig_corner profile 'ruckig' on a move_joints. The planner
+    used to fall back to separate moves with only a log line, and in that fallback read the zone's millimetres as an
+    exact-velocity percent: velocity steps between the moves. The executor refuses the move instead (BAD_OPTIONS),
+    before anything is planned. Only moves that can join a chain are judged: blend 0 or a move that never blends
+    (move_pose, the curves) is never refused for its session defaults.
+    """
+    if cmd not in BLEND_CHAIN_COMMANDS or not options.blend or float(options.blend) <= 0.0:
+        return None
+    mode = options.blend_mode
+    profile = normalize_profile_name(options.profile or DEFAULT_PROFILE)
+    if mode in ("zone", "tolerance") and profile != "toppra":
+        return (f"blend_mode='{mode}' (blend {options.blend:g} mm) needs profile='toppra', this move has "
+                f"profile='{profile}' — pass profile='toppra' (or set_profile('toppra')), or blend_mode='exact_velocity'")
+    if mode == "ruckig_corner":
+        if cmd != "move_joints":
+            return f"blend_mode='ruckig_corner' is for move_joints only, not {cmd} — use blend_mode='zone' there"
+        if profile != "ruckig":
+            return (f"blend_mode='ruckig_corner' needs profile='ruckig', this move has profile='{profile}'")
+    return None
+
+
+# The profiles whose moves can carry a corner speed into the next move (planner_pipeline: supports_boundary_velocity).
+EXACT_VELOCITY_PROFILES = ("ruckig", "trapezoid")
+BLEND_CHAIN_MODES = ("zone", "tolerance", "ruckig_corner")
+
+
+def option_notes(cmd: str, options: "MotionOptions", own: dict | None = None) -> list[str]:
+    """What this move's own options ask for that will not happen as asked — said, not refused (the leftovers batch,
+    2026-11-23, the user: "a note ... rather than a refusal"; refusing would be another incompatible change). The
+    executor puts them in the reply's "note" and the activity log, next to the Cartesian speed cap's.
+
+    - an exact_velocity `blend` above 0 on a move that cannot carry a corner speed: only move_joints with profile
+      'ruckig' or 'trapezoid' does (the other profiles and every other move end at rest; review blend finding 12);
+    - a `duration` on a move that joins a chain of blended moves: it sets the speed at which that move alone would
+      take that long, so inside the chain its time is approximate (decision 2a; the user kept it, 2026-11-22).
+
+    `own`: the options the move itself passed. The blend note needs `blend` among them — a session blend
+    (set_blending) is not the move's own ask, and every move_pose after set_blending(50) would carry it (blend_problem
+    leaves session defaults alone the same way). None = judge every option (a caller without the move's own)."""
+    if not cmd.startswith("move_") or not options.blend or float(options.blend) <= 0.0:
+        return []
+    notes = []
+    mode = options.blend_mode or "exact_velocity"
+    profile = normalize_profile_name(options.profile or DEFAULT_PROFILE)
+    if (mode == "exact_velocity" and (own is None or "blend" in own)
+            and (cmd != "move_joints" or profile not in EXACT_VELOCITY_PROFILES)):
+        why = (f"profile '{profile}' cannot carry a corner speed" if cmd == "move_joints"
+               else f"{cmd} does not blend at speed")
+        notes.append(f"blend {options.blend:g} % has no effect: {why} (exact-velocity blending is for move_joints "
+                     f"with profile 'ruckig' or 'trapezoid'); the move ends at rest")
+    if mode in BLEND_CHAIN_MODES and cmd in BLEND_CHAIN_COMMANDS and options.duration is not None:
+        notes.append(f"duration {float(options.duration):g} s inside a chain of blended moves is approximate: it sets "
+                     f"the speed at which this move alone would take that long")
+    return notes
+
+
+def profile_option_problem(cmd: str, options: "MotionOptions") -> str | None:
+    """Why this move's options do not fit its profile, or None (review M8 / F14, 2026-11-22): the planner refused
+    `jerk` on a profile other than ruckig and `ramp_fraction` on one other than trapezoid only while planning — the
+    move failed PLAN_FAIL and aborted the program. The executor refuses them before anything is queued (BAD_OPTIONS).
+    A pause and the gripper commands time no path, so they are never judged."""
+    if cmd == "delay" or cmd in ("open_gripper", "close_gripper", "move_gripper"):
+        return None
+    profile = normalize_profile_name(options.profile or DEFAULT_PROFILE)
+    if options.jerk is not None and profile != "ruckig":
+        return (f"jerk only applies to profile='ruckig' (the only jerk-limited profile); this move has "
+                f"profile='{profile}'")
+    if options.ramp_fraction is not None and profile != "trapezoid":
+        return (f"ramp_fraction only applies to profile='trapezoid' (its accelerate / cruise split); this move has "
+                f"profile='{profile}'")
+    return None
 
 
 SUPPORTED_BLEND_CONTINUITY = ("c1", "c2")
@@ -189,12 +281,23 @@ _ALLOWED_OPTION_KEYS = {
 }
 
 
+def _percent(key, value):
+    """A share of a limit in percent: 0 < p <= 100, 1 means 1 % (command protocol 2, 2026-10-24). Before, a value
+    <= 1 was read as a fraction, so a program asking for "1 %" ran at 100 %."""
+    p = float(value)
+    if not (math.isfinite(p) and 0.0 < p <= 100.0):
+        raise ValueError(f"{key} must be a percent above 0 and at most 100 (1 means 1 %, 50 means 50 %); "
+                         f"got {value!r}")
+    return p
+
+
 @dataclass(frozen=True)
 class MotionOptions:
     """Planner options carried by every queued EXEC command.
 
     Units are client/API-facing unless noted otherwise:
-      speed: 0..1 fraction or 1..100 percent
+      speed, accel, jerk: percent, 0 < p <= 100 (1 = 1 %). The 0..1 fraction form was dropped with
+             command protocol 2 (2026-10-24): 0.5 is half a percent, never a half.
       blend: unit depends on blend_mode — percent (0..100) under "exact_velocity"
              (scales compute_corner_speed's preserved corner speed), millimeters
              under "zone" (physical Bezier blend-zone radius, the usual
@@ -219,7 +322,7 @@ class MotionOptions:
       ramp_fraction: TRAPEZOID ONLY. The LSPB blend — the fraction of the move spent
              ACCELERATING (and again decelerating). 1/3 gives the classic
              1/3-accel, 1/3-cruise, 1/3-decel trapezoid (peak vel 1.5x average, the
-             "1/3 rule" and Peter Corke's lspb() default). Our default is 0.25
+             textbook "1/3 rule", the usual LSPB default). Our default is 0.25
              (1/4, 1/2, 1/4 — peak vel 1.333x, sharper ramps). 0.5 = triangular.
              Raises on any other profile: a quintic has no cruise phase to size.
       blend_continuity: the CORNER CURVE. "c1" (default, what has always shipped) is a
@@ -232,15 +335,15 @@ class MotionOptions:
              The trade is real and measured: the C2 curve is tighter at the apex (peak
              curvature 4.34 vs 1.41), so TOPPRA brakes harder there. C2 buys smoothness
              and pays corner speed, which is why you choose rather than being given one.
-      accel: fraction of the ACCELERATION limit, 0..1 or 0..100 (the `a` of
-             MoveJoint(v, a, t)). Lower = gentler ramps = a longer move.
+      accel: fraction of the ACCELERATION limit, 0..1 or 0..100 (the `a` of a
+             (speed, accel, duration) joint move). Lower = gentler ramps = a longer move.
       duration: force the move to take exactly this many seconds (the `t`). OVERRIDES
              `speed`. Cannot override physics: too short => DURATION_INFEASIBLE.
       samples: explicit sample count override, reserved for dry-run/path tools
       dry_run: validate/diagnose a queued motion without sending hardware trajectory
     """
 
-    profile: str = "trapezoid"
+    profile: str = DEFAULT_PROFILE
     speed: Optional[float] = None
     accel: Optional[float] = None
     duration: Optional[float] = None
@@ -279,23 +382,27 @@ class MotionOptions:
                 updates[key] = normalize_singularity_strategy(value)
             elif key == "completion_policy":
                 updates[key] = str(value).strip().lower()
-            elif key in ("speed", "accel", "duration", "blend"):
-                updates[key] = float(value)
+            elif key in ("speed", "accel", "jerk"):
+                updates[key] = _percent(key, value)
+            elif key == "duration":
+                updates[key] = float(value)            # its rule is the planner's: INVALID_DURATION, one code for all
+            elif key == "blend":
+                b = float(value)
+                if not (math.isfinite(b) and b >= 0.0):
+                    # review M8, 2026-11-22: NaN or a negative blend was "no blend" without a word, infinity the
+                    # largest blend
+                    raise ValueError(f"blend must be a finite number, 0 or more (0 = no blend); got {value!r}")
+                updates[key] = b
             elif key == "samples":
-                updates[key] = int(value)
+                s = float(value)
+                if not (math.isfinite(s) and s == int(s)):
+                    # review M8, 2026-11-22: 2.7 was cut to 2, infinity escaped as an internal error
+                    raise ValueError(f"samples must be a whole number; got {value!r}")
+                updates[key] = int(s)
             elif key == "dry_run":
                 updates[key] = _parse_bool(value)
             elif key == "blend_continuity":
                 updates[key] = normalize_blend_continuity(value)
-            elif key == "jerk":
-                j = float(value)
-                scale = j if j <= 1.0 else j / 100.0        # accepts 0.25 or 25
-                if not (0.0 < scale <= 1.0):
-                    raise ValueError(
-                        f"jerk must be in (0, 100] percent (or (0, 1] as a fraction) — it is a "
-                        f"percentage of the default jerk budget (3x the acceleration limit). "
-                        f"Got {value!r}")
-                updates[key] = scale
             elif key == "ramp_fraction":
                 r = float(value)
                 if not (0.0 < r <= 0.5):
@@ -341,6 +448,7 @@ class QueuedCommand:
     cmd: str
     args: Tuple[Any, ...]
     options: MotionOptions
+    epoch: int = 0          # the planner's stop epoch when it was queued (TrajectoryPlanner.flush; command_executor)
 
     @classmethod
     def from_legacy(cls, data: Mapping[str, Any], default_options: Optional[MotionOptions] = None):

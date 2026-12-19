@@ -40,7 +40,7 @@ Description:
         # resolved once per tick — zero-allocation hot path after caching
         recipe  = recipe_mgr.get(shared_data.active_recipe.get())
         payload = build_payload(recipe, Joint_data, Gripper_data, motor_buffers, joint_num)
-        broadcast_UDP_telemetry(telemetry_socket, payload)
+        broadcast_udp_telemetry(telemetry_socket, payload)
 
     The active recipe name is a SharedString so the GUI can switch it live
     without restarting RTI.  Call recipe_mgr.reload() after uploading a new file.
@@ -57,8 +57,10 @@ from pathlib import Path
 from typing import Optional
 import logging
 
+from config.schema_versions import SchemaError, check_schema
 from data.robotics_data import TAGS
 from utility.serialization import (
+    serialize_trace,
     serialize_optimized,
     serialize_motor_data,
     serialize_gripper_motor_data,
@@ -66,7 +68,7 @@ from utility.serialization import (
     serialize_gripper_config,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("rti.recipe")  # docs/logging.md "Logger names"
 
 
 # ================================================================
@@ -85,7 +87,7 @@ class DataRecipe:
         "_joint_fields", "_gripper_fields",
         "_motor_fields", "_gripper_motor_fields",
         "_motor_config_fields", "_gripper_config_fields",
-        "_prec_map",
+        "_trace_fields", "_prec_map",
     )
 
     def __init__(self, name: str, fields: list, precision_overrides: dict):
@@ -99,6 +101,7 @@ class DataRecipe:
         self._gripper_motor_fields  = [t for t in fields if t in TAGS and TAGS[t]["src"] == "gripper_motor"]
         self._motor_config_fields   = [t for t in fields if t in TAGS and TAGS[t]["src"] == "motor_config"]
         self._gripper_config_fields = [t for t in fields if t in TAGS and TAGS[t]["src"] == "gripper_config"]
+        self._trace_fields          = [t for t in fields if t in TAGS and TAGS[t]["src"] == "trace"]
 
         # Pre-compute full precision map — used directly by serialize_optimized()
         self._prec_map = {
@@ -121,21 +124,42 @@ def load_recipe_from_file(xml_path: str | Path) -> Optional[DataRecipe]:
     try:
         root = ET.parse(xml_path).getroot()
     except FileNotFoundError:
-        logger.error(f"[DataRecipe] File not found: {xml_path}")
+        logger.error(f"File not found: {xml_path}")
         return None
     except ET.ParseError as e:
-        logger.error(f"[DataRecipe] XML parse error in '{xml_path}': {e}")
+        logger.error(f"XML parse error in '{xml_path}': {e}")
         return None
+    return _recipe_from_root(root, xml_path.name)
 
+
+def load_recipe_from_text(text: str, label: str) -> Optional[DataRecipe]:
+    """The same recipe from the file's TEXT (2026-10-04): command_executor reads data_recipe/*.xml and hands RTI
+    the texts with reload_recipes, so the RT process parses from memory and never opens a file in the tick.
+    `label` names the file in log lines."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as e:
+        logger.error(f"XML parse error in '{label}': {e}")
+        return None
+    return _recipe_from_root(root, label)
+
+
+def _recipe_from_root(root: ET.Element, label: str) -> Optional[DataRecipe]:
+    """One parsed <recipe> root -> DataRecipe, or None (logged) when it is not a usable recipe."""
     if root.tag != "recipe":
         logger.error(
-            f"[DataRecipe] '{xml_path.name}': root element must be <recipe>, got <{root.tag}> — skipped."
+            f"'{label}': root element must be <recipe>, got <{root.tag}> — skipped."
         )
+        return None
+    try:                                         # a newer format: skipped like any unusable recipe (2026-10-21)
+        check_schema(root, "recipe", label)
+    except SchemaError as e:
+        logger.error(f"{e} — skipped.")
         return None
 
     name = root.get("name", "").strip()
     if not name:
-        logger.warning(f"[DataRecipe] '{xml_path.name}': <recipe> has no name attribute — skipped.")
+        logger.warning(f"'{label}': <recipe> has no name attribute — skipped.")
         return None
 
     fields: list = []
@@ -146,7 +170,7 @@ def load_recipe_from_file(xml_path: str | Path) -> Optional[DataRecipe]:
         if not tag:
             continue
         if tag not in TAGS:
-            logger.warning(f"[DataRecipe] Recipe '{name}': unknown tag '{tag}' — skipped.")
+            logger.warning(f"Recipe '{name}': unknown tag '{tag}' — skipped.")
             continue
         fields.append(tag)
         prec_str = field_el.get("precision")
@@ -155,14 +179,14 @@ def load_recipe_from_file(xml_path: str | Path) -> Optional[DataRecipe]:
                 overrides[tag] = int(prec_str)
             except ValueError:
                 logger.warning(
-                    f"[DataRecipe] Recipe '{name}': bad precision value for '{tag}' — using default."
+                    f"Recipe '{name}': bad precision value for '{tag}' — using default."
                 )
 
     if not fields:
-        logger.warning(f"[DataRecipe] Recipe '{name}' has no valid fields — skipped.")
+        logger.warning(f"Recipe '{name}' has no valid fields — skipped.")
         return None
 
-    logger.info(f"[DataRecipe] Loaded '{name}' ({len(fields)} fields) from '{xml_path.name}'.")
+    logger.info(f"Loaded '{name}' ({len(fields)} fields) from '{label}'.")
     return DataRecipe(name=name, fields=fields, precision_overrides=overrides)
 
 
@@ -170,9 +194,12 @@ def load_recipe_from_file(xml_path: str | Path) -> Optional[DataRecipe]:
 # Payload builder  — called every RTI tick — zero allocation
 # ================================================================
 
-def build_payload(recipe: DataRecipe, Joint_data, Gripper_data, motor_buffers, joint_num: int) -> str:
+def build_payload(recipe: DataRecipe, Joint_data, Gripper_data, motor_buffers, joint_num: int, trace=None) -> str:
     """
     Serialize the recipe into one comma-separated string.
+
+    trace: RTI's TraceWriter (utility/trace_ring.py) — the src "trace" tags (2026-11-26) are formatted from its newest
+    row; without it (or before its first row) they are left out.
 
     motor_buffers is a dict bundling the three per-node motor deque dicts:
         {"data": Motor_data, "temperature": Motor_temperature_data,
@@ -206,6 +233,9 @@ def build_payload(recipe: DataRecipe, Joint_data, Gripper_data, motor_buffers, j
                 serialize_optimized(Gripper_data[gripper_id], recipe._gripper_fields, recipe._prec_map)
             )
 
+    if recipe._trace_fields and trace is not None and trace.last is not None:
+        parts.append(serialize_trace(trace.last, trace.columns, recipe._trace_fields, recipe._prec_map))
+
     return ",".join(p for p in parts if p)
 
 
@@ -237,29 +267,42 @@ class RecipeManager:
     def reload(self):
         """
         Re-scan the recipe directory and reload all *.xml files.
-        Safe to call at any time from any thread.
+        Safe to call at any time from any thread. (RTI no longer calls this in its loop — see reload_from_texts.)
         """
         loaded: dict = {}
         if not self.recipe_dir.is_dir():
-            logger.error(f"[RecipeManager] Directory not found: {self.recipe_dir}")
+            logger.error(f"Directory not found: {self.recipe_dir}")
         else:
             for xml_file in sorted(self.recipe_dir.glob("*.xml")):
                 recipe = load_recipe_from_file(xml_file)
                 if recipe is not None:
                     loaded[recipe.name] = recipe
+        self._install(loaded)
 
+    def reload_from_texts(self, texts: dict) -> None:
+        """Reload from {file name: xml text} (2026-10-04): what command_executor's reload_recipes carries, so the
+        RT process never reads the directory itself. The same install rule as reload(): nothing usable -> the
+        recipes in force stay (the fallback only if there were none)."""
+        loaded: dict = {}
+        for label in sorted(texts):
+            recipe = load_recipe_from_text(str(texts[label]), str(label))
+            if recipe is not None:
+                loaded[recipe.name] = recipe
+        self._install(loaded)
+
+    def _install(self, loaded: dict) -> None:
         if loaded:
             self._recipes = loaded
             # Invalidate name cache
             self._cached_name   = ""
             self._cached_recipe = self._fallback
             logger.info(
-                f"[RecipeManager] {len(loaded)} recipe(s) loaded from '{self.recipe_dir}': "
+                f"{len(loaded)} recipe(s) loaded from '{self.recipe_dir}': "
                 f"{list(loaded.keys())}"
             )
         else:
             logger.warning(
-                f"[RecipeManager] No recipes found in '{self.recipe_dir}' — fallback active."
+                f"No recipes found in '{self.recipe_dir}' — fallback active."
             )
 
     def get(self, name: str) -> DataRecipe:
@@ -274,7 +317,7 @@ class RecipeManager:
             return self._cached_recipe
         recipe = self._recipes.get(name)
         if recipe is None:
-            logger.debug(f"[RecipeManager] Recipe '{name}' not found — using fallback.")
+            logger.debug(f"Recipe '{name}' not found — using fallback.")
             recipe = self._fallback
         self._cached_name   = name
         self._cached_recipe = recipe

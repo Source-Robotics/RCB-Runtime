@@ -50,6 +50,10 @@ the CHORDS, turning every original sample into a tiny kink — the same
 1/ds curvature blow-up by another route.
 """
 
+from __future__ import annotations
+
+from collections.abc import Sequence
+
 import numpy as np
 
 # Bounds on the sampled path. The spacing itself is derived from the execution
@@ -65,7 +69,7 @@ DEFAULT_ARCLEN_SPACING_RAD = 0.01
 _BEZIER_QUADRATURE = 512
 
 
-def arclen_spacing_for(max_vel, dt):
+def arclen_spacing_for(max_vel: np.ndarray | float, dt: float) -> float:
     """Path resolution derived from the execution limits.
 
     One sample per control tick at full joint speed: the geometric path is
@@ -87,6 +91,15 @@ def arclen_spacing_for(max_vel, dt):
 # The C2 curve hugs the legs longer, so for the SAME d it deviates less (7/32 vs 1/2) — and
 # therefore for the same TOLERANCE it needs a LARGER d.
 CORNER_DEVIATION_COEFF = {"c1": 0.5, "c2": 7.0 / 32.0}
+
+
+def corner_continuity(continuity, corner: int) -> str:
+    """The continuity of one corner: `continuity` is one value for every corner, or one per intermediate waypoint
+    (blends done right, finding 5a, 2026-11-22: a chain shaped every corner with its first move's continuity while
+    a tolerance radius used each corner's own — mixing c1 and c2 overshot the tolerance up to ~2.3x). None = "c1", the
+    default (the curve code read None as c1 already)."""
+    c = continuity if isinstance(continuity, str) or continuity is None else continuity[corner]
+    return c or "c1"
 
 
 def _bezier(entry_q, corner_q, exit_q, t, continuity="c1"):
@@ -130,7 +143,8 @@ def _bezier(entry_q, corner_q, exit_q, t, continuity="c1"):
     return (omt * omt) * entry_q + (2.0 * omt * t) * corner_q + (t * t) * exit_q
 
 
-def blend_joint_zone(entry_q, waypoint_q, exit_q, spacing, continuity="c1"):
+def blend_joint_zone(entry_q: np.ndarray, waypoint_q: np.ndarray, exit_q: np.ndarray, spacing: float,
+                     continuity: str = "c1") -> tuple[np.ndarray, float]:
     """Sample a quadratic-Bezier joint-space corner at uniform ARC LENGTH.
 
     Walks a fine quadrature grid along the true curve, accumulates arc length,
@@ -173,9 +187,9 @@ def linear_joint_segment(start, end, spacing):
     return start[None, :] + t * (end - start)[None, :], length
 
 
-def build_composite_joint_path(waypoints, blend_fracs, arclen_spacing=None,
-                               samples_per_segment=None, start_trim=0.0,
-                               continuity="c1", return_blend_zones=False):
+def build_composite_joint_path(waypoints: np.ndarray, blend_fracs: Sequence[float], arclen_spacing: float | None = None,
+                               samples_per_segment: int | None = None, start_trim: float = 0.0,
+                               continuity: str = "c1", return_blend_zones: bool = False) -> tuple:
     """Build a composite joint-space path with Bezier blend zones.
 
     Blend-zone sizes are expressed as fractions of each adjacent segment
@@ -199,6 +213,8 @@ def build_composite_joint_path(waypoints, blend_fracs, arclen_spacing=None,
             arclen_spacing_for(max_vel, dt).
         samples_per_segment: Deprecated and ignored — sample density is now set
             by arclen_spacing. Accepted so existing callers keep working.
+        continuity: "c1" / "c2" for every corner, or a sequence with one per intermediate
+            waypoint (corner_continuity).
         start_trim: Fraction of the FIRST segment to skip. The rolling buffer needs this:
             when a batch of commands is spliced into a move already running, the new path
             starts at the EXIT of the Bezier that rounds the corner into it — part-way
@@ -304,7 +320,8 @@ def build_composite_joint_path(waypoints, blend_fracs, arclen_spacing=None,
         if piece[0] == "line":
             seg_rows, _ = linear_joint_segment(piece[1], piece[2], spacing)
         else:
-            seg_rows, _ = blend_joint_zone(piece[2], piece[3], piece[4], spacing, continuity)
+            seg_rows, _ = blend_joint_zone(piece[2], piece[3], piece[4], spacing,
+                                           corner_continuity(continuity, piece[1] - 1))
         zone_start = row_count - 1 if is_blend and rows else row_count
         if rows:
             seg_rows = seg_rows[1:]   # drop the duplicate point at the junction

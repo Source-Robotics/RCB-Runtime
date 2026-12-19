@@ -1,0 +1,38 @@
+#!/bin/bash
+# Started by autorun.service at boot (scripts/setup_system.sh installs both; this file lives NEXT TO the repo folder,
+# not inside it, because the folder may be swapped).
+
+BOX="{{REPO}}"
+
+# The updater (updater/rcb_update.py, 2026-12-09; its copy in the updater's store, outside the folder it swaps):
+# installs an update prepared from the dashboard's Update card, or goes back to the version from before, BEFORE the
+# runtime starts. With nothing prepared it does nothing. A failure here never stops the runtime from starting.
+UPDATER="${RCB_UPDATE_STORE:-$HOME/.local/share/rcb-runtime}/bin/rcb_update.py"
+if [ -f "$UPDATER" ]; then
+    /usr/bin/python3 "$UPDATER" at-start --repo "$BOX" || echo "the updater's start step failed: the runtime starts as it is"
+fi
+
+# An update staged the older way (the folder {{REPO}}_PENDING and the flag file ready_to_swap.txt next to it): the
+# current folder becomes {{REPO}}_BACKUP and the staged one takes its place. The updater never writes that flag.
+PENDING="${BOX}_PENDING"
+BACKUP="${BOX}_BACKUP"
+FLAG="$(dirname "$BOX")/ready_to_swap.txt"
+if [ -f "$FLAG" ] && [ -d "$PENDING" ]; then
+    echo "Update detected — swapping folders..."
+    if [ -d "$BACKUP" ]; then
+        rm -rf "$BACKUP"
+    fi
+    if [ -d "$BOX" ]; then
+        mv "$BOX" "$BACKUP"
+    fi
+    mv "$PENDING" "$BOX"
+    rm "$FLAG"
+    echo "Swap complete."
+fi
+
+# Launch supervisor with the repo's .venv (it starts every runtime process with the same interpreter — README "Set up
+# a new Pi"); the system python3 only when there is no .venv (an update that came without one)
+cd "$BOX" || exit 1
+PY="$BOX/.venv/bin/python3"
+[ -x "$PY" ] || { echo "no $PY — starting with the system python3"; PY=python3; }
+"$PY" supervisor.py

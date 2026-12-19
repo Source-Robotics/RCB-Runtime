@@ -68,8 +68,10 @@ from _common import parser, connect, require_go, prepare_exec, finish, main_guar
 from data import shared_data
 
 P2P_PROFILES = ["trapezoid", "quintic", "s_curve", "toppra", "ruckig"]
-# A move that actually exercises the arm: a big sweep on J0/J1.
-P2P_TARGET_DEG = [125.0, -60.0, 165.0, 0.0, -30.0, 180.0]
+# A move that actually exercises the arm: a big sweep on J0/J1 — the start pose + 35 / +45 deg. Built from START_POSE_DEG
+# since 2026-11-30 (it was the absolute [125, -60, 165, 0, -30, 180] for a start pose at J1 90 / J5 -30: from the new
+# start, J1 0 / J5 -40, that would have been a 125 deg sweep plus a J5 move, and the numbers incomparable).
+P2P_TARGET_DEG = [a + d for a, d in zip(START_POSE_DEG, (35.0, 45.0, 0.0, 0.0, 0.0, 0.0))]
 
 
 class ShmSampler(threading.Thread):

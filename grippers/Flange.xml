@@ -8,6 +8,21 @@
         <joint id="4">-2.258</joint>   <!-- J5: homes against gripper lower arm — offset depends on gripper dimensions -->
     </arm_joint_home_offsets>
 
+    <!-- Mastering J6 with this tool (2026-11-29, the dashboard's Mastering tab): J6's calibration screw fits through
+         the tool (the user), at the robot XML's angle (180 deg). by="face" = the tool's flat face pressed onto the
+         arm surface J5 homes against, J6 then at angle_deg. -->
+    <arm_joint_mastering>
+        <joint id="5" by="screw"/>   <!-- J6 -->
+    </arm_joint_mastering>
+
+  <!-- Per-arm-joint homing travel limits (deg at the joint) that replace the robot XML's <homing_max_travel_deg> for
+         this tool (2026-11-16, user). The bare flange: nothing turns with J6 to wind up, and J6 can start at any
+         orientation — one full turn always reaches its Hall sensor. Tools with cables or hoses keep the robot XML's
+         150 deg (they start from their usual pose). -->
+    <arm_joint_homing_max_travel_deg>
+        <joint id="5">360</joint>   <!-- J6 -->
+    </arm_joint_homing_max_travel_deg>
+
     <!-- Kinematic / dynamics parameters — used by PAR6.py to build the DH tool link -->
     <kinematics>
         <d>-0.0571</d>                                                                     <!-- DH link offset [m] TODO: verify -->
@@ -22,4 +37,10 @@
         <Tc>0.02 -0.02</Tc>                                                               <!-- Coulomb friction [+, -] [N·m] -->
         <qlim_deg>-48.7014 409.0919</qlim_deg>                                            <!-- J6 soft limits for flange [deg] -->
     </kinematics>
+    <!-- Self-collision (2026-10-06): the flange plate's convex piece in grippers/Flange_collision.json (J6 joint frame).
+         The flange comes within 11.9 mm (2026-10-07 refit) of wrist 1 (frame 4) at its closest, by construction (tools/self_collision_capsules.py
+         map; refitted 2026-10-07 from the PAR6 description package 2.0, par6_flange.urdf). -->
+    <collision file="Flange_collision.json">
+        <pair with="4" planner_mm="6" monitor_mm="2"/>
+    </collision>
 </gripper>

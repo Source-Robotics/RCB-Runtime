@@ -11,39 +11,37 @@ Description:
     the user explicitly calls clear_errors(). Logging is edge-triggered on
     appearance only — no log spam while the error persists.
 
-    Usage in the RTI superloop:
+    Usage: RTI calls process_errors_tick(...) once per tick (its error pass). It runs a pending Clear Errors
+    (clear_errors, after the drives' settle period), checks every source (check_errors), latches new errors,
+    writes error_active and the error lists into the shared memory, and returns the mode to continue in
+    (a hard error takes the robot to ACTIVE_ERROR; KEEP_MODE_ON_ERROR modes stay; for BRAKE_FIRST_KEYS a moving mode
+    first brakes at the quick stop — brake_before_hold, 2026-12-12).
 
-        # Before the loop:
-        latched_errors = set()
+    Architecture — where each safety concern lives (updated 2026-09-30)
+    ------------------------------------------------------------------
+    Prevention          Each motion source keeps the arm inside the soft limits: EXEC refuses the move
+                        (planner JOINT_LIMIT), JOG stops, RTI clamps/brakes. Per mode, never latches.
+    safety_monitor.py   Detection on the MEASURED state, every tick, every mode: OUT_OF_RANGE,
+                        BEYOND_ENDSTOP, HARD_LIMIT, JOINT_WALL, OVERSPEED, TRACKING, TCP_OVERSPEED, and the
+                        safety zones' ZONE_VIOLATION. Reports EVENTS that latch here like any hard error
+                        (monitor_errors=); warn-zones, soft limits and pushed-through freedrive walls are live
+                        warnings (monitor_warnings=).
+    error_checks.py     The one latch: motor faults (watchdog, temperature, encoder, ...), CAN lost,
+                        ESTOP, link/loop watchdogs, monitor events. Latches until the user clears;
+                        a hard error disables the robot and holds it (ACTIVE_ERROR) — after braking at the
+                        quick stop when the arm still follows its command (BRAKE_FIRST_KEYS).
 
-        # Inside the loop — clear if requested, then check:
-        if shared_data.clear_error_signal.get() == "1":
-            latched_errors = clear_errors(latched_errors)
-            shared_data.clear_error_signal.set("0")
-        error_active, latched_errors = check_errors(
-            shared_data, joint_num, latched_errors, estop_active=check_estop_active()
-        )
-        shared_data.rti["error_active"][0] = 1.0 if error_active else 0.0
-
-    Architecture — two separate safety layers
-    -----------------------------------------
-    Layer               Handles                                    Behaviour                          Recovery
-    ----------------    ---------------------------------------    --------------------------------   ----------------------------------
-    safety_checks.py    Joint limits, singularity, velocity,       Blocks/scales motion this tick,    Auto-resolves when you move away.
-                        collision detection.                        does NOT latch.
-    error_checks.py     Motor faults (watchdog, temperature,       Latches until user explicitly       Requires CAN clear command,
-                        encoder, ...), CAN lost, ESTOP.            clears via GUI or ZMQ.              settle period, then user action.
-
-    Rule of thumb: if the robot motors are healthy and the condition goes away
-    by itself when you move — it belongs in safety_checks.py.  If the motor has
-    entered a fault state and needs a CAN clear command to recover — it belongs
-    here in error_checks.py.
+    (safety_checks.py's run_safety_checks() — once meant to be the detection layer — was never called
+    and was removed on 2026-09-30; see TODO/safety_stack_research.md.)
 """
 
 import logging
+logger = logging.getLogger("rti.errors")  # docs/logging.md "Logger names"
 import time
 
 from utility.state_machine import RobotMode, MAINTENANCE_MODES
+from utility.safety_monitor import (BEYOND_ENDSTOP, MONITOR_KEYS, OUT_OF_RANGE, SELF_COLLISION, TCP_OVERSPEED,
+                                    ZONE_VIOLATION)
 from communication.can_message_handlers import write_motor_config_to_shared
 from utility.activity_log import get_rti_activity_logger, log_activity, RateLimiter
 
@@ -52,6 +50,25 @@ from utility.activity_log import get_rti_activity_logger, log_activity, RateLimi
 # RateLimiter's docstring / activity_log_design.md §4.
 _activity_rate_limiter = RateLimiter()
 _ACTIVITY_MIN_INTERVAL = 1.0  # seconds
+
+# The modes a latched error leaves in place (_apply_error_mode): the robot still goes DISABLED, but keeps the mode.
+# FLASHING (every maintenance mode) and SAFETY_STOP — motors off is available at any time (2026-10-23).
+KEEP_MODE_ON_ERROR = MAINTENANCE_MODES | frozenset({RobotMode.SAFETY_STOP})
+
+# Brake, then hold (2026-12-12, TODO/smooth_stop_plan.md D6; the user: "only where the arm follows"). After these hard
+# errors the arm still FOLLOWS its command, so braking the command brakes the arm: the moving mode brakes at the quick
+# stop first (EXEC along its path, RTI / SOFT_RTI each joint on its own, JOG its own release ramp — the user: "jog's
+# own ramp"), then ACTIVE_ERROR holds. An ALLOWLIST: every other hard error holds at once, as before — TRACKING,
+# COLLISION and OVERSPEED (the arm does not follow its command: braking the command would keep the drives pushing, into
+# an obstacle ~0.4 s longer), JOINT_SWING (the hold's speed-only loop is what ends a swing), COMMAND_JUMP (the command
+# itself is suspect), BEYOND_ENDSTOP (the position reference is wrong), every drive / CAN / hardware E-stop / loop /
+# gripper fault, and any key added later.
+BRAKE_FIRST_KEYS = frozenset({"SW_ESTOP", "EXEC_LINK_LOST", OUT_OF_RANGE, TCP_OVERSPEED, ZONE_VIOLATION,
+                              SELF_COLLISION})
+BRAKE_FIRST_MODES = frozenset({RobotMode.EXEC, RobotMode.JOG, RobotMode.RTI, RobotMode.SOFT_RTI})
+# s: a brake still running after this long ends in the hold. PAR6's quick stops take under 0.5 s from top speed (J1
+# 0.42 s); a jog brakes at its own acceleration time (0.55 s as shipped).
+ERROR_BRAKE_MAX_S = 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -71,6 +88,12 @@ _ACTIVITY_MIN_INTERVAL = 1.0  # seconds
 # instead of on elapsed time — see currently_doing.md.
 CLEAR_ERROR_SETTLE_TICKS = 38   # ticks (~152 ms @ 4 ms) to wait after a CAN clear before wiping the latch
 CLEAR_ERROR_SEND_REPEATS = 3    # how many times Send_Clear_Error() is sent per motor
+# The tick RTI sends its start-up clear to every driver on (2026-10-13; before the loop until then). It must follow
+# tick 1's commands: a drive's watchdog (<drive_watchdog_ms>, 100 ms) trips during the ~0.5 s of set-up between the
+# config preload and tick 1 whatever is sent before it, and only a clear removes a trip — a command only restarts the
+# timer. Tick 1's commands restart every drive's timer, this clear then removes the trip; the drivers' own faults are
+# read from tick BOOT_CLEAR_TICK + CLEAR_ERROR_SETTLE_TICKS + 1.
+BOOT_CLEAR_TICK = 2
 
 # RT loop degradation bands — FRACTIONS of delta_t, never absolute times. delta_t is
 # per-robot (PAR6 4 ms / 250 Hz; INDIGO and SKAR 10 ms / 100 Hz), so an absolute band
@@ -80,103 +103,57 @@ CLEAR_ERROR_SEND_REPEATS = 3    # how many times Send_Clear_Error() is sent per 
 # Sized off measured PAR6 behaviour (2026-07-17, clean post-boot stats): p95 4.020 ms,
 # p99 4.025 ms — 99% of ticks land within 0.64% of nominal. 1.05 is ~8x that deviation:
 # wide enough that normal operation never trips it, tight enough to catch real trouble.
-# The band is one-sided by construction: RTI sleeps delta_t - exec (a relative sleep with
-# no catch-up), so the loop can overshoot its period but can never run FAST.
+# The band is one-sided by construction: RTI paces on absolute deadlines (pace_deadline), so the
+# average period is exactly delta_t; a period is short only right after a late one (its 0 s sleep).
 LOOP_WARN_PERIOD_FACTOR  = 1.05   # p99 > +5% of nominal  -> warning (4.20 ms / 238 Hz on PAR6)
-LOOP_ERROR_PERIOD_FACTOR = 1.10   # p99 > +10% of nominal -> error   (4.40 ms / 227 Hz on PAR6)
+# The latching error is for a REAL loss of the real-time loop, not a slow burst (user decision 2026-10-01).
+# Measured that day: memory traffic on the other cores (an interpreter starting, the GUI, a planner) slows
+# RTI's Python up to ~3.5x for a few ticks — 5.5 ms worst — harmless to control, yet +10% for 1 s latched
+# LOOP_CRITICAL and disabled the robot on ~20 days since July. The warning above still shows those bursts.
+LOOP_ERROR_PERIOD_FACTOR = 1.50   # p99 > +50% of nominal -> error   (6.00 ms / 167 Hz on PAR6)
 LOOP_ERROR_SUSTAIN_S     = 1.0    # ...and held that long before the error latches
+LOOP_ERROR_TICK_FACTOR   = 3.0    # ...or ONE tick longer than 3 periods (12 ms on PAR6): a real stall
+                                  # (a velocity command keeps running through it). In-tick one-shot work
+                                  # measured <= 5.5 ms; reconnect reloads go one node per tick for this.
 
-# Keys (or key suffixes) that are warnings only — they do not set error_active.
-_WARNING_SUFFIXES = ("CAN_STALE", "HOMING_FAILED", "NOT_HOMED", "LOOP_DEGRADED")
+# The cause/fix catalog lives in utility/error_catalog.py (a leaf module, 2026-10-03); re-exported here so
+# `error_checks.ERROR_DESCRIPTIONS` keeps working.
+from utility.error_catalog import CATALOG, ERROR_DESCRIPTIONS
 
-
-# ---------------------------------------------------------------------------
-# Cause/fix descriptions for every possible error key, also the RTI-hardware
-# slice of the activity-log catalog (see utility/activity_log.py). The key is
-# what goes into the set; "cause" is what gets printed by check_errors()/
-# process_errors_tick(), "fix" is only surfaced in the activity log.
-# ---------------------------------------------------------------------------
-ERROR_DESCRIPTIONS = {
-    # E-stop
-    "ESTOP":                    {"cause": "E-STOP is active — robot is halted.", "fix": "release the E-STOP, then clear errors to resume."},
-    "SW_ESTOP":                 {"cause": "Software E-STOP is active — robot is halted.", "fix": "clear the software E-STOP, then clear errors to resume."},
-    "EXEC_LINK_LOST":           {"cause": "command_executor went silent during EXEC motion — the control link is lost.", "fix": "restart command_executor, then clear errors to resume."},
-    "RTI_LINK_LOST":            {"cause": "the external PC stopped sending setpoints while it held RTI control — the robot stopped itself.", "fix": "check the network and the controlling PC, then clear errors and re-claim control."},
-
-    # RT loop health (see LoopDegradationMonitor)
-    "LOOP_DEGRADED":            {"cause": "RT loop is running slower than its configured rate.", "fix": "check CPU load, thermal throttling, or a silent CAN node; clears itself once the loop recovers."},
-    "LOOP_CRITICAL":            {"cause": "RT loop has been critically slow for over a second — real-time guarantees are not being met.", "fix": "check CPU load/thermals and the timing stats in the GUI's RT Diagnostics tab, then clear errors to resume."},
-
-    # Per-joint motor errors  (formatted as "J{i}:KEY" at runtime)
-    "TEMPERATURE":              {"cause": "motor is overheating.", "fix": "let the motor cool down before re-enabling."},
-    "ENCODER":                  {"cause": "encoder error — position signal is lost or corrupted.", "fix": "check the encoder cable/connector on this joint."},
-    "VBUS":                     {"cause": "bus voltage error — supply voltage is out of range.", "fix": "check the power supply and bus wiring."},
-    "DRIVER":                   {"cause": "motor driver fault — internal hardware error.", "fix": "power-cycle the joint driver; replace if the fault recurs."},
-    "VELOCITY":                 {"cause": "velocity error — motor exceeded its velocity limit.", "fix": "check for an unexpected collision/obstruction, then re-enable."},
-    "CURRENT":                  {"cause": "current error — overcurrent detected.", "fix": "check for a mechanical jam on this joint before re-enabling."},
-    "ESTOP_MOTOR":              {"cause": "e-stop error reported by the motor driver.", "fix": "check the motor driver's own e-stop input wiring."},
-    "WATCHDOG":                 {"cause": "watchdog error — motor did not receive a command in time.", "fix": "check CAN wiring/power to the joint; re-enable once the fault clears."},
-
-    # Per-joint CAN communication errors
-    "CAN_LOST":                 {"cause": "CAN connection lost — no data received for too long.", "fix": "check CAN bus wiring/termination and joint power."},
-    "CAN_STALE":                {"cause": "CAN data is getting stale — motor may be slow to respond.", "fix": "check CAN bus load/wiring; usually resolves on its own."},
-
-    # Homing
-    "NOT_HOMED":                {"cause": "robot is not homed — home the robot before operating.", "fix": "run the home command."},
-    "HOMING_FAILED":            {"cause": "homing failed — could not find the endstop.", "fix": "check the endstop/limit switch wiring for this joint, then retry homing."},
-
-    # Gripper errors
-    "GRIPPER_DISCONNECTED":     {"cause": "gripper is not connected — no CAN reply from the gripper.", "fix": "check the gripper's CAN wiring/power."},
-    "GRIPPER_TIMEOUT":          {"cause": "gripper timeout error — gripper did not respond in time.", "fix": "check gripper CAN wiring/power."},
-    "GRIPPER_ESTOP":            {"cause": "gripper e-stop error — gripper received an e-stop signal.", "fix": "clear the gripper's e-stop condition."},
-    "GRIPPER_ERROR":            {"cause": "gripper reported a general fault.", "fix": "check logs/high_level.log for detail; power-cycle the gripper if it recurs."},
-
-    # Gripper motor-level errors (same faults as arm motors, reported by the gripper's motor driver)
-    "GRIPPER_MOTOR_TEMPERATURE": {"cause": "gripper motor is overheating.", "fix": "let the gripper motor cool down before re-enabling."},
-    "GRIPPER_MOTOR_ENCODER":     {"cause": "gripper motor encoder error — position signal is lost or corrupted.", "fix": "check the gripper's encoder cable/connector."},
-    "GRIPPER_MOTOR_VBUS":        {"cause": "gripper motor bus voltage error — supply voltage is out of range.", "fix": "check the power supply and bus wiring to the gripper."},
-    "GRIPPER_MOTOR_DRIVER":      {"cause": "gripper motor driver fault — internal hardware error.", "fix": "power-cycle the gripper driver; replace if the fault recurs."},
-    "GRIPPER_MOTOR_VELOCITY":    {"cause": "gripper motor velocity error — exceeded velocity limit.", "fix": "check for an obstruction in the gripper before re-enabling."},
-    "GRIPPER_MOTOR_CURRENT":     {"cause": "gripper motor current error — overcurrent detected.", "fix": "check for a mechanical jam in the gripper before re-enabling."},
-    "GRIPPER_MOTOR_ESTOP":       {"cause": "gripper motor e-stop error reported by the motor driver.", "fix": "check the gripper motor driver's own e-stop input wiring."},
-    "GRIPPER_MOTOR_WATCHDOG":    {"cause": "gripper motor watchdog error — motor did not receive a command in time.", "fix": "check CAN wiring/power to the gripper; re-enable once the fault clears."},
-}
+# Keys (or key suffixes: "J3:CAN_STALE") that are warnings only — they do not set error_active and leave the latch
+# when their condition ends. Read from the catalog's kind since 2026-11-15: the hand-kept list it replaced missed
+# COMMAND_JUMP_WARNING (2026-10-27), so the command check's warn mode would have disabled the robot at its first
+# warning. Every key of the old list is a catalog warning; the four catalog warnings it lacked besides that one are
+# activity-log events that never reach this module.
+_WARNING_SUFFIXES = tuple(sorted(k for k, v in CATALOG.items() if v["kind"] == "warning"))
 
 
 def _cause_text(short_key: str, fallback: str) -> str:
-    """Cause string for log text — short_keys not in the catalog fall back to the raw key."""
+    """The key's catalog TITLE with its number and code — "Drive watchdog tripped (2103 WATCHDOG)" — for the error
+    list and RTI.log (2026-10-15, the message standard; the cause / effect / fix are looked up by whoever shows
+    them). A key not in the catalog falls back to the raw key."""
     entry = ERROR_DESCRIPTIONS.get(short_key)
-    return entry["cause"] if entry else fallback
+    return f"{entry['title']} ({entry['number']} {short_key})" if entry else fallback
 
 
 # ---------------------------------------------------------------------------
-# Motor error field names — single source of truth used by both the deque
-# zeroing (Motor_errors_data entries) and the shared-memory zeroing.
+# Motor error field names in the poll deques (Motor_errors_data entries), zeroed when the clear is sent. The
+# shared-memory flags are no longer zeroed after the settle (review C3, 2026-11-20): they mirror these entries.
 # ---------------------------------------------------------------------------
 _MOTOR_ERROR_DEQUE_KEYS = (
     "temperature_error", "encoder_error", "vbus_error",  "driver_error",
     "velocity_error",    "current_error", "estop_error", "watchdog_error",
 )
-# Corresponding shared_data.motor keys (same names with "motor_" prefix).
-_MOTOR_ERROR_SHARED_KEYS = tuple(f"motor_{k}" for k in _MOTOR_ERROR_DEQUE_KEYS)
 
-# Gripper error fields in Gripper_data deques → shared_data.gripper keys.
+# Gripper error fields in Gripper_data deques.
 _GRIPPER_ERROR_DEQUE_KEYS  = ("g_tim_err", "g_estop_err", "g_err")
-_GRIPPER_ERROR_SHARED_KEYS = ("gripper_timeout_error", "gripper_estop_error", "gripper_error")
-
-# Gripper motor-level error fields in shared_data.gripper (same faults as arm motors).
-# Note: temp and encoder use shortened names (temp_error, enc_error) in shared memory.
-_GRIPPER_MOTOR_ERROR_SHARED_KEYS = (
-    "gripper_motor_temp_error",     "gripper_motor_enc_error",
-    "gripper_motor_vbus_error",     "gripper_motor_driver_error",
-    "gripper_motor_velocity_error", "gripper_motor_current_error",
-    "gripper_motor_estop_error",    "gripper_motor_watchdog_error",
-)
 
 
 def _joint_key(joint_index: int, short_key: str) -> str:
-    """Build a unique error key for a per-joint error, e.g. 'J2:TEMPERATURE'."""
-    return f"J{joint_index}:{short_key}"
+    """Build a unique error key for a per-joint error from its 0-based index, e.g. index 2 -> 'J3:TEMPERATURE'. The key
+    names the joint 1-based, J1..J6, like everything else the robot shows (2026-10-09, user: an error on J3 was reported
+    as J2 — the keys used to be 0-based)."""
+    return f"J{joint_index + 1}:{short_key}"
 
 
 def send_clear_errors(
@@ -187,9 +164,10 @@ def send_clear_errors(
     send_repeats: int = 1,
     Gripper_data=None,
     active_CAN_gripper: int = 0,
+    all_motors: bool = False,
 ):
     """
-    Send CAN clear-error commands to motors with active errors and zero
+    Send CAN clear-error commands to motors with active errors (every motor with `all_motors`) and zero
     stale deque data so the next update_motor_and_gripper_data tick reads 0
     instead of pre-clear poll values.
 
@@ -207,9 +185,12 @@ def send_clear_errors(
         send_repeats:       How many times to send Send_Clear_Error() per motor.
         Gripper_data:       Per-node deques of gripper CAN dicts (pass when gripper present).
         active_CAN_gripper: 1 if a CAN gripper is configured, 0 if not.
+        all_motors:         clear every joint motor, not only those showing an error — RTI's start (2026-10-05):
+                            the drivers carry the watchdog fault the LAST run's end left them, and before the loop
+                            has read any status, global_motor_error does not show it yet.
     """
     for i in range(joint_num):
-        if shared_data.motor['global_motor_error'][i] != 0:
+        if all_motors or shared_data.motor['global_motor_error'][i] != 0:
             for _ in range(send_repeats):
                 Motor[i].Send_Clear_Error()
         for entry in Motor_errors_data[i]:
@@ -233,21 +214,20 @@ def tick_clear_countdown(
     countdown: int,
     latched_errors: set,
     shared_data,
-    active_CAN_gripper: int = 0,
 ) -> tuple:
     """
     Decrement the clear-error settle countdown.  When it reaches zero, wipe
-    the error latch and zero shared motor and gripper error flags so
-    check_errors() gets a clean read on the same tick.
+    the errors that were latched when Clear Errors was pressed (review C3,
+    2026-11-20: one that latched during the settle stays).
 
-    Any error that is still genuinely present in the hardware will be written
-    back by the next poll cycle and re-latched by check_errors() automatically.
+    An error that is still present is re-latched by check_errors() on the same
+    tick: the drives' fault flags hold only what they reported since the clear
+    was sent (its poll entries were zeroed then), so they are not zeroed here.
 
     Args:
         countdown:          Current countdown value (ticks remaining).
         latched_errors:     The current latched error set.
         shared_data:        Shared memory module.
-        active_CAN_gripper: 1 if a CAN gripper is configured, 0 if not.
 
     Returns:
         (new_countdown, new_latched_errors)
@@ -257,34 +237,61 @@ def tick_clear_countdown(
 
     countdown -= 1
     if countdown == 0:
-        latched_errors = clear_errors(latched_errors, shared_data)
-        for k in _MOTOR_ERROR_SHARED_KEYS:
-            shared_data.motor[k][:] = 0
-        if active_CAN_gripper:
-            for k in _GRIPPER_ERROR_SHARED_KEYS:
-                shared_data.gripper[k][:] = 0
-            for k in _GRIPPER_MOTOR_ERROR_SHARED_KEYS:
-                shared_data.gripper[k][:] = 0
-        logging.info(
-            "[ERRORS] Settle period complete — latch and error flags cleared. "
-            "check_errors() will re-latch any still-active faults on the next poll cycle."
+        # Review C3 (2026-11-20): only what was latched when Clear Errors was pressed is wiped — an error that latched
+        # once during the settle (a homing failure, an RTI refusal) used to vanish here, leaving the robot disabled
+        # with no error shown. And the drives' / the gripper's fault flags are NOT zeroed any more: the clear zeroed
+        # their poll entries when it was sent, so after the settle they hold only what the drives reported SINCE
+        # (refreshed every 5 ticks). Zeroing them made a persisting fault read "no error, IDLE" for up to 5 ticks,
+        # then latch again with the error tune and the gripper freeze a second time.
+        global _clear_snapshot
+        keys, _clear_snapshot = _clear_snapshot, None
+        latched_errors = clear_errors(latched_errors, shared_data, keys=keys)
+        logger.info(
+            "Settle period complete — the errors latched at Clear Errors are cleared. "
+            "check_errors() re-latches any fault that is still present."
         )
     return countdown, latched_errors
 
 
-def clear_errors(latched_errors: set, shared_data=None) -> set:
-    """
-    Wipe the error latch. Called when the user presses "Clear Errors".
+# The keys latched when Clear Errors was pressed (review C3): set by note_clear (the dashboard's signal, RTI's
+# clear_errors command), wiped by tick_clear_countdown. None = wipe every key.
+_clear_snapshot = None
 
-    Also zeros CAN_node_connection_error in shared memory so that motors/gripper
-    that have since recovered are not immediately re-latched. Any nodes that are
-    still actually silent will re-set their CAN_node_connection_error within
-    ~50 ticks and re-latch the error automatically.
+
+def note_clear(latched_errors):
+    """Clear Errors was pressed: remember what is latched NOW — only that is wiped once the settle is over (review C3,
+    2026-11-20). Every path that starts the settle calls it; a second press during the settle takes the latch again,
+    which still holds the first press's keys (they are wiped only at the end)."""
+    global _clear_snapshot
+    _clear_snapshot = frozenset(latched_errors)
+
+
+def clear_errors(latched_errors: set, shared_data=None, keys=None) -> set:
     """
-    latched_errors.clear()
+    Wipe the error latch. Called when the user presses "Clear Errors" (after the settle).
+
+    keys (review C3, 2026-11-20): the keys to wipe — those latched when Clear Errors was pressed; an error that latched
+    during the settle stays. None = every key.
+
+    Also zeros CAN_node_connection_error in shared memory for every node that answers again, so that motors / the
+    gripper that have recovered are not immediately re-latched. A node still silent (its live old_data_warning set:
+    no data for 10 ticks) keeps its flag — zeroing it made the robot read "no error, IDLE" for one tick and then latch
+    the loss again (review C3).
+    """
+    if keys is None:
+        latched_errors.clear()
+    else:
+        kept = latched_errors - keys
+        latched_errors.difference_update(keys)
+        if kept:
+            logger.warning("Errors latched during the clear's settle are kept: %s", ", ".join(sorted(kept)))
     if shared_data is not None:
-        shared_data.rti["CAN_node_connection_error"][:] = 0
-    logging.info("[ERRORS] Error latch cleared by user. Active errors will re-latch immediately.")
+        flags = shared_data.rti["CAN_node_connection_error"]
+        silent = shared_data.rti["old_data_warning"]
+        for i in range(len(flags)):
+            if not silent[i]:
+                flags[i] = 0
+    logger.info("Error latch cleared by user. Active errors will re-latch immediately.")
     return latched_errors
 
 
@@ -302,17 +309,19 @@ class ExecLinkWatchdog:
         self._timeout_ticks = timeout_ticks
         self._last_hb = None
         self._last_change_tick = 0
+        self.stale = False        # the heartbeat stalled, whatever the mode (the jog's dead-man reads it, 2026-11-18)
 
     def update(self, heartbeat: float, tick: int, in_exec: bool, samples_remaining: float) -> bool:
         if heartbeat != self._last_hb:
             self._last_hb = heartbeat
             self._last_change_tick = tick
         stale = (tick - self._last_change_tick) > self._timeout_ticks
+        self.stale = stale
         return stale and in_exec and samples_remaining > 0.0
 
 
 class LoopDegradationMonitor:
-    """Trips when the RT loop's p99 period stays above nominal for too long.
+    """Trips when the RT loop's p99 period stays above nominal for too long, or one tick stalls.
 
     Stateful — it counts how long p99 has been out of band, so it lives across RTI ticks
     (instantiate once, call update() each tick).
@@ -322,6 +331,9 @@ class LoopDegradationMonitor:
     window and never moves the 99th), while a genuine sustained degradation moves it within
     ~2 s. That is exactly the difference between "a log write took a while" and "this loop
     is not meeting its deadline any more".
+
+    A single tick longer than error_tick_factor x nominal is critical on its own: that is a stall, not a
+    slow burst (2026-10-01: bursts up to 5.5 ms are normal on the Pi 5 when other cores move memory).
 
     warmup_ticks gates it until the rolling window holds only post-boot samples. Without it
     the boot transients the stats are explicitly wiped for (RTI's tick 8 selfcheck, the
@@ -333,15 +345,18 @@ class LoopDegradationMonitor:
     def __init__(self, delta_t: float, warmup_ticks: int,
                  warn_factor: float = LOOP_WARN_PERIOD_FACTOR,
                  error_factor: float = LOOP_ERROR_PERIOD_FACTOR,
-                 sustain_s: float = LOOP_ERROR_SUSTAIN_S):
+                 sustain_s: float = LOOP_ERROR_SUSTAIN_S,
+                 error_tick_factor: float = LOOP_ERROR_TICK_FACTOR):
         self._warn_period   = delta_t * warn_factor
         self._error_period  = delta_t * error_factor
+        self._stall_period  = delta_t * error_tick_factor
         self._sustain_ticks = max(1, int(round(sustain_s / delta_t))) if delta_t > 0 else 1
         self._warmup_ticks  = warmup_ticks
         self._over_since    = None
 
-    def update(self, p99_period: float, tick: int) -> tuple:
-        """Returns (degraded, critical): the warning flag and the latching-error flag."""
+    def update(self, p99_period: float, tick: int, period: float = 0.0) -> tuple:
+        """Returns (degraded, critical): the warning flag and the latching-error flag. `period` is this
+        tick's own loop period (the single-tick stall check)."""
         if tick <= self._warmup_ticks:
             self._over_since = None
             return False, False
@@ -356,47 +371,66 @@ class LoopDegradationMonitor:
             self._over_since = None
             critical = False
 
-        return degraded, critical
+        return degraded, critical or period > self._stall_period
 
 
-def check_errors(
-    shared_data,
-    joint_num: int,
-    latched_errors: set,
-    estop_active: bool,
-    active_CAN_gripper: int = 0,
-    exec_link_lost: bool = False,
-    rti_link_lost: bool = False,
-    loop_degraded: bool = False,
-    loop_critical: bool = False,
-) -> tuple:
-    """
-    Inspect all error sources and update the latched error set.
+# ---------------------------------------------------------------------------
+# Per-tick error collection — one function per error family (split out of check_errors() on 2026-10-03,
+# Phase 5; the bodies are the former sections verbatim). Each adds its keys to `current_errors`.
+# ---------------------------------------------------------------------------
 
-    Logs exactly once when an error first appears. Errors stay latched until
-    clear_errors() is called — they do NOT auto-remove when the condition clears.
+# Motor driver error flags: (shared_data.motor field, error key). Module constants — check_errors() used to
+# rebuild them as lists on every tick (the hot-path allocation rule).
+_MOTOR_ERROR_FIELDS = (
+    ("motor_temperature_error", "TEMPERATURE"),
+    ("motor_encoder_error",     "ENCODER"),
+    ("motor_vbus_error",        "VBUS"),
+    ("motor_driver_error",      "DRIVER"),
+    ("motor_velocity_error",    "VELOCITY"),
+    ("motor_current_error",     "CURRENT"),
+    ("motor_estop_error",       "ESTOP_MOTOR"),
+    ("motor_watchdog_error",    "WATCHDOG"),
+)
 
-    Args:
-        shared_data:        The shared memory object (from data.shared_data).
-        joint_num:          Number of joints on the robot.
-        latched_errors:     The set returned by the previous call (pass set() on the first call).
-        estop_active:       Result of check_estop_active() — passed in so this module
-                            stays independent of the GPIO import.
-        active_CAN_gripper: 1 if a CAN gripper is configured, 0 if not.
+# A drive fault none of the flags above names is latched (NOT_CALIBRATED / DRIVE_FAULT) once it has lasted this many
+# ticks (0.2 s at 250 Hz; 2026-11-15): the flags arrive by round-robin ~84 ms after the drive's live fault bit.
+UNNAMED_FAULT_TICKS = 50
+_unnamed_fault_ticks = [0] * 16          # per CAN node (allocated once: _collect_motor_errors runs every tick)
 
-    Returns:
-        (error_active: bool, latched_errors: set)
-        Pass latched_errors back on the next call.
-    """
+# Motor-level faults from the gripper's motor driver (same as arm motors): (shared_data.gripper field, error key).
+_GRIPPER_MOTOR_ERROR_FIELDS = (
+    ("gripper_motor_temp_error",     "GRIPPER_MOTOR_TEMPERATURE"),
+    ("gripper_motor_enc_error",      "GRIPPER_MOTOR_ENCODER"),
+    ("gripper_motor_vbus_error",     "GRIPPER_MOTOR_VBUS"),
+    ("gripper_motor_driver_error",   "GRIPPER_MOTOR_DRIVER"),
+    ("gripper_motor_velocity_error", "GRIPPER_MOTOR_VELOCITY"),
+    ("gripper_motor_current_error",  "GRIPPER_MOTOR_CURRENT"),
+    ("gripper_motor_estop_error",    "GRIPPER_MOTOR_ESTOP"),
+    ("gripper_motor_watchdog_error", "GRIPPER_MOTOR_WATCHDOG"),
+)
 
-    current_errors = set()
 
+def _collect_system_errors(shared_data, current_errors, estop_active, exec_link_lost, rti_link_lost, rti_errors,
+                           loop_degraded, loop_critical, monitor_errors, monitor_warnings, can_warnings=(),
+                           config_warnings=(), estop_channel_fault=False, disk_low=False, process_hung=()):
+    """E-STOP, the EXEC / RTI link watchdogs, RT loop health and the safety monitor's events. The caller
+    pre-computes every flag; this only turns them into keys."""
     # ------------------------------------------------------------------
     # E-STOP
     # ------------------------------------------------------------------
     if estop_active:
         sw_flag = bool(shared_data.rti["software_estop"][0])
         current_errors.add("SW_ESTOP" if sw_flag else "ESTOP")
+    # The two channels disagreed past the limit (a broken wire or contact): its own key next to ESTOP, so the error
+    # list says why the E-stop reads pressed (review D15, 2026-11-20; it was a log line only).
+    if estop_channel_fault:
+        current_errors.add("ESTOP_CHANNEL_FAULT")
+    # The SD card nearly full (review I6, 2026-11-20): the supervisor's flag; a live warning, gone when space is freed
+    if disk_low:
+        current_errors.add("DISK_LOW_WARNING")
+    # A program stuck but alive (review I4, 2026-11-22): the supervisor's flag as keys, P_<NAME>:PROCESS_HUNG_WARNING
+    if process_hung:
+        current_errors.update(process_hung)
 
     # ------------------------------------------------------------------
     # EXEC control-link lost — command_executor went silent while EXEC motion
@@ -418,6 +452,10 @@ def check_errors(
     # ever latched. Caught on hardware 2026-08-02 by 25_rti_comm.py --test-timeout.
     if rti_link_lost:
         current_errors.add("RTI_LINK_LOST")
+    # The RTI handler's strict command checks (J{i}:RTI_POSITION_LIMIT / _VELOCITY_ / _ACCELERATION_ / _JERK_LIMIT,
+    # 2026-10-11): raised once the controlled stop has brought the arm to rest; latched like RTI_LINK_LOST.
+    if rti_errors:
+        current_errors.update(rti_errors)
 
     # ------------------------------------------------------------------
     # RT loop health (caller pre-computes both from LoopDegradationMonitor).
@@ -431,21 +469,29 @@ def check_errors(
     if loop_critical:
         current_errors.add("LOOP_CRITICAL")
 
+    # Safety monitor trips (utility/safety_monitor.py). EVENTS, reported on the tick they fire and
+    # never again for the same excursion, so they reach the latch exactly once and stay there until
+    # clear_errors — hard errors like the E-STOP.
+    if monitor_errors:
+        current_errors.update(monitor_errors)
+    if monitor_warnings:
+        current_errors.update(monitor_warnings)
+    # J{i}:CAN_REPLY_MISSED_WARNING (utility/can_reply_monitor.py, 2026-10-12): live, warn-only.
+    if can_warnings:
+        current_errors.update(can_warnings)
+    # What RTI's start found in the configuration (2026-11-15: J{i}:KT_MISMATCH_WARNING, utility/kt_init.py): live
+    # for the whole run, warn-only — they end with the run that found them.
+    if config_warnings:
+        current_errors.update(config_warnings)
+
+
+def _collect_motor_errors(shared_data, joint_num, current_errors):
+    """Motor driver faults per joint, trusted only while the motor's LIVE aggregate fault bit is set."""
     # ------------------------------------------------------------------
     # Motor driver errors (per joint)
     # These come from the motor over CAN and are updated every ~20 ticks.
     # A motor in error enters idle mode and can no longer hold position.
     # ------------------------------------------------------------------
-    motor_error_fields = [
-        ("motor_temperature_error", "TEMPERATURE"),
-        ("motor_encoder_error",     "ENCODER"),
-        ("motor_vbus_error",        "VBUS"),
-        ("motor_driver_error",      "DRIVER"),
-        ("motor_velocity_error",    "VELOCITY"),
-        ("motor_current_error",     "CURRENT"),
-        ("motor_estop_error",       "ESTOP_MOTOR"),
-        ("motor_watchdog_error",    "WATCHDOG"),
-    ]
 
     for i in range(joint_num):
         # Trust the motor's LIVE aggregate fault bit over the slow per-type breakdown.
@@ -464,11 +510,28 @@ def check_errors(
         # Note the flags init to -1 (unknown, pre-first-reply), which is != 0 and so does NOT
         # suppress — unknown stays conservative.
         if shared_data.motor['global_motor_error'][i] == 0:
+            _unnamed_fault_ticks[i] = 0
             continue
-        for field, short_key in motor_error_fields:
+        named = False
+        for field, short_key in _MOTOR_ERROR_FIELDS:
             if shared_data.motor[field][i]:
                 current_errors.add(_joint_key(i, short_key))
+                named = True
+        # A fault none of the flags above names (2026-11-15: firmware 110's "not calibrated" sets the drive's fault
+        # without them; so does its wrong-product lock) latched nothing: the joint stopped with no named cause. It is
+        # named once it has lasted UNNAMED_FAULT_TICKS — the per-type flags come by round-robin ~84 ms after the live
+        # bit, so a real named fault is never mistaken for it.
+        if named:
+            _unnamed_fault_ticks[i] = 0
+            continue
+        _unnamed_fault_ticks[i] += 1
+        if _unnamed_fault_ticks[i] >= UNNAMED_FAULT_TICKS:
+            current_errors.add(_joint_key(i, "NOT_CALIBRATED" if shared_data.motor['motor_calibrated'][i] == 0
+                                          else "DRIVE_FAULT"))
 
+
+def _collect_can_errors(shared_data, joint_num, current_errors):
+    """CAN connection health per joint: CAN_LOST (hard error), CAN_STALE (warning)."""
     # ------------------------------------------------------------------
     # CAN connection health (per joint)
     # ------------------------------------------------------------------
@@ -482,65 +545,131 @@ def check_errors(
         if shared_data.rti["old_data_warning"][i]:
             current_errors.add(_joint_key(i, "CAN_STALE"))
 
+
+def _collect_homing_errors(shared_data, current_errors, homing_errors=None):
+    """NOT_HOMED (a general warning), and the homing failures the controller reported (J{n}:HOMING_FAILED /
+    GRIPPER_HOMING_FAILED — hard errors since 2026-10-14, user). They used to be read from homing_status == 3 as a
+    warning, which the homing dispatch reset to 0 in the same tick: the error list never showed a failed homing."""
     # ------------------------------------------------------------------
     # Homing state — general warning when robot is not homed
     # ------------------------------------------------------------------
     if shared_data.homed_state.get() != "HOMED":
         current_errors.add("NOT_HOMED")
+    if homing_errors:
+        current_errors.update(homing_errors)
 
-    # ------------------------------------------------------------------
-    # Homing status (per joint)
-    # homing_status values: 0=idle, 1=running, 2=done, 3=failed
-    # ------------------------------------------------------------------
-    for i in range(joint_num):
-        if shared_data.rti["homing_status"][i] == 3:
-            current_errors.add(_joint_key(i, "HOMING_FAILED"))
 
+def _collect_gripper_errors(shared_data, joint_num, current_errors, faults=True):
+    """Gripper node, gripper and gripper-motor faults. Only called when a CAN gripper is configured.
+    `faults` False: only the disconnection — the gripper's own fault bits are not read (RTI's start settle)."""
     # ------------------------------------------------------------------
     # Gripper errors (only checked when a CAN gripper is configured)
     # ------------------------------------------------------------------
+    # Disconnection: gripper node has been silent for ~50 ticks.
+    # Uses CAN_node_connection_error[joint_num] — same threshold as joint motors.
+    # This is much more robust than the per-tick received_ids check, which would
+    # falsely report a disconnect on every single missed tick.
+    if shared_data.rti["CAN_node_connection_error"][joint_num]:
+        current_errors.add("GRIPPER_DISCONNECTED")
+    if not faults:
+        return
+
+    # Fault bits reported by the gripper itself over CAN.
+    if shared_data.gripper["gripper_timeout_error"][0]:
+        current_errors.add("GRIPPER_TIMEOUT")
+    if shared_data.gripper["gripper_estop_error"][0]:
+        current_errors.add("GRIPPER_ESTOP")
+
+    # The gripper's live aggregate fault bit. Read from node_error_bits, NOT from
+    # shared_data.gripper['gripper_error']: that one is only refreshed by gripper-status
+    # replies, so in MOTOR mode (where the gripper is driven with Send_data_pack_1 and answers
+    # with DATA_PACK instead) it holds whatever firmware mode last saw — stale forever.
+    # node_error_bits comes off the CAN ID of every reply, so it is live in both modes.
+    _gripper_faulted = shared_data.rti["node_error_bits"][joint_num] != 0
+    if _gripper_faulted:
+        current_errors.add("GRIPPER_ERROR")
+
+    # Motor-level faults from the gripper's motor driver (same as arm motors).
+    # Same rule as the arm joints: these per-type flags are the SLOW round-robin breakdown, so
+    # only trust them while the gripper's live fault bit confirms a fault. Without this the
+    # gripper had the arm's "Clear Errors needs two presses" race — a stale pre-clear reading
+    # refilling its deque and surviving the latch wipe.
+    if _gripper_faulted:
+        for field, error_key in _GRIPPER_MOTOR_ERROR_FIELDS:
+            if shared_data.gripper[field][0]:
+                current_errors.add(error_key)
+
+
+def _log_new_error(key):
+    """Log an error the first time it appears — a warning key at WARNING, everything else at ERROR.
+    "Joint 3: Drive watchdog tripped (2103 WATCHDOG)". The warning keys are _WARNING_SUFFIXES — the ONE list; until
+    2026-10-15 this function had its own two lists, and LOOP_DEGRADED (a warning) was logged at ERROR."""
+    short_key = key.split(":", 1)[-1]          # strips the "J{i}:" / "Z_{zone}:" prefix if present
+    description = _cause_text(short_key, key)
+    where = _where(key)
+    text = f"{where[0].upper()}{where[1:]}: {description}" if where else description
+    (logger.warning if short_key in _WARNING_SUFFIXES else logger.error)(text)
+
+
+def check_errors(
+    shared_data,
+    joint_num: int,
+    latched_errors: set,
+    estop_active: bool,
+    active_CAN_gripper: int = 0,
+    exec_link_lost: bool = False,
+    rti_link_lost: bool = False,
+    loop_degraded: bool = False,
+    loop_critical: bool = False,
+    monitor_errors=(),
+    monitor_warnings=(),
+    driver_faults: bool = True,
+    rti_errors=(),
+    can_warnings=(),
+    homing_errors=None,
+    config_warnings=(),
+    estop_channel_fault: bool = False,
+    disk_low: bool = False,
+    process_hung: tuple = (),
+) -> tuple:
+    """
+    Inspect all error sources and update the latched error set.
+
+    Logs exactly once when an error first appears. Errors stay latched until
+    clear_errors() is called — they do NOT auto-remove when the condition clears.
+
+    Args:
+        shared_data:        The shared memory object (from data.shared_data).
+        joint_num:          Number of joints on the robot.
+        latched_errors:     The set returned by the previous call (pass set() on the first call).
+        estop_active:       Result of check_estop_active() — passed in so this module
+                            stays independent of the GPIO import.
+        estop_channel_fault: Result of gpio_handler.estop_channel_fault() (review D15): ESTOP_CHANNEL_FAULT.
+        disk_low:           The supervisor's rti['disk_low'][0] (review I6): DISK_LOW_WARNING.
+        process_hung:       P_<NAME>:PROCESS_HUNG_WARNING keys of the programs the supervisor finds stuck (review
+                            I4; rti['process_hung'], read by RTI).
+        active_CAN_gripper: 1 if a CAN gripper is configured, 0 if not.
+        driver_faults:      False = the faults the motor drivers and the gripper REPORT are not read (connection
+                            losses, the E-stop, the monitor and every system error still are). RTI passes False
+                            until the settle after its start-up clear (2026-10-05; at tick BOOT_CLEAR_TICK since
+                            2026-10-13) is over: the drivers report the watchdog trip the last run's end (and the
+                            set-up before tick 1) left them until that clear lands — not a fault of this run.
+
+    Returns:
+        (error_active: bool, latched_errors: set)
+        Pass latched_errors back on the next call.
+    """
+
+    current_errors = set()
+    _collect_system_errors(shared_data, current_errors, estop_active, exec_link_lost, rti_link_lost, rti_errors,
+                           loop_degraded, loop_critical, monitor_errors, monitor_warnings, can_warnings,
+                           config_warnings, estop_channel_fault, disk_low, process_hung)
+    if driver_faults:
+        _collect_motor_errors(shared_data, joint_num, current_errors)
+    _collect_can_errors(shared_data, joint_num, current_errors)
+    _collect_homing_errors(shared_data, current_errors, homing_errors)
     if active_CAN_gripper:
-        # Disconnection: gripper node has been silent for ~50 ticks.
-        # Uses CAN_node_connection_error[joint_num] — same threshold as joint motors.
-        # This is much more robust than the per-tick received_ids check, which would
-        # falsely report a disconnect on every single missed tick.
-        if shared_data.rti["CAN_node_connection_error"][joint_num]:
-            current_errors.add("GRIPPER_DISCONNECTED")
-
-        # Fault bits reported by the gripper itself over CAN.
-        if shared_data.gripper["gripper_timeout_error"][0]:
-            current_errors.add("GRIPPER_TIMEOUT")
-        if shared_data.gripper["gripper_estop_error"][0]:
-            current_errors.add("GRIPPER_ESTOP")
-
-        # The gripper's live aggregate fault bit. Read from node_error_bits, NOT from
-        # shared_data.gripper['gripper_error']: that one is only refreshed by gripper-status
-        # replies, so in MOTOR mode (where the gripper is driven with Send_data_pack_1 and answers
-        # with DATA_PACK instead) it holds whatever firmware mode last saw — stale forever.
-        # node_error_bits comes off the CAN ID of every reply, so it is live in both modes.
-        _gripper_faulted = shared_data.rti["node_error_bits"][joint_num] != 0
-        if _gripper_faulted:
-            current_errors.add("GRIPPER_ERROR")
-
-        # Motor-level faults from the gripper's motor driver (same as arm motors).
-        gripper_motor_error_fields = [
-            ("gripper_motor_temp_error",     "GRIPPER_MOTOR_TEMPERATURE"),
-            ("gripper_motor_enc_error",      "GRIPPER_MOTOR_ENCODER"),
-            ("gripper_motor_vbus_error",     "GRIPPER_MOTOR_VBUS"),
-            ("gripper_motor_driver_error",   "GRIPPER_MOTOR_DRIVER"),
-            ("gripper_motor_velocity_error", "GRIPPER_MOTOR_VELOCITY"),
-            ("gripper_motor_current_error",  "GRIPPER_MOTOR_CURRENT"),
-            ("gripper_motor_estop_error",    "GRIPPER_MOTOR_ESTOP"),
-            ("gripper_motor_watchdog_error", "GRIPPER_MOTOR_WATCHDOG"),
-        ]
-        # Same rule as the arm joints: these per-type flags are the SLOW round-robin breakdown, so
-        # only trust them while the gripper's live fault bit confirms a fault. Without this the
-        # gripper had the arm's "Clear Errors needs two presses" race — a stale pre-clear reading
-        # refilling its deque and surviving the latch wipe.
-        if _gripper_faulted:
-            for field, error_key in gripper_motor_error_fields:
-                if shared_data.gripper[field][0]:
-                    current_errors.add(error_key)
+        _collect_gripper_errors(shared_data, joint_num, current_errors, driver_faults)
 
     # ------------------------------------------------------------------
     # Drop resolved WARNINGS from the latch (hard errors are handled below).
@@ -561,30 +690,304 @@ def check_errors(
     # self-remove when the underlying condition goes away.
     # ------------------------------------------------------------------
     newly_appeared = current_errors - latched_errors
-
     for key in newly_appeared:
-        short_key = key.split(":", 1)[-1]          # strips the "J{i}:" prefix if present
-        description = _cause_text(short_key, key)
-        if key.startswith("J") and ":" in key:
-            joint_idx = key.split(":")[0][1:]      # e.g. "J2:TEMPERATURE" → "2"
-            if short_key in ("CAN_STALE", "HOMING_FAILED"):
-                logging.warning(f"[WARNING] Joint {joint_idx}: {description}")
-            else:
-                logging.error(f"[ERROR] Joint {joint_idx}: {description}")
-        elif short_key in ("NOT_HOMED",):
-            logging.warning(f"[WARNING] {description}")
-        else:
-            logging.error(f"[ERROR] {description}")
+        _log_new_error(key)
         latched_errors.add(key)
 
     # ------------------------------------------------------------------
     # Decide whether the robot is in a hard error state.
-    # CAN_STALE, HOMING_FAILED and NOT_HOMED are warnings only — they do not set error_active.
+    # CAN_STALE and NOT_HOMED are warnings only — they do not set error_active (HOMING_FAILED is an error since
+    # 2026-10-14).
     # ------------------------------------------------------------------
     hard_errors = {k for k in latched_errors if not k.endswith(_WARNING_SUFFIXES)}
     error_active = bool(hard_errors)
 
     return error_active, latched_errors
+
+
+# ---------------------------------------------------------------------------
+# The per-tick error processing, one step per function (split out of process_errors_tick() on 2026-10-03,
+# Phase 5; bodies verbatim). process_errors_tick() below is the order they run in.
+# ---------------------------------------------------------------------------
+
+def _handle_clear_signal(shared_data, Motor, Motor_errors_data, joint_num, clear_error_countdown,
+                         Gripper_data, active_CAN_gripper, latched_errors=None, quiet_bus=False):
+    """The clear-error signal: send the CAN clear to the errored motors, remember what is latched now (review C3: only
+    that is wiped after the settle) and start the settle countdown. Returns the countdown (unchanged when there was no
+    signal). quiet_bus (review C4, 2026-11-20: a maintenance mode — FLASHING): the latch only, no CAN clear."""
+    global _clear_snapshot
+    # ── Clear-error signal: send CAN clear to errored motors, start settle countdown ──
+    if shared_data.clear_error_signal.get() == "1":
+        if latched_errors is not None:
+            note_clear(latched_errors)
+        else:
+            _clear_snapshot = None              # no latch passed: wipe every key, as before
+        if not quiet_bus:
+            send_clear_errors(
+                shared_data, Motor, Motor_errors_data, joint_num, CLEAR_ERROR_SEND_REPEATS,
+                Gripper_data=Gripper_data, active_CAN_gripper=active_CAN_gripper,
+            )
+        clear_error_countdown = CLEAR_ERROR_SETTLE_TICKS
+        shared_data.clear_error_signal.set("0")
+        logger.info(
+            "the latch is cleared after the settle — no CAN clear sent: the bus stays quiet in a maintenance mode"
+            if quiet_bus else
+            f"CAN clear sent to errored motors. "
+            f"Settling for {CLEAR_ERROR_SETTLE_TICKS} ticks before wiping latch."
+        )
+    return clear_error_countdown
+
+
+def _invalidate_homing_on_errors(shared_data, latched_errors):
+    """A lost node or a position past an endstop means the position reference is gone: NOT HOMED."""
+    # ── CAN disconnect → invalidate homing ───────────────────────────────────
+    disconnect_errors = {
+        k for k in latched_errors
+        if k.endswith(":CAN_LOST") or k == "GRIPPER_DISCONNECTED"
+    }
+    if disconnect_errors and shared_data.homed_state.get() == "HOMED":
+        shared_data.homed_state.set("NOT HOMED")
+        shared_data.rti["homing_status"][:] = 0
+        logger.error(f"Connection lost ({disconnect_errors}) — homing invalidated.")
+        log_activity(get_rti_activity_logger(), "RTI", "warning", "HOMING_INVALIDATED",
+                     message=f"connection lost: {', '.join(sorted(disconnect_errors))}")
+
+    # ── Position past a physical endstop → the reference is wrong → invalidate homing ──
+    beyond = {k for k in latched_errors if k.endswith(":" + BEYOND_ENDSTOP)} if latched_errors else ()
+    if beyond and shared_data.homed_state.get() == "HOMED":
+        shared_data.homed_state.set("NOT HOMED")
+        shared_data.rti["homing_status"][:] = 0
+        logger.error(f"Measured position past an endstop ({beyond}) — the position reference "
+                      f"cannot be trusted; homing invalidated.")
+        log_activity(get_rti_activity_logger(), "RTI", "warning", "HOMING_INVALIDATED",
+                     message=f"measured past an endstop: {', '.join(sorted(beyond))}")
+
+
+def brakes_first(latched_errors) -> bool:
+    """True when `latched_errors` holds at least one hard error and every hard error in it is one the arm brakes for
+    before the hold (BRAKE_FIRST_KEYS, by the key's last part: "J2:OUT_OF_RANGE" -> OUT_OF_RANGE). Warnings do not
+    count."""
+    hard = False
+    for key in latched_errors:
+        if key.endswith(_WARNING_SUFFIXES):
+            continue
+        if key.rsplit(":", 1)[-1] not in BRAKE_FIRST_KEYS:
+            return False
+        hard = True
+    return hard
+
+
+def brake_before_hold(brake, mode, latched_errors, handler, dt) -> bool:
+    """The error pass's question while a hard error is latched and the robot is still in a mode that is not ACTIVE_ERROR
+    (2026-12-12, BRAKE_FIRST_KEYS): does the mode stay this tick, its handler braking (True), or does ACTIVE_ERROR's
+    hold begin (False)?
+
+    Args:
+        brake:          the brake's state, a dict {"ticks": n, "mode": m} the caller keeps: n = 0 no brake for this
+                        latch yet; n > 0 braking for n ticks in mode m; -1 this latch has had its brake, or holds
+                        without one. The caller sets n back to 0 once the errors are cleared.
+        mode:           the robot's mode (RobotMode).
+        latched_errors: the latched keys (warnings included; brakes_first skips them).
+        handler:        the mode's handler — brake_for_error() starts its brake, error_braked() is True at rest — or
+                        None.
+        dt:             the tick (s); the brake ends after ERROR_BRAKE_MAX_S.
+
+    The first call starts the brake when the mode is in BRAKE_FIRST_MODES and brakes_first(latched_errors); an arm that
+    is not moving holds at once. Each call after it ends the brake (False, logged once) when the handler is at rest, a
+    hard error not in BRAKE_FIRST_KEYS has latched since (it holds this tick), the mode changed, or the brake has run
+    ERROR_BRAKE_MAX_S. Cold: it runs only while an error is latched outside ACTIVE_ERROR — a brake, at most
+    ERROR_BRAKE_MAX_S."""
+    n = brake["ticks"]
+    if n < 0:
+        return False
+    if n == 0:
+        if mode not in BRAKE_FIRST_MODES or handler is None or not brakes_first(latched_errors):
+            brake["ticks"] = -1
+            return False
+        handler.brake_for_error()
+        if handler.error_braked():                # nothing moving: the hold at once, as before
+            brake["ticks"] = -1
+            return False
+        brake["ticks"], brake["mode"] = 1, mode
+        logger.warning("%s: braking at the quick stop in %s, then the hold",
+                       ", ".join(sorted(k for k in latched_errors if not k.endswith(_WARNING_SUFFIXES))),
+                       getattr(mode, "value", mode))
+        return True
+    if mode != brake["mode"]:
+        why = f"the mode changed to {getattr(mode, 'value', mode)}"
+    elif not brakes_first(latched_errors):
+        why = "an error that holds at once latched (" + ", ".join(sorted(
+            k for k in latched_errors
+            if not k.endswith(_WARNING_SUFFIXES) and k.rsplit(":", 1)[-1] not in BRAKE_FIRST_KEYS)) + ")"
+    elif handler is None or handler.error_braked():
+        why = None
+    elif n * dt >= ERROR_BRAKE_MAX_S:
+        why = f"still braking after {ERROR_BRAKE_MAX_S:.1f} s"
+    else:
+        brake["ticks"] = n + 1
+        return True
+    brake["ticks"] = -1
+    if why is None:
+        logger.warning("braked to rest in %.0f ms: ACTIVE_ERROR holds", n * dt * 1000.0)
+    else:
+        logger.warning("brake ended after %.0f ms, %s: ACTIVE_ERROR holds now", n * dt * 1000.0, why)
+    return False
+
+
+def _apply_error_mode(shared_data, Motor, joint_num, homing_ctrl, current_mode, error_active, latched_errors=(),
+                      brake_first=None):
+    """A hard error forces DISABLED and ACTIVE_ERROR (velocity-hold); errors cleared returns to IDLE. brake_first(mode,
+    latched_errors) -> bool (RTI's brake_before_hold, 2026-12-12): True keeps the mode this tick — the arm brakes before
+    the hold (the robot is DISABLED at once all the same). Returns the (possibly changed) mode."""
+    # ── Hard error → force DISABLED / ACTIVE_ERROR (velocity-hold) ─────────
+    if error_active and current_mode != RobotMode.BOOTING:
+        if shared_data.robot_state.get() != "DISABLED":
+            _was_enabled = shared_data.robot_state.get() == "ENABLED"
+            shared_data.robot_state.set("DISABLED")
+            logger.error("Error active — robot disabled.")
+            if _was_enabled:                   # nobody asked: the error did it (2026-10-15)
+                log_activity(get_rti_activity_logger(), "RTI", "info", "STATE_CHANGE",
+                             message="ENABLED → DISABLED: an error latched")
+        # KEEP_MODE_ON_ERROR (the MAINTENANCE_MODES and SAFETY_STOP) is exempt from the
+        # forced mode change — they still go DISABLED above (motors ARE limp), but they
+        # keep the mode.
+        #
+        # SAFETY_STOP since 2026-10-23 (user: "we should be able to off the motors
+        # anytime!"): state_machine.py allowed ACTIVE_ERROR → SAFETY_STOP for exactly the
+        # faulted robot, and this block reverted it after one tick — the same bug as
+        # FLASHING's below. An error latching WHILE limp no longer re-energises the arm
+        # either; release_safety_stop() then returns to IDLE, and the next tick here
+        # takes it to ACTIVE_ERROR while the error is still latched.
+        #
+        # Without this, FLASHING is unreachable in the exact case it exists for.
+        # A driver sitting in its bootloader answers nothing, which latches
+        # CAN_LOST; state_machine.py deliberately allows ACTIVE_ERROR → FLASHING
+        # for that reason, but this block ran every tick and dragged the mode
+        # straight back out, so the transition was accepted and then reverted
+        # ~4 ms later. Found on hardware 2026-08-04 (bench rig, boards faulting
+        # on absent encoders): RTI logged "→ RobotMode.FLASHING" four times while
+        # shared memory never left ACTIVE_ERROR and the bus never went quiet.
+        # The transition table alone cannot express this; only the per-tick
+        # handler can.
+        if (current_mode != RobotMode.ACTIVE_ERROR
+                and current_mode not in KEEP_MODE_ON_ERROR
+                and not (brake_first is not None and brake_first(current_mode, latched_errors))):
+            if current_mode == RobotMode.HOMING:
+                homing_ctrl.exit(Motor, joint_num)
+                # 2026-11-18 (review C7): an open homing question ends with the homing (the dialog kept reopening and
+                # Accept was refused), and the Joints table's per-joint flags go with homed_state
+                drop = getattr(homing_ctrl, "drop_question", None)
+                if drop is not None:
+                    drop(shared_data)
+                shared_data.homed_state.set("NOT HOMED")
+                shared_data.rti["homing_status"][:] = 0
+                if "joint_homed" in shared_data.rti:
+                    shared_data.rti["joint_homed"][:] = 0
+                logger.error("Error during homing — homing aborted, homed state cleared.")
+                log_activity(get_rti_activity_logger(), "RTI", "warning", "HOMING_ABORTED",
+                             message="an error latched during homing")
+                # Restore normal PID config in shared memory — homing_ctrl.exit() restores
+                # motor limits via CAN but error_checks bypasses _HomingDispatch.exit().
+                mc = getattr(homing_ctrl, '_motor_config', None)
+                if mc is not None:
+                    write_motor_config_to_shared(
+                        shared_data, joint_num,
+                        KPP=mc['KPP'], KPV=mc['KPV'], KIV=mc['KIV'],
+                        KPIQ=mc['KPIQ'], KIIQ=mc['KIIQ'],
+                        KP=mc['KP'], KD=mc['KD'],
+                        Ilim=mc['Ilim'], velocity_limit=mc['velocity_limit'],
+                    )
+            current_mode = RobotMode.ACTIVE_ERROR
+            shared_data.robot_mode.set(current_mode)
+            logger.error("Error active — entering ACTIVE_ERROR (velocity-hold).")
+    elif not error_active and current_mode == RobotMode.ACTIVE_ERROR:
+        current_mode = RobotMode.IDLE
+        shared_data.robot_mode.set(current_mode)
+        logger.info("Errors cleared — returning to IDLE.")
+    return current_mode
+
+
+def _update_error_metadata(shared_data, latched_errors, error_metadata, details=None, detail_of=None):
+    """Metadata (timestamp, tick, description, level) for newly latched keys — with an activity-log entry —
+    and removal for cleared ones. Returns True when anything changed. `details` {key: reason}: the reason of an error
+    that carries its own (a failed homing, 2026-10-14). `detail_of(key) -> str | None` (2026-10-15): the measured
+    value behind any other key — the safety monitor's trip value, a drive's temperature, the loop's period — asked
+    only for a key that latches THIS tick (cold), so its text costs the loop nothing on the other ticks."""
+    # ── Update error metadata: add new, prune cleared ────────────────────────
+    tick = int(shared_data.rti["loop_tick"][0])
+    existing_error_keys = set(error_metadata)
+    new_error_keys = latched_errors - existing_error_keys
+    cleared_error_keys = existing_error_keys - latched_errors
+    error_metadata_changed = bool(new_error_keys or cleared_error_keys)
+
+    if new_error_keys:
+        now = time.time()
+    for key in new_error_keys:
+        short_key   = key.split(":", 1)[-1]
+        description = _cause_text(short_key, key)
+        reason = details.get(key) if details else None
+        if reason is None and detail_of is not None:
+            try:
+                reason = detail_of(key)
+            except Exception as exc:           # a detail must never take the error pass down
+                logger.warning(f"detail of {key}: {exc}")
+        if reason:                             # "Joint homing failed: <reason> (4002 HOMING_FAILED)"
+            cat = ERROR_DESCRIPTIONS.get(short_key)
+            description = (f"{cat['title']}: {reason} ({cat['number']} {short_key})" if cat
+                           else f"{short_key}: {reason}")
+        level = "warning" if short_key in _WARNING_SUFFIXES else "error"
+        error_metadata[key] = {"timestamp": now, "tick": tick, "description": description, "level": level}
+        # Activity log — debounced per error (the full "J{i}:KEY") so a flapping/marginal fault can't spam the file
+        # (design doc §4); per code it was, so six joints latching one code made one entry (review C20 / F9,
+        # 2026-11-22). joint_idx folded into `message` since `code` in the catalog is the short_key.
+        if _activity_rate_limiter.allow(key, _ACTIVITY_MIN_INTERVAL):
+            joint_msg = _where(key)
+            if reason:
+                joint_msg = f"{joint_msg}: {reason}" if joint_msg else reason
+            log_activity(get_rti_activity_logger(), "RTI", level, short_key, message=joint_msg)
+    for key in cleared_error_keys:
+        del error_metadata[key]
+        # The clear, too (2026-10-15): same code as the latch, level info, so the activity log shows how long a
+        # fault lasted — a warning that clears itself, or the operator's Clear Errors. Debounced like the latch.
+        short_key = key.split(":", 1)[-1]
+        if _activity_rate_limiter.allow(key + "/cleared", _ACTIVITY_MIN_INTERVAL):
+            where = _where(key)
+            log_activity(get_rti_activity_logger(), "RTI", "info", short_key,
+                         message=f"{where}: cleared" if where else "cleared")
+    return error_metadata_changed
+
+
+_PROGRAM_WORDS = {"EXECUTOR": "the executor", "SELF_COLLISION": "the self-collision worker", "RECORDER": "the recorder",
+                  "DASHBOARD": "the dashboard", "CAMERA": "the camera server"}
+
+
+def _where(key):
+    """'joint 3' for "J3:KEY", 'zone x' for "Z_x:KEY", 'the gripper' for "GRIPPER:KEY", None for a robot-wide key."""
+    if key.startswith("GRIPPER:"):
+        return "the gripper"
+    if key.startswith("J") and ":" in key:
+        return f"joint {key.split(':')[0][1:]}"
+    if key.startswith("Z_") and ":" in key:
+        return f"zone {key.split(':')[0][2:]}"
+    if key.startswith("P_") and ":" in key:          # a program (review I4): P_RECORDER:PROCESS_HUNG_WARNING
+        name = key.split(":")[0][2:]
+        return _PROGRAM_WORDS.get(name, f"the {name.lower()}")
+    return None
+
+
+def _publish_error_list(shared_data, error_metadata):
+    """Write the rich error list to shared memory (sorted by timestamp), "NONE" when empty."""
+    # ── Publish rich error list to shared memory (sorted by timestamp) ────────
+    # SharedString.set_json() serializes and zero-fills the whole shared-memory
+    # block, so only publish on edge changes instead of every RT tick.
+    if error_metadata:
+        error_list = sorted(
+            [{"key": k, **v} for k, v in error_metadata.items()],
+            key=lambda e: e["timestamp"],
+        )
+        shared_data.error_state.set_json(error_list)
+    else:
+        shared_data.error_state.set_json("NONE")
 
 
 def process_errors_tick(
@@ -604,6 +1007,19 @@ def process_errors_tick(
     rti_link_lost: bool = False,
     loop_degraded: bool = False,
     loop_critical: bool = False,
+    monitor_errors=(),
+    monitor_warnings=(),
+    driver_faults: bool = True,
+    rti_errors=(),
+    can_warnings=(),
+    homing_errors=None,
+    detail_of=None,
+    config_warnings=(),
+    estop_channel_fault: bool = False,
+    disk_low: bool = False,
+    process_hung: tuple = (),
+    brake_first=None,
+    clear_waits: bool = False,
 ) -> tuple:
     """Run one tick of error processing in the RTI superloop.
 
@@ -623,27 +1039,31 @@ def process_errors_tick(
         current_mode:           Current RobotMode value.
         homing_ctrl:            HomingController instance (needed to abort homing on error).
         estop_active:           Result of check_estop_active() — pre-computed by caller.
-        Gripper_data:           Per-node deques of gripper CAN dicts.
+        estop_channel_fault:    gpio_handler.estop_channel_fault(), read after check_estop_active (review D15).
+        Gripper_data:          Per-node deques of gripper CAN dicts.
+        driver_faults:          False until the settle after RTI's start-up clear is over (check_errors).
+        homing_errors:          {key: reason} — the homing failures the controller reported (2026-10-14): latched
+                                as hard errors, the reason as their description and in the activity log. RTI passes
+                                each once (latched in that call; the latch keeps it until Clear Errors).
+        config_warnings:        Warning keys RTI's start found in the configuration (2026-11-15:
+                                J{i}:KT_MISMATCH_WARNING) — passed every tick, so they show for the whole run.
+        brake_first:            (mode, latched_errors) -> bool, or None (2026-12-12): asked while a hard error is
+                                latched outside ACTIVE_ERROR; True keeps the mode this tick, its handler braking before
+                                the hold (RTI passes brake_before_hold). None: ACTIVE_ERROR at once.
+        clear_waits:            True while that brake runs: a Clear Errors waits (its signal stays set) until the brake
+                                has ended in ACTIVE_ERROR, so a stopped program never stays behind in its mode.
 
     Returns:
         (clear_error_countdown, latched_errors, error_metadata, current_mode)
     """
-    # ── Clear-error signal: send CAN clear to errored motors, start settle countdown ──
-    if shared_data.clear_error_signal.get() == "1":
-        send_clear_errors(
-            shared_data, Motor, Motor_errors_data, joint_num, CLEAR_ERROR_SEND_REPEATS,
-            Gripper_data=Gripper_data, active_CAN_gripper=active_CAN_gripper,
-        )
-        clear_error_countdown = CLEAR_ERROR_SETTLE_TICKS
-        shared_data.clear_error_signal.set("0")
-        logging.info(
-            f"[ERRORS] CAN clear sent to errored motors. "
-            f"Settling for {CLEAR_ERROR_SETTLE_TICKS} ticks before wiping latch."
-        )
+    if not clear_waits:
+        clear_error_countdown = _handle_clear_signal(shared_data, Motor, Motor_errors_data, joint_num,
+                                                     clear_error_countdown, Gripper_data, active_CAN_gripper,
+                                                     latched_errors, quiet_bus=current_mode in MAINTENANCE_MODES)
 
     # ── Settle countdown: wipe latch only after N clean verification ticks ──
     clear_error_countdown, latched_errors = tick_clear_countdown(
-        clear_error_countdown, latched_errors, shared_data, active_CAN_gripper,
+        clear_error_countdown, latched_errors, shared_data,
     )
 
     # ── Detect errors ────────────────────────────────────────────────────────
@@ -655,99 +1075,27 @@ def process_errors_tick(
         rti_link_lost=rti_link_lost,
         loop_degraded=loop_degraded,
         loop_critical=loop_critical,
+        monitor_errors=monitor_errors,
+        monitor_warnings=monitor_warnings,
+        driver_faults=driver_faults,
+        rti_errors=rti_errors,
+        can_warnings=can_warnings,
+        homing_errors=homing_errors,
+        config_warnings=config_warnings,
+        estop_channel_fault=estop_channel_fault,
+        disk_low=disk_low,
+        process_hung=process_hung,
     )
     shared_data.rti["error_active"][0] = 1.0 if error_active else 0.0
+    # rti['safety_violation'] (the status event's "safety" field) finally means something: 1 while
+    # a safety-monitor error is latched.
+    monitor_latched = any(k.rsplit(":", 1)[-1] in MONITOR_KEYS for k in latched_errors) if latched_errors else False
+    shared_data.rti["safety_violation"][0] = 1.0 if monitor_latched else 0.0
 
-    # ── CAN disconnect → invalidate homing ───────────────────────────────────
-    disconnect_errors = {
-        k for k in latched_errors
-        if k.endswith(":CAN_LOST") or k == "GRIPPER_DISCONNECTED"
-    }
-    if disconnect_errors and shared_data.homed_state.get() == "HOMED":
-        shared_data.homed_state.set("NOT HOMED")
-        shared_data.rti["homing_status"][:] = 0
-        logging.error(f"[RTI] Connection lost ({disconnect_errors}) — homing invalidated.")
-
-    # ── Hard error → force DISABLED / ACTIVE_ERROR (velocity-hold) ─────────
-    if error_active and current_mode != RobotMode.BOOTING:
-        if shared_data.robot_state.get() != "DISABLED":
-            shared_data.robot_state.set("DISABLED")
-            logging.error("[RTI] Error active — robot disabled.")
-        # MAINTENANCE_MODES are exempt from the forced mode change — they still
-        # go DISABLED above (motors ARE limp), but they keep the mode.
-        #
-        # Without this, FLASHING is unreachable in the exact case it exists for.
-        # A driver sitting in its bootloader answers nothing, which latches
-        # CAN_LOST; state_machine.py deliberately allows ACTIVE_ERROR → FLASHING
-        # for that reason, but this block ran every tick and dragged the mode
-        # straight back out, so the transition was accepted and then reverted
-        # ~4 ms later. Found on hardware 2026-08-04 (bench rig, boards faulting
-        # on absent encoders): RTI logged "→ RobotMode.FLASHING" four times while
-        # shared memory never left ACTIVE_ERROR and the bus never went quiet.
-        # The transition table alone cannot express this; only the per-tick
-        # handler can.
-        if (current_mode != RobotMode.ACTIVE_ERROR
-                and current_mode not in MAINTENANCE_MODES):
-            if current_mode == RobotMode.HOMING:
-                homing_ctrl.exit(Motor, joint_num)
-                shared_data.homed_state.set("NOT HOMED")
-                shared_data.rti["homing_status"][:] = 0
-                logging.error("[RTI] Error during homing — homing aborted, homed state cleared.")
-                # Restore normal PID config in shared memory — homing_ctrl.exit() restores
-                # motor limits via CAN but error_checks bypasses _HomingDispatch.exit().
-                mc = getattr(homing_ctrl, '_motor_config', None)
-                if mc is not None:
-                    write_motor_config_to_shared(
-                        shared_data, joint_num,
-                        KPP=mc['KPP'], KPV=mc['KPV'], KIV=mc['KIV'],
-                        KPIQ=mc['KPIQ'], KIIQ=mc['KIIQ'],
-                        KP=mc['KP'], KD=mc['KD'],
-                        Ilim=mc['Ilim'], velocity_limit=mc['velocity_limit'],
-                    )
-            current_mode = RobotMode.ACTIVE_ERROR
-            shared_data.robot_mode.set(current_mode)
-            logging.error("[RTI] Error active — entering ACTIVE_ERROR (velocity-hold).")
-    elif not error_active and current_mode == RobotMode.ACTIVE_ERROR:
-        current_mode = RobotMode.IDLE
-        shared_data.robot_mode.set(current_mode)
-        logging.info("[RTI] Errors cleared — returning to IDLE.")
-
-    # ── Update error metadata: add new, prune cleared ────────────────────────
-    tick = int(shared_data.rti["loop_tick"][0])
-    existing_error_keys = set(error_metadata)
-    new_error_keys = latched_errors - existing_error_keys
-    cleared_error_keys = existing_error_keys - latched_errors
-    error_metadata_changed = bool(new_error_keys or cleared_error_keys)
-
-    if new_error_keys:
-        now = time.time()
-    for key in new_error_keys:
-        short_key   = key.split(":", 1)[-1]
-        description = _cause_text(short_key, key)
-        level = "warning" if short_key in _WARNING_SUFFIXES else "error"
-        error_metadata[key] = {"timestamp": now, "tick": tick, "description": description, "level": level}
-        # Activity log — debounced per-code so a flapping/marginal fault can't
-        # spam the file (design doc §4). joint_idx folded into `message` since
-        # `code` in the catalog is the short_key, not the "J{i}:KEY" form.
-        if _activity_rate_limiter.allow(short_key, _ACTIVITY_MIN_INTERVAL):
-            joint_msg = None
-            if key.startswith("J") and ":" in key:
-                joint_msg = f"joint {key.split(':')[0][1:]}"
-            log_activity(get_rti_activity_logger(), "RTI", level, short_key, message=joint_msg)
-    for key in cleared_error_keys:
-        del error_metadata[key]
-
-    # ── Publish rich error list to shared memory (sorted by timestamp) ────────
-    # SharedString.set_json() serializes and zero-fills the whole shared-memory
-    # block, so only publish on edge changes instead of every RT tick.
-    if error_metadata_changed:
-        if error_metadata:
-            error_list = sorted(
-                [{"key": k, **v} for k, v in error_metadata.items()],
-                key=lambda e: e["timestamp"],
-            )
-            shared_data.error_state.set_json(error_list)
-        else:
-            shared_data.error_state.set_json("NONE")
+    _invalidate_homing_on_errors(shared_data, latched_errors)
+    current_mode = _apply_error_mode(shared_data, Motor, joint_num, homing_ctrl, current_mode, error_active,
+                                     latched_errors, brake_first)
+    if _update_error_metadata(shared_data, latched_errors, error_metadata, homing_errors, detail_of):
+        _publish_error_list(shared_data, error_metadata)
 
     return clear_error_countdown, latched_errors, error_metadata, current_mode

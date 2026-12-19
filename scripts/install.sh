@@ -69,15 +69,53 @@ say "Creating virtual environment at ${VENV_DIR}"
 # shellcheck source=/dev/null
 source "${VENV_DIR}/bin/activate"
 
+# requirements-lock.txt (2026-12-11): every package at the version the robot box has, also the ones requirements.txt
+# does not name. It is pip's choice on the box (Linux aarch64, Python 3.11); another machine installs without it.
+LOCK="${ROOT_DIR}/requirements-lock.txt"
+LOCK_ARGS=()
+if [[ -f "${LOCK}" && "$(uname -m)" == "aarch64" ]] && python -c 'import sys; sys.exit(sys.version_info[:2] != (3, 11))'; then
+    LOCK_ARGS=(-c "${LOCK}")
+    say "Package versions: requirements-lock.txt (as on the robot box)"
+else
+    warn "Not Linux aarch64 with Python 3.11: requirements.txt's pins only, the other packages the newest that fit"
+fi
+
 say "Installing Python tooling"
-python -m pip install --upgrade pip wheel
+python -m pip install --upgrade ${LOCK_ARGS[@]+"${LOCK_ARGS[@]}"} pip wheel
+
+say "Removing the old robotics-toolbox fork, if this .venv has it"
+# (2026-11-15) The fork and the official package write the same roboticstoolbox/ folder: installing over the fork
+# leaves its files behind, and removing it later deletes files the new one needs.
+python -m pip uninstall -y roboticstoolbox-python-source-robotics || true
 
 say "Verifying required binary wheels are available"
-RTB_REQUIREMENT="$(grep '^roboticstoolbox-python-source-robotics==' "${REQUIREMENTS}")"
+RTB_REQUIREMENT="$(grep '^roboticstoolbox-python==' "${REQUIREMENTS}")"
 python -m pip install --only-binary=:all: --no-deps "${RTB_REQUIREMENT}"
 
+say "Downloading the wheels that are not on PyPI (release/extra-wheels.txt)"
+# None since 2026-12-11 (pinokin was the only one). Each file is checked against its pinned SHA-256.
+EXTRA_WHEELS="$(mktemp -d)"
+trap 'rm -rf "${EXTRA_WHEELS}"' EXIT
+while read -r sha url; do
+    case "${sha}" in ""|"#"*) continue ;; esac
+    f="${EXTRA_WHEELS}/$(basename "${url}")"
+    if [ "$(uname -m)" != "aarch64" ] && [[ "${url}" == *aarch64* ]]; then
+        warn "skipping $(basename "${url}"): it is for aarch64, this machine is $(uname -m)"
+        continue
+    fi
+    curl -fsSL --retry 3 -o "${f}" "${url}"
+    echo "${sha}  ${f}" | sha256sum --check --quiet - || { warn "$(basename "${url}"): checksum differs"; exit 1; }
+done < "${ROOT_DIR}/release/extra-wheels.txt"
+
 say "Installing Python dependencies from requirements.txt"
-python -m pip install -r "${REQUIREMENTS}"
+# --build-constraint: ruckig's source needs an older scikit-build-core to build (release/build-constraints.txt).
+python -m pip install --build-constraint "${ROOT_DIR}/release/build-constraints.txt" \
+    --find-links "${EXTRA_WHEELS}" ${LOCK_ARGS[@]+"${LOCK_ARGS[@]}"} -r "${REQUIREMENTS}"
+
+say "Getting the PAR6 description package (URDFs + meshes, next to this folder)"
+if ! "${VENV_DIR}/bin/python" "${ROOT_DIR}/scripts/get_description.py"; then
+    warn "The arm works without it, but the dashboard cannot show the gripper's jaws. Try again later: .venv/bin/python scripts/get_description.py"
+fi
 
 say "Creating runtime directories"
 mkdir -p "${ROOT_DIR}/logs" "${ROOT_DIR}/temp_data"
@@ -96,7 +134,7 @@ printf '  1. Review config/system.xml and robots/<name>.xml
 '
 printf '  2. Run: ./scripts/check_system.py
 '
-printf '  3. Install service: ./scripts/install_service.sh
+printf '  3. Install the service (autorun.service, the only one): sudo bash scripts/setup_system.sh
 '
 printf '  4. Start manually first: .venv/bin/python supervisor.py
 '

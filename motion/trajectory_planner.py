@@ -9,13 +9,13 @@ Current scope: joint moves and delays can send hardware trajectories; move_pose 
 endpoint-IK joint trajectories; move_linear validates a sampled IK path first, then can
 send a conservative low-speed Cartesian hardware trajectory.
 
-Gripper commands (gripper_open/gripper_close/move_gripper) are not trajectory batches —
+Gripper commands (open_gripper / close_gripper / move_gripper) are not trajectory batches —
 gripper motion is driven by RTI's own firmware-mode CAN command (_gripper_fw_state,
 RTI-process-local), so there's no batch/waypoint pipeline to hook a completion signal
 into. Instead, the checkpoint tracks REAL physical completion via
-gripper_object_detection, the same Robotiq-style status code the GUI already decodes
-(nicegui_test.py): 0 = still moving, 1/2 = object detected while opening/closing,
-3 = reached target with no object.
+gripper_object_detection, the same gripper status code the GUI already decodes
+(nicegui_test.py): 0 = still moving, 1/2 = object detected while closing/opening (the
+firmware's meaning, Spectral_BLDC 1.21+; 2026-11-15), 3 = reached target with no object.
 
 "Any nonzero value means settled" was the ORIGINAL rule and is no longer sufficient — see
 _poll_gripper_completions, which decides on THREE criteria (position tolerance, a debounced
@@ -73,41 +73,43 @@ from dataclasses import replace
 import logging
 import time
 from queue import Empty
-from threading import Thread
+from threading import RLock, Thread
 
 import numpy as np
 import zmq
 from spatialmath import SE3
 
-from communication.exec_channels import BATCH_FLAG_BLEND_CONTINUES, pack_batch
+from communication.exec_channels import BATCH_FLAG_BLEND_CONTINUES, pack_batch, pack_fence
+from communication.protocol import canonical_command
 from config.networking import ZMQ_EXEC_TRAJECTORY_SOCKET, ZMQ_EXEC_STATUS_SOCKET, ZMQ_CMD_SOCKET
 from motion.exec_commands import (
-    MotionOptions, QueuedCommand, normalize_profile_name, normalize_ik_solver_name,
+    DEFAULT_PROFILE, MotionOptions, QueuedCommand, normalize_profile_name, normalize_ik_solver_name,
     normalize_blend_mode_name,
 )
 from motion.cartesian_paths import (
     cartesian_line, cartesian_arc_3point, cartesian_circle, cartesian_spline,
     pose_from_xyz_rpy, build_composite_cartesian_path, blend_zone_poses,
     DEFAULT_ARCLEN_SPACING_M as CART_ARCLEN_SPACING_M,
-    linear_segment_arclen, interp_pose, CartesianPath,
+    interp_pose, CartesianPath,
     ROTATION_RADIUS_M as CART_ROTATION_RADIUS_M,
 )
 from motion.ik_config import (
     DEFAULT_IK_CONFIG, DEFAULT_FK_JACOBIAN_BACKEND, json_safe_metric,
 )
 from motion.ik_path import SeededIKPathSolver
+from motion.reachability import find_reachable, make_starts
 from motion.joint_paths import (
     build_composite_joint_path, arclen_spacing_for,
-    blend_joint_zone, linear_joint_segment,
+    blend_joint_zone,
 )
 from motion.planner_pipeline import (
-    PathBuilder, make_time_parameterizer, ExecBatchSampler, TimedJointPath, JointPath,
+    PathBuilder, make_time_parameterizer, ExecBatchSampler, ExecTrajectorySample, TimedJointPath, JointPath,
     RuckigTimeParameterizer, RUCKIG_JERK_FACTOR,
     TOPPRAUnavailable, TOPPRAInfeasible, TOPPRATimeParameterizer,
     path_velocity_from_joint_velocity, build_geometric_path,
     blend_distance_for_tolerance,
 )
-from motion.ruckig_corner import plan_ruckig_corner_chain
+from motion.ruckig_corner import leg_duration, plan_ruckig_corner_chain
 from motion.trajectory_profiles import compute_corner_speed
 from scipy.interpolate import CubicSpline
 from robotics.robot_kinematics import (
@@ -115,8 +117,9 @@ from robotics.robot_kinematics import (
 )
 from utility.kinematics_backend import set_kinematics_backend
 from utility.activity_log import get_exec_activity_logger, log_activity
+from utility.zones import ZONE_WARNING, first_path_violation, robot_spheres
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("exec.planner")  # docs/logging.md "Logger names"
 _activity_logger = get_exec_activity_logger()
 
 
@@ -143,6 +146,16 @@ class TrajectoryPlanner(Thread):
                             # size and lets RTI start moving before a long
                             # trajectory finishes sending
     MAX_BLEND_LOOKAHEAD = 100  # cap on buffered zone-blend commands before a forced flush
+    # A chain is flushed this long after its FIRST command arrived (blend finding 9, 2026-11-23): the flush waited for
+    # 0.2 s of queue silence or the cap, so a trickle faster than 0.2 s kept the arm still up to 100 x its interval
+    # (~20 s). Commands arriving after the flush splice into the running chain (the held tail), as before.
+    BLEND_FLUSH_AFTER_S = 0.2
+    # The longest one delay() (review M8, 2026-11-22, the user: "cap at 600 s"). A pause is planned as one row per tick
+    # (150 000 rows here, ~18 MB while planned); delay(3600) held ~110 MB, and above ~8200 s the rows outran the send
+    # pipe (SEND_HWM x MAX_CHUNK_SIZE) and failed SEND_TIMEOUT mid-pause.
+    MAX_DELAY_S = 600.0
+    # Sample x segment pairs per block of the path-fidelity check: ~10 arrays of this many x 3 floats, ~40 MB at most.
+    FIDELITY_BLOCK_PAIRS = 500_000
 
     # ---- Rolling buffer (zone blend phase 5, TODO/blending_design.md §6) --------
     #
@@ -298,13 +311,26 @@ class TrajectoryPlanner(Thread):
     # for each value's rationale.
 
     # Gripper defaults — match the GUI's _gripper_cmd_state exactly (nicegui_test.py):
-    # firmware-mode raw scale 0-255, 1=fully open, 254=fully closed. NOT millimeters —
+    # firmware-mode raw scale 0-255, 0=fully open, 255=fully closed. NOT millimeters —
     # firmware-mode grippers don't expose a verified mm conversion (see module docstring).
-    GRIPPER_OPEN_POS = 1
-    GRIPPER_CLOSE_POS = 254
+    # The full stroke since 2026-11-16 (was 1 / 254): gripper firmware 110 sets both calibrated ends clear of the
+    # mechanical stops, so a move to 0 or 255 arrives with a few mA and no object; before 110 they lay inside the stops.
+    GRIPPER_OPEN_POS = 0
+    GRIPPER_CLOSE_POS = 255
     GRIPPER_DEFAULT_SPEED = 100
     GRIPPER_DEFAULT_CURRENT = 200
-    GRIPPER_SETTLE_TIMEOUT_S = 5.0  # generous margin over a typical full-stroke time
+    GRIPPER_SETTLE_TIMEOUT_S = 5.0  # generous margin over a typical full-stroke time — at the default speed (100)
+    # The settle time scales with the speed (2026-10-24): the gripper firmware maps speed 0-255 onto 500-60000 encoder
+    # ticks/s (STEPFOC common.h), so a full stroke at speed 15 or less outlasted the fixed 5 s although the jaws were
+    # fine. _gripper_settle_timeout() stretches the 5 s by how much slower than speed 100 the command runs.
+    GRIPPER_TICKS_S_AT_0, GRIPPER_TICKS_S_AT_255 = 500.0, 60000.0
+
+    @classmethod
+    def _gripper_settle_timeout(cls, speed):
+        def ticks_s(s):
+            return cls.GRIPPER_TICKS_S_AT_0 + (cls.GRIPPER_TICKS_S_AT_255 - cls.GRIPPER_TICKS_S_AT_0) * s / 255.0
+        slower = ticks_s(cls.GRIPPER_DEFAULT_SPEED) / ticks_s(max(0, min(255, int(speed))))
+        return cls.GRIPPER_SETTLE_TIMEOUT_S * max(1.0, slower)
 
     # Gripper completion is decided by THREE independent criteria, not one.
     # `gripper_object_detection != 0` alone was the original rule and it is the
@@ -324,7 +350,7 @@ class TrajectoryPlanner(Thread):
                  read_current_joints, speed_scale=1.0, read_gripper_status=None,
                  read_gripper_position=None,
                  robot=None, read_exec_runway=None, offline_output=False,
-                 max_jerk=None):
+                 max_jerk=None, joint_limits=None, zones=(), tool_spheres=(), gripper_current_limit_ma=None):
         """
         Args:
             motion_queue:        queue.Queue of QueuedCommand records (legacy dicts
@@ -356,6 +382,10 @@ class TrajectoryPlanner(Thread):
             offline_output:      do not create output ZMQ sockets. Intended only for
                                  an offline planner subclass that overrides every send/
                                  checkpoint hook with an in-memory collector.
+            joint_limits:        (lo, hi) software joint limits in rad, from the robot XML.
+                                 Every planned trajectory is checked against them before it
+                                 is sent (JOINT_LIMIT). None falls back to the robot model's
+                                 qlim (itself read from the same XML); with neither, no check.
         """
         super().__init__(daemon=True, name="TrajectoryPlanner")
         self._queue = motion_queue
@@ -370,6 +400,7 @@ class TrajectoryPlanner(Thread):
         self._dt = dt
         self._read_current_joints = read_current_joints
         self._read_gripper_status = read_gripper_status
+        self._gripper_current_limit_ma = gripper_current_limit_ma   # the gripper XML's <Ilim> (2026-10-24)
         # Optional but strongly wanted: without it the direction cross-check and
         # the position criterion both fall back to trusting the status code alone.
         self._read_gripper_position = read_gripper_position
@@ -386,12 +417,57 @@ class TrajectoryPlanner(Thread):
                                        # blended corner; None = next move starts from
                                        # rest. See module docstring "Blending".
         self._running = True
+        # Software joint limits (rad). See _check_joint_limits().
+        self._joint_lo = self._joint_hi = None
+        if joint_limits is not None:
+            self._joint_lo = np.asarray(joint_limits[0], dtype=np.float64)[:joint_num].copy()
+            self._joint_hi = np.asarray(joint_limits[1], dtype=np.float64)[:joint_num].copy()
+        elif robot is not None:
+            qlim = np.asarray(getattr(robot, "qlim", []), dtype=np.float64)
+            if qlim.shape == (2, joint_num):
+                self._joint_lo, self._joint_hi = qlim[0].copy(), qlim[1].copy()
+        # Safety zones of the active cell (utility/zones.py). One tuple, swapped whole by set_zones(),
+        # so the planner thread never sees half of a reload. See _check_zones().
+        self._zone_setup = ((), robot_spheres(()))
+        self.set_zones(zones, tool_spheres)
+        # ABORT LATCH. Once a queued command fails, the rest of the program must not run —
+        # in async mode it is already queued behind the failure. Set by _latch_abort() (a
+        # planner-side failure) or interrupt() (the robot stopped mid-program); while set,
+        # every command that reaches the planner is answered ABORTED without being planned.
+        # Cleared only by clear_abort() — command_executor calls it on clear_errors.
+        self._abort = None
+        # ABORT GATE (2026-10-13). What empties the queue — a failure (latch + drain), a Stop (flush), the robot
+        # leaving EXEC (interrupt) — and command_executor's check -> register -> queue -> ack of a new command hold
+        # this lock, so neither runs in the middle of the other. Without it a command checked just BEFORE such an
+        # event was queued just AFTER it: behind a failure (its client heard ABORTED before "queued"), or after a Stop,
+        # where nothing kept it from RUNNING (found by the simulated suite; dummy_test_scripts/test_exec_queue_race.py).
+        # Re-entrant: interrupt() flushes under it.
+        self.abort_gate = RLock()
+        # The STOP EPOCH (2026-10-14): flush() (a Stop) counts it up and sends RTI a fence carrying it; every queued
+        # command carries the epoch it was queued in (command_executor sets it under abort_gate), and a send of a
+        # command from an older epoch is dropped (_send_range, under the gate). So nothing of a stopped program reaches
+        # RTI after the fence — a command still being planned when the Stop came used to send its batches afterwards
+        # (harmless while a Stop left EXEC; the robot now stays in EXEC, holding).
+        # Not 0: the clock in ms (2026-11-18, review B1). RTI's EXEC handler keeps the highest fence epoch it has seen
+        # for as long as RTI runs, and takes a stop of a LOWER epoch for one whose program already ended — it does not
+        # brake, yet exec_stop_seq already reads >= it, so the stop is "confirmed" at once. An executor restarted
+        # alone (tools/restart_gui_and_executor.sh, a gripper swap) used to start again at 0. Each stop adds 1 and
+        # takes far longer than 1 ms, so a later process always starts above every epoch an earlier one used (unless
+        # the wall clock steps back by more than the time between the two starts). Fits the fence's uint64 and the
+        # float64 exec_stop_seq exactly.
+        self._epoch = int(time.time() * 1000)
+        self._cmd_epoch = self._epoch    # the epoch of the command the planner thread is working on
+        # Set when the arm may have moved by something other than EXEC (another mode, an
+        # error, a hand). The next plan then starts from the MEASURED position instead of
+        # the last planned endpoint. Consumed by _start_point().
+        self._resync = False
         self._pending_gripper = None  # (cid, deadline) — at most one in-flight target
         self._path_builder = PathBuilder(joint_num)
-        self._time_parameterizer = make_time_parameterizer("trapezoid")
+        self._time_parameterizer = make_time_parameterizer(DEFAULT_PROFILE)
         self._sampler = ExecBatchSampler(joint_num)
         self._blend_buffer = []      # buffered move_joints commands awaiting a
                                       # zone-blend flush — TODO/blending_design.md §5.1
+        self._buffer_since = None    # when the buffered chain's first command arrived (BLEND_FLUSH_AFTER_S)
         self._toppra_path_parameterizer = TOPPRATimeParameterizer()
         # Composite paths are sampled at a uniform arc-length spacing (never by
         # sample index) — see motion/joint_paths.py's module docstring. Derived
@@ -404,7 +480,7 @@ class TrajectoryPlanner(Thread):
         self._executing_seq = 0
         self._completed_seq = 0
         self._active_command = None
-        self._current_profile = "trapezoid"
+        self._current_profile = DEFAULT_PROFILE
         self._last_error = None
         self._last_diagnostic = None
 
@@ -428,6 +504,9 @@ class TrajectoryPlanner(Thread):
             # already do the same); this is just one more.
             self._cmd_sock = ctx.socket(zmq.PUSH)
             self._cmd_sock.setsockopt(zmq.LINGER, 0)
+            # only to a running RTI, never queued for a later one (2026-11-18 review B6; command_executor's _rti_sock)
+            self._cmd_sock.setsockopt(zmq.IMMEDIATE, 1)
+            self._cmd_sock.setsockopt(zmq.SNDTIMEO, 200)
             self._cmd_sock.connect(ZMQ_CMD_SOCKET)
 
     # ------------------------------------------------------------------ #
@@ -435,7 +514,7 @@ class TrajectoryPlanner(Thread):
     # ------------------------------------------------------------------ #
 
     def set_speed(self, pct):
-        """pct in 1..100 (percent of full speed)."""
+        """pct: percent of full speed, above 0 and at most 100 (checked by the executor)."""
         self._speed_scale = float(np.clip(pct / 100.0, 1e-3, 1.0))
 
     def set_blend(self, pct):
@@ -445,26 +524,80 @@ class TrajectoryPlanner(Thread):
         self._blend_pct = float(np.clip(pct, 0.0, 100.0))
 
     def flush(self):
-        """Drop queued motion and forget the planned endpoint (re-sync to live).
+        """Drop queued motion and forget the planned endpoint (re-sync to live); start a new stop epoch and send RTI
+        its fence (nothing of the program before it is sent after it — see abort_gate's notes in __init__).
 
-        Called on stop(), which also puts RTI into IDLE. A held tail is therefore
-        DISCARDED, not committed: the arm is stopping, so sending it the rest of a
-        braking ramp it will never execute would only leave a stale batch in the
-        socket for whatever runs next.
+        Called on stop() (RTI brakes the arm along its path and drops what it holds up to the fence) and by
+        interrupt(). A held tail is DISCARDED, not committed: the arm is stopping, so sending it the rest of a braking
+        ramp it will never execute would only leave a stale batch in the socket for whatever runs next.
         """
-        try:
-            while True:
-                self._queue.get_nowait()
-        except Empty:
-            pass
-        self._blend_buffer = []
-        self._held = None
-        self._last_endpoint = None
-        self._last_exit_speed = None
+        with self.abort_gate:
+            try:
+                while True:
+                    self._queue.get_nowait()
+            except Empty:
+                pass
+            self._blend_buffer = []
+            self._held = None
+            self._last_endpoint = None
+            self._last_exit_speed = None
+            # The gripper command a stop / an abort cancelled (the executor fails it; RTI holds the jaws where they
+            # are) is no longer watched (2026-10-24: it outlived the stop and reported on a failed id later).
+            self._pending_gripper = None
+            self._epoch += 1
+            if self._traj_sock is not None:
+                try:
+                    self._traj_sock.send(pack_fence(self._epoch), flags=zmq.NOBLOCK)
+                except zmq.ZMQError as e:            # RTI not draining: its stop waits for the fence, then gives up
+                    logger.error(f"stop fence {self._epoch} not sent: {e}")
+
+    @property
+    def epoch(self):
+        """The current stop epoch (flush() counts it up)."""
+        return self._epoch
+
+    def set_hold_start(self, q):
+        """The next move starts from `q` — the commanded point a Stop left the arm holding at (command_executor, once
+        RTI confirmed the stop), not the measured position a flush would otherwise re-read."""
+        with self.abort_gate:
+            self._last_endpoint = np.array(q, dtype=np.float64)[:self.joint_num]
+            self._last_exit_speed = None
+
+    def abort_info(self):
+        """The failure that aborted the program ({cid, code, message}), or None."""
+        a = self._abort
+        return dict(a) if a is not None else None
+
+    def clear_abort(self):
+        """Accept motion again after an abort. command_executor calls this on clear_errors."""
+        with self.abort_gate:
+            if self._abort is not None:
+                logger.info(f"abort cleared (was: {self._abort['code']})")
+            self._abort = None
+
+    def interrupt(self, code, message):
+        """The robot stopped mid-program — an error, E-stop or a mode change took it out of
+        EXEC while commands were still pending. RTI already discarded what it had, so there is
+        nothing to finish cleanly: latch the abort and drop everything queued, like flush().
+        Called from command_executor's thread; the caller fails the pending clients (under abort_gate too)."""
+        with self.abort_gate:
+            if self._abort is None:
+                self._abort = {"cid": None, "code": code, "message": message}
+                logger.error(f"motion ABORTED: {message}")
+            self.flush()
+        self._resync = True
+
+    def note_exec_exit(self):
+        """RTI left EXEC. Whatever moves the arm next (JOG, IDLE by hand, RTI, homing, an
+        error) is not EXEC, so the last planned endpoint can no longer be trusted as the start
+        of the next move: re-read the measured position next time. Without this the next EXEC
+        move planned from where the PREVIOUS program ended, not from where the arm was."""
+        self._resync = True
 
     def status_snapshot(self):
         """Snapshot for command_executor status events."""
         return {
+            "motion_aborted": self.abort_info(),
             "executing_seq": int(self._executing_seq),
             "completed_seq": int(self._completed_seq),
             "queue_depth": int(self._queue.qsize()),
@@ -497,14 +630,16 @@ class TrajectoryPlanner(Thread):
     # ------------------------------------------------------------------ #
 
     def run(self):
-        logger.info("[Planner] started")
+        logger.info("started")
         while self._running:
             # While a tail is held, RTI is burning through the body we already sent and
             # we are on a clock — poll fast enough that noticing a command isn't itself
             # a meaningful part of the safety margin (0.2s would be).
-            timeout = self.HOLD_POLL_S if self._held is not None else 0.2
+            timeout = self.HOLD_POLL_S if self._held is not None else self._idle_timeout()
             try:
                 cmd = self._queue.get(timeout=timeout)
+                ep = cmd.epoch if isinstance(cmd, QueuedCommand) else cmd.get("epoch")
+                self._cmd_epoch = self._epoch if ep is None else ep
             except Empty:
                 if self._held is not None:
                     # Nothing arrived. Commit the tail if RTI is about to run dry.
@@ -516,6 +651,11 @@ class TrajectoryPlanner(Thread):
                     # so it costs no extra wakeup.
                     self._flush_blend_buffer()
                 self._poll_gripper_completions()
+                continue
+
+            if self._abort is not None:
+                # The program already failed — nothing behind the failure may run.
+                self._report_aborted(cmd)
                 continue
 
             if self._held is not None:
@@ -538,7 +678,8 @@ class TrajectoryPlanner(Thread):
                     # short to hold -> sent whole -> ARM STOPS). Splicing N commands adds N
                     # legs for the same split, so the chain reaches a steady state and
                     # streams indefinitely.
-                    self._blend_buffer.append(cmd)
+                    if not self._buffer_append(cmd):
+                        continue
                     if len(self._blend_buffer) >= self.MAX_BLEND_LOOKAHEAD:
                         self._splice_pending("lookahead cap reached")
                     else:
@@ -559,6 +700,17 @@ class TrajectoryPlanner(Thread):
                         self._service_held()
                     self._poll_gripper_completions()
                     continue
+                if self._ends_chain(cmd):
+                    # Decision 4a: the blend=0 move is the chain's last member — spliced in, its corner rounded; a
+                    # chain ending in blend 0 holds no tail. A rejected splice leaves them as a fresh chain: flushed
+                    # NOW, nothing may follow the blend=0 move into it.
+                    if not self._buffer_append(cmd):
+                        continue
+                    self._splice_pending("a blend=0 move ends the chain")
+                    if self._blend_buffer:
+                        self._flush_blend_buffer()
+                    self._poll_gripper_completions()
+                    continue
                 self._commit_held_tail("a non-spliceable command arrived")
 
             if self._is_blend_eligible(cmd):
@@ -567,9 +719,16 @@ class TrajectoryPlanner(Thread):
                 # TOPPRA/Bezier chain (or vice versa).
                 if self._blend_buffer and self._blend_lane(self._blend_buffer[0]) != self._blend_lane(cmd):
                     self._flush_blend_buffer()
-                self._blend_buffer.append(cmd)
-                if len(self._blend_buffer) >= self.MAX_BLEND_LOOKAHEAD:
+                if not self._buffer_append(cmd):
+                    continue
+                if len(self._blend_buffer) >= self.MAX_BLEND_LOOKAHEAD or self._chain_due():
                     self._flush_blend_buffer()
+            elif self._ends_chain(cmd):
+                # Decision 4a: the chain's last member, then the chain is flushed at once (a later blended move must
+                # never be buffered behind a blend=0 one: its corner would have no radius).
+                if not self._buffer_append(cmd):
+                    continue
+                self._flush_blend_buffer()
             else:
                 # A non-eligible command (different type, blend=0, gripper/delay,
                 # exact_velocity mode, ...) ends any in-flight zone-blend chain —
@@ -588,20 +747,28 @@ class TrajectoryPlanner(Thread):
         individual-fallback path when a zone-blend chain can't be flushed as
         one composite trajectory (wrong profile, IK/TOPPRA failure, etc.).
         """
+        if self._abort is not None:
+            # Reached through a chain's individual fallback after one of its own commands
+            # failed: the rest of the chain is behind the failure too.
+            self._report_aborted(cmd)
+            return
         try:
             self._mark_started(cmd)
             self._plan_and_send(cmd)
-            self._mark_completed(cmd)
+            if self._went_out(cmd):              # review, blend finding 11: no CMD_COMPLETED after a failed send
+                self._mark_completed(cmd)
         except PlannerError as e:
+            self._brake_committed_corner(cmd)
             cid = self._cmd_id(cmd)
-            logger.error(f"[Planner] command {cid} failed: {e.code}: {e.message}")
+            logger.error(f"command {cid} failed: {e.code}: {e.message}")
             self._mark_error(cmd, e.code, e.message)
             self._report_error(cid, e.code, e.message)
             log_activity(_activity_logger, "EXEC", "error", e.code, id=cid, message=e.message,
                          command=self._fmt_command(cmd))
         except Exception as e:
+            self._brake_committed_corner(cmd)
             cid = self._cmd_id(cmd)
-            logger.error(f"[Planner] command {cid} failed: {e}")
+            logger.error(f"command {cid} failed: {e}")
             self._mark_error(cmd, "PLAN_FAIL", str(e))
             self._report_error(cid, "PLAN_FAIL", str(e))
             log_activity(_activity_logger, "EXEC", "error", "PLAN_FAIL", id=cid, message=str(e),
@@ -613,11 +780,11 @@ class TrajectoryPlanner(Thread):
     # Zone blending — TODO/blending_design.md §5
     # ------------------------------------------------------------------ #
 
-    _CARTESIAN_LINEAR_TYPES = ("move_linear", "move_linear_rel_wrf", "move_linear_rel_trf")
+    _CARTESIAN_LINEAR_TYPES = ("move_linear", "move_linear_rel_world", "move_linear_rel_tool")
 
     def _chain_family(self, cmd):
         """'joint' / 'cartesian' / None (not chainable) — a chain only ever
-        holds one family; move_linear/_rel_wrf/_rel_trf are interchangeable
+        holds one family; move_linear/_rel_world/_rel_tool are interchangeable
         with each other within one chain, but never with move_joints."""
         ctype = self._cmd_name(cmd)
         if ctype == "move_joints":
@@ -626,14 +793,89 @@ class TrajectoryPlanner(Thread):
             return "cartesian"
         return None
 
+    def _went_out(self, cmd):
+        """The command's plan was sent: no failed send reported for it (that latches the abort with its id) and no
+        Stop since (a new epoch). Review, blend finding 11 (2026-11-21): CMD_COMPLETED was logged after a failed
+        send too."""
+        with self.abort_gate:
+            if self._cmd_epoch != self._epoch:
+                return False
+            a = self._abort
+            return not (a and a.get("cid") == self._cmd_id(cmd))
+
+    def _blend_degraded(self, chain, why):
+        """A chain that could not be planned as one blended path runs as single moves, each stopping at its target —
+        and says so where a program and the operator see it (review, blend finding 10, 2026-11-21; the user: keep the
+        fallback, report it, like a "corner path failure"): a BLEND_DEGRADED warning in the activity log naming the
+        moves and why. It was a logger line only, and the client was told success."""
+        ids = [str(self._cmd_id(c)) for c in chain]
+        logger.warning(f"blend not possible for a {len(chain)}-command chain ({why}) — each move runs on its own")
+        log_activity(_activity_logger, "EXEC", "warning", "BLEND_DEGRADED", id=ids[0] if ids else None,
+                     message=f"{len(chain)} moves ({', '.join(ids)}) run one by one, stopping at each target: {why}")
+
+    def _buffer_append(self, cmd):
+        """Put a fetched command into the blend buffer — only when it belongs to the current program: the epoch check
+        and the append under the abort gate flush() holds (review, blend finding 3, 2026-11-21: the append was outside
+        it; a Stop landing between the queue's get and the append left the stopped program's command in the cleared
+        buffer, and the next program's first command within 0.2 s flushed and SENT it under the new epoch). A stale
+        command is dropped: the Stop already failed it. True when appended."""
+        with self.abort_gate:
+            if self._cmd_epoch != self._epoch:
+                logger.info(f"id={self._cmd_id(cmd)} belongs to a stopped program: not buffered")
+                return False
+            if not self._blend_buffer:
+                self._buffer_since = time.monotonic()
+            self._blend_buffer.append(cmd)
+            return True
+
+    def _chain_due(self):
+        """The buffered chain's first command arrived BLEND_FLUSH_AFTER_S ago or more (blend finding 9)."""
+        return bool(self._blend_buffer) and self._buffer_since is not None and (
+            time.monotonic() - self._buffer_since >= self.BLEND_FLUSH_AFTER_S)
+
+    def _idle_timeout(self):
+        """How long run() may wait for the next command with no tail held: 0.2 s, or until the buffered chain is due."""
+        if not self._blend_buffer or self._buffer_since is None:
+            return 0.2
+        return max(0.001, min(0.2, self._buffer_since + self.BLEND_FLUSH_AFTER_S - time.monotonic()))
+
     def _is_blend_eligible(self, cmd):
         """True if cmd should be buffered for a zone-blend chain rather than
         planned immediately."""
         if self._chain_family(cmd) is None:
             return False
         options = self._cmd_options(cmd)
+        if bool(options.dry_run):
+            # A dry run is never part of a chain: the chain is planned and SENT as one trajectory, and nothing in
+            # that path looks at dry_run again (2026-10-23 review: a zone-blended dry-run move would have moved the
+            # arm). It goes the single-command way, where _plan_and_send's dry-run gate holds; the real commands
+            # around it end at rest, as around any non-chainable command.
+            return False
         return (options.blend_mode in ("zone", "tolerance", "ruckig_corner")
                 and float(options.blend or 0.0) > 0.0)
+
+    def _ends_chain(self, cmd):
+        """True when `cmd` joins the buffered (or held) chain as its LAST member — decision 4a (the user, 2026-11-21):
+        the corner before a blend=0 move is rounded, by the blend of the move before it. A move with blend 0 (in any
+        blend mode: it owns no corner), of the chain's family and profile (the chain's lane times it; another profile
+        would silently change its timing), no dry run, behind a chain that exists. It ran on its own before, and the
+        move before it stopped at its target."""
+        ref = (self._held["chain"][0] if self._held is not None
+               else (self._blend_buffer[0] if self._blend_buffer else None))
+        if ref is None:
+            return False
+        family = self._chain_family(cmd)
+        if family is None or family != self._chain_family(ref):
+            return False
+        options = self._cmd_options(cmd)
+        if bool(options.dry_run) or float(options.blend or 0.0) > 0.0:
+            return False
+        return options.profile == self._cmd_options(ref).profile
+
+    def _corner_continuities(self, chain):
+        """One continuity per corner of `chain` — the move BEFORE the corner owns it, as it owns the radius
+        (_blend_radius_mm). Finding 5a, 2026-11-22: every corner took chain[0]'s."""
+        return [self._cmd_options(c).blend_continuity for c in chain[:-1]]
 
     def _blend_lane(self, cmd):
         """Return the planner lane that may safely share one blended chain."""
@@ -684,6 +926,10 @@ class TrajectoryPlanner(Thread):
         self._blend_buffer = []
         if not chain:
             return
+        if self._abort is not None:
+            for cmd in chain:
+                self._report_aborted(cmd)
+            return
 
         family = self._chain_family(chain[0])
 
@@ -696,7 +942,7 @@ class TrajectoryPlanner(Thread):
 
         if chain[0].options.profile != "toppra":
             logger.warning(
-                f"[Planner] zone blend requires profile='toppra' (got "
+                f"zone blend requires profile='toppra' (got "
                 f"'{chain[0].options.profile}') — planning {len(chain)} "
                 f"commands individually instead.")
             for cmd in chain:
@@ -705,11 +951,16 @@ class TrajectoryPlanner(Thread):
 
         plan_fn = self._plan_blended_chain if family == "joint" else self._plan_blended_cartesian_chain
         try:
-            sample, timed_boundaries, waypoints, geometry, geom_boundaries = plan_fn(chain)
+            sample, timed_boundaries, waypoints, geometry, geom_boundaries, timing = plan_fn(chain)
+            # A blended corner can bulge past a limit that no individual endpoint touches.
+            # Failing here falls back to planning each command alone, where the offending
+            # one is rejected by name.
+            self._check_joint_limits(sample.positions, sample.positions[0],
+                                     f"blended chain of {len(chain)}")
+            self._check_self_collision(sample.positions, f"blended chain of {len(chain)}")
+            self._check_zones(sample.positions, sample.positions[0], f"blended chain of {len(chain)}")
         except Exception as e:
-            logger.warning(
-                f"[Planner] zone blend failed for a {len(chain)}-command chain: "
-                f"{e} — planning individually instead.")
+            self._blend_degraded(chain, f"zone blend: {e}")
             for cmd in chain:
                 self._run_single(cmd)
             return
@@ -721,7 +972,7 @@ class TrajectoryPlanner(Thread):
             self._mark_started(cmd)
         self._last_diagnostic = chain_diag
         self._dispatch_chain(chain, sample, timed_boundaries,
-                             self._splice_context(chain, waypoints, family, sample),
+                             self._splice_context(chain, waypoints, family, sample, timing),
                              geometry=geometry, geom_boundaries=geom_boundaries)
 
     # ------------------------------------------------------------------ #
@@ -804,7 +1055,7 @@ class TrajectoryPlanner(Thread):
         return max(self.SPLICE_SEAM_VEL_FLOOR,
                    self.SPLICE_SEAM_VEL_FRAC[family] * float(split_speed))
 
-    def _splice_context(self, chain, waypoints, family, sample):
+    def _splice_context(self, chain, waypoints, family, sample, timing):
         """What a future splice needs to rebuild the remaining geometry, or None if this
         chain can't be spliced into at all.
 
@@ -824,21 +1075,31 @@ class TrajectoryPlanner(Thread):
           different shape than the batch would have.
         * `d_cut_joint` — the same cut, expressed as joint arc length. The braking bound
           in _choose_split compares SPEEDS, which are joint speeds, so it needs this one.
+
+        Blends done right (finding 7, 2026-11-22) — what a continuation needs to time and shape like the batch:
+        `timing` (the chain's _chain_timing: its members' speeds, accel, time scale and one speed scale per row of
+        `geometry`), the chain's IK solver (the batch takes chain[0]'s), and its last command, whose corner radius
+        and continuity the continuation uses once the next target is known (_blend_radius_mm). A `tolerance`
+        corner's radius depends on that target, so the split assumes the LARGEST cut it can have (half the segment
+        before — both builders' cap); the real corner is never larger. Before, a tolerance was read as a raw radius
+        (G64 P0.05: 0.05 mm corners after the first chain) and every splice ran at the last command's speed and the
+        unscaled acceleration.
         """
         if self._read_exec_runway is None or self._robot is None:
             return None
-        radius_mm = float(chain[-1].options.blend or 0.0)
+        last_opts = self._cmd_options(chain[-1])
+        radius_mm = float(last_opts.blend or 0.0)
         if radius_mm <= 0.0 or len(waypoints) < 2:
             return None
+        tolerance = last_opts.blend_mode == "tolerance"
         pos = sample.positions
         n = pos.shape[0]
         if n < 2:
             return None
 
-        ctx = {"family": family, "blend_mm": radius_mm,
-               "last_target_q": np.asarray(pos[-1], dtype=np.float64),
-               "speed_scale": (self._speed_scale_for(chain[-1].options) if family == "joint"
-                               else self._cartesian_speed_scale_for(chain[-1].options))}
+        first_opts = self._cmd_options(chain[0])
+        ctx = {"family": family, "last_cmd": chain[-1], "timing": timing, "ik_solver": first_opts.ik_solver,
+               "last_target_q": np.asarray(pos[-1], dtype=np.float64)}
 
         if family == "joint":
             prev_q = np.asarray(waypoints[-2], dtype=np.float64)
@@ -849,14 +1110,15 @@ class TrajectoryPlanner(Thread):
             if seg_before_mm <= 1e-6:
                 return None
             # Exactly the conversion _plan_blended_chain uses, so the corner we place
-            # later is the one the batch blend would have placed.
-            frac_before = min(radius_mm / seg_before_mm, 0.5)
+            # later is the one the batch blend would have placed (a tolerance: its largest).
+            frac_before = 0.5 if tolerance else min(radius_mm / seg_before_mm, 0.5)
             d_cut = frac_before * float(np.linalg.norm(last_q - prev_q))
             if d_cut <= 1e-9:
                 return None
             ctx["dist_to_corner"] = np.linalg.norm(pos - last_q[None, :], axis=1)
             ctx["cut"] = d_cut              # the metric the joint builder clamps on
             ctx["d_cut_joint"] = d_cut
+            ctx["prev_q"] = prev_q
             return ctx
 
         # --- Cartesian ---------------------------------------------------------
@@ -865,8 +1127,8 @@ class TrajectoryPlanner(Thread):
         if seg_before_mm <= 1e-6:
             return None
         # build_composite_cartesian_path clamps the radius to half the segment, so the
-        # cut actually applied is this, not the raw request.
-        cut_mm = min(radius_mm, seg_before_mm / 2.0)
+        # cut actually applied is this, not the raw request (a tolerance: its largest).
+        cut_mm = seg_before_mm / 2.0 if tolerance else min(radius_mm, seg_before_mm / 2.0)
 
         # Per-sample TCP distance to the corner. One FK per sample (~30us on pinocchio);
         # this runs once at plan time, never on the commit deadline.
@@ -887,6 +1149,8 @@ class TrajectoryPlanner(Thread):
         ctx["cut"] = cut_mm                 # the metric the Cartesian builder clamps on
         ctx["d_cut_joint"] = d_cut_joint
         ctx["last_target_pose"] = last_pose
+        ctx["prev_pose"] = prev_pose
+        ctx["arc_from_end"] = arc_from_end  # with dist_to_corner: the real corner's joint cut, at the splice
         return ctx
 
     # ------------------------------------------------------------------ #
@@ -923,6 +1187,17 @@ class TrajectoryPlanner(Thread):
     #     remainder. That is what the 0.25s margin was paying for.
     # ------------------------------------------------------------------ #
 
+    def _vel_scale_along(self, geometry, vel_scale, start_arc, rows):
+        """One speed scale per row of `rows`, a path along `geometry` from its arc length `start_arc` (a reused prefix):
+        the slower of the two geometry rows around the same arc length — the constraint the batch had there (the
+        arc length is the one coordinate both samplings share, as in _geom_index_for_split)."""
+        ga = self._cumulative_arclength(geometry)
+        ra = float(start_arc) + self._cumulative_arclength(np.asarray(rows, dtype=np.float64))
+        i = np.clip(np.searchsorted(ga, ra, side="right") - 1, 0, len(ga) - 1)
+        j = np.minimum(i + 1, len(ga) - 1)
+        vs = np.asarray(vel_scale, dtype=np.float64)
+        return np.minimum(vs[i], vs[j])
+
     def _geom_index_for_split(self, geometry, timed_positions, split):
         """Which geometry sample the timed split sits at (matched by arc length — the one
         coordinate both samplings share)."""
@@ -930,12 +1205,6 @@ class TrajectoryPlanner(Thread):
         ta = self._cumulative_arclength(timed_positions)
         idx = int(np.searchsorted(ga, ta[split], side="left"))
         return int(np.clip(idx, 0, geometry.shape[0] - 1))
-
-    @staticmethod
-    def _arc_from_end(positions):
-        return np.concatenate((
-            [0.0],
-            np.cumsum(np.linalg.norm(np.diff(positions[::-1], axis=0), axis=1))))[::-1]
 
     def _reused_prefix(self, geometry, geom_split, split_q, d_cut_joint, spacing):
         """The already-planned path from the split up to the new Bezier's entry, resampled
@@ -1008,7 +1277,7 @@ class TrajectoryPlanner(Thread):
         try:
             return float(self._read_exec_runway())
         except Exception as e:
-            logger.error(f"[Planner] cannot read RTI runway ({e}) — will not hold a tail")
+            logger.error(f"cannot read RTI runway ({e}) — will not hold a tail")
             return None
 
     def _choose_split(self, sample, boundaries, splice_ctx):
@@ -1098,7 +1367,10 @@ class TrajectoryPlanner(Thread):
         ))[::-1]
         dist_to_entry = np.maximum(arc_to_end - splice_ctx["d_cut_joint"], 0.0)
         tangent = np.abs(sample.velocities[lo:n]) / np.maximum(speed[:, None], 1e-9)
-        a_along = np.min(self._max_accel[None, :] / np.maximum(tangent, 1e-6), axis=1)
+        # The chain's own acceleration limit (_chain_timing; it was the unscaled one).
+        timing = splice_ctx["timing"]
+        a_eff = self._max_accel * timing["accel_scale"] * timing["time_scale"] ** 2
+        a_along = np.min(a_eff[None, :] / np.maximum(tangent, 1e-6), axis=1)
         brake_dist = speed ** 2 / (2.0 * np.maximum(a_along, 1e-9))
         bound = self._last_ok(
             brake_dist * self.SPLICE_BRAKE_MARGIN <= dist_to_entry + 1e-9, lo)
@@ -1179,7 +1451,7 @@ class TrajectoryPlanner(Thread):
         # Without this line, splicing would simply stop happening one day and nothing would
         # explain why.
         logger.info(
-            f"[Planner] not holding a tail: body would be only {split * self._dt:.2f}s "
+            f"not holding a tail: body would be only {split * self._dt:.2f}s "
             f"(+{leftover_s:.2f}s already buffered in RTI), under the {family} lane's "
             f"{min_body:.2f}s minimum — this move is sent whole and will stop at its "
             f"target")
@@ -1230,6 +1502,8 @@ class TrajectoryPlanner(Thread):
         cornering spends acceleration budget. Both were wrong in the same direction —
         confidently, and by a lot. TOPPRA already models all of this correctly.
         """
+        timing = splice_ctx["timing"]
+        timed_arc = self._cumulative_arclength(sample.positions)
         for candidate in self._split_candidates(split):
             split_q = sample.positions[candidate]
             split_qd = sample.velocities[candidate]
@@ -1240,9 +1514,10 @@ class TrajectoryPlanner(Thread):
                 continue
             try:
                 sd0 = path_velocity_from_joint_velocity(prefix, split_qd, s=0.0)
-                self._toppra_path_parameterizer.parameterize_path(
-                    prefix, self._max_vel, self._max_accel, self._dt,
-                    speed_scale=splice_ctx["speed_scale"], sd_start=sd0, sd_end=0.0)
+                # The chain's own timing along the prefix (blends done right: it was the last command's speed and
+                # the unscaled acceleration).
+                self._parameterize_chain(prefix, dict(timing, vel_scale=self._vel_scale_along(
+                    geometry, timing["vel_scale"], float(timed_arc[candidate]), prefix)), sd_start=sd0)
                 return candidate
             except TOPPRAInfeasible:
                 continue
@@ -1278,7 +1553,13 @@ class TrajectoryPlanner(Thread):
         batch path does; the one straddling the split gets a partial, non-terminal send
         (no checkpoint — RTI must play straight on); everything after it is held, and gets
         checkpointed by whatever we send next (a continuation, or the committed tail).
+
+        The boundaries are made well formed first (_member_boundaries; blends done right, finding 8, 2026-11-22: only
+        the whole-chain send had it — a repeated target in a held tail or a continuation could still give an empty
+        range past the end). After a failed send the members not sent are reported ABORTED, as the whole-chain send
+        does (finding 11's splice half).
         """
+        boundaries = self._member_boundaries(boundaries, sample.positions.shape[0])
         split = self._choose_split(sample, boundaries, splice_ctx)
         if split is not None and geometry is not None:
             spacing = (self._path_spacing if splice_ctx["family"] == "joint" else
@@ -1289,11 +1570,12 @@ class TrajectoryPlanner(Thread):
             if split is not None and self._body_too_short(split, splice_ctx["family"]):
                 split = None
         if split is None or geometry is None:
-            self._send_blended_chain(chain, sample, boundaries)
-            self._finish_chain(chain, sample)
+            # a send that failed (timed out: reported; or the program stopped) leaves the chain unfinished — its end
+            # point is not where the arm goes (2026-11-18 review F13)
+            if self._send_blended_chain(chain, sample, boundaries):
+                self._finish_chain(chain, sample)
             return
 
-        n = sample.positions.shape[0]
         sent_cmds = sum(1 for b in boundaries if int(b) <= split)
 
         start_idx = 0
@@ -1302,6 +1584,7 @@ class TrajectoryPlanner(Thread):
             if not self._send_range(sample.positions, sample.velocities, sample.torque_ff,
                                     start_idx, end_idx, self._cmd_id(chain[i]),
                                     flags=BATCH_FLAG_BLEND_CONTINUES):
+                self._abort_unsent(chain[i + 1:])
                 return
             self._mark_completed(chain[i])
             start_idx = end_idx
@@ -1312,8 +1595,17 @@ class TrajectoryPlanner(Thread):
             if not self._send_range(sample.positions, sample.velocities, sample.torque_ff,
                                     start_idx, split, self._cmd_id(chain[sent_cmds]),
                                     terminal=False):
+                self._abort_unsent(chain[sent_cmds + 1:])
                 return
 
+        with self.abort_gate:                    # flush() resets these under the same lock (2026-11-18 review M1)
+            if self._cmd_epoch != self._epoch:
+                return
+            self._hold_tail(chain, sample, boundaries, split, splice_ctx, sent_cmds, geometry, geom_boundaries)
+
+    def _hold_tail(self, chain, sample, boundaries, split, splice_ctx, sent_cmds, geometry, geom_boundaries):
+        """_dispatch_chain's held tail and the end point it leads to (called under abort_gate)."""
+        n = sample.positions.shape[0]
         self._held = {
             "family": splice_ctx["family"],
             "chain": chain,
@@ -1335,11 +1627,16 @@ class TrajectoryPlanner(Thread):
         self._last_exit_speed = None
         self._active_command = None
         held_cmds = len(chain) - sent_cmds
-        logger.info(f"[Planner] holding tail: sent {split}/{n} samples "
+        logger.info(f"holding tail: sent {split}/{n} samples "
                     f"({split * self._dt:.2f}s of {n * self._dt:.2f}s), "
                     f"{n - split} samples / {held_cmds} command(s) held for a splice")
 
     def _finish_chain(self, chain, sample):
+        with self.abort_gate:                    # flush() resets these under the same lock (2026-11-18 review M1)
+            if self._cmd_epoch == self._epoch:
+                self._finish_chain_state(chain, sample)
+
+    def _finish_chain_state(self, chain, sample):
         if sample.positions.shape[0]:
             self._last_endpoint = sample.positions[-1].copy()
         # Zone blending's own exit velocity doesn't map onto exact_velocity's
@@ -1461,18 +1758,20 @@ class TrajectoryPlanner(Thread):
         chain, boundaries = held["chain"], held["boundaries"]
         n = sample.positions.shape[0]
         remaining = chain[held["sent_cmds"]:]
-        logger.info(f"[Planner] committing held tail ({reason}) — {n - split} samples "
+        logger.info(f"committing held tail ({reason}) — {n - split} samples "
                     f"({(n - split) * self._dt:.2f}s), {len(remaining)} command(s)")
 
         start_idx = split
         for i, cmd in enumerate(remaining):
             k = held["sent_cmds"] + i
             end_idx = int(boundaries[k]) if k < len(boundaries) - 1 else n
-            end_idx = max(end_idx, start_idx + 1)
+            # never past the end (finding 8): boundaries are well formed (_dispatch_chain), this only guards
+            end_idx = min(max(end_idx, start_idx + 1), n)
             is_last = (k == len(chain) - 1)
             if not self._send_range(sample.positions, sample.velocities, sample.torque_ff,
                                     start_idx, end_idx, self._cmd_id(cmd),
                                     flags=0 if is_last else BATCH_FLAG_BLEND_CONTINUES):
+                self._abort_unsent(remaining[i + 1:])
                 return
             self._mark_completed(cmd)
             start_idx = end_idx
@@ -1497,22 +1796,22 @@ class TrajectoryPlanner(Thread):
         builder = (self._build_joint_continuation if ctx["family"] == "joint"
                    else self._build_cartesian_continuation)
         try:
-            geom, handoff, waypoints, reject = builder(held, cmds, split_q)
+            geom, handoff, waypoints, reject, layout = builder(held, cmds, split_q)
         except TOPPRAInfeasible:
-            geom = handoff = waypoints = None
+            geom = handoff = waypoints = layout = None
             reject = "too fast to make the corner from the speed already committed"
         except Exception as e:
-            geom = handoff = waypoints = None
+            geom = handoff = waypoints = layout = None
             reject = f"continuation solve failed: {e}"
 
-        timed = sd_start = None
+        timed = sd_start = cont_timing = cont = None
         if reject is None:
             try:
                 sd_start = path_velocity_from_joint_velocity(geom, split_qd, s=0.0)
-                timed = self._toppra_path_parameterizer.parameterize_path(
-                    geom, self._max_vel, self._max_accel, self._dt,
-                    speed_scale=self._continuation_speed_scale(held),
-                    sd_start=sd_start, sd_end=0.0)
+                # The chain's own timing, as the batch of these commands would have it (blends done right, finding 7:
+                # it was the last held command's speed and the unscaled acceleration).
+                cont_timing = self._continuation_timing(held, cmds, geom, layout)
+                timed = self._parameterize_chain(geom, cont_timing, sd_start=sd_start)
             except TOPPRAInfeasible:
                 # TOPPRA's own feasibility check IS the reject rule, and this is the
                 # expected way to fail: the speed we already committed to the arm is
@@ -1532,19 +1831,38 @@ class TrajectoryPlanner(Thread):
                           f"rad/s, tol {self.SPLICE_SEAM_POS_TOL:.0e}/{vel_tol:.1e}) "
                           f"— refusing to inject a discontinuity")
 
+        if reject is None:
+            # The acceleration (and speed) backstop every batch chain has — the continuation had none (finding 7).
+            try:
+                cont = self._assert_commanded_accel(self._sampler.sample(timed), self._accel_backstop_limit(),
+                                                    "splice continuation")
+            except PlannerError as e:
+                reject = e.message
+
+        if reject is None:
+            # A rejected splice just lets the in-flight move finish; the commands then run as a
+            # fresh chain, where the one that leaves the limits is refused by name.
+            try:
+                self._check_joint_limits(timed.positions, split_q, "splice continuation")
+                self._check_zones(timed.positions, split_q, "splice continuation")
+                self._check_self_collision(timed.positions, "splice continuation")
+            except PlannerError as e:
+                reject = e.message
+
         if reject is not None:
-            logger.info(f"[Planner] splice REJECTED for {len(cmds)} command(s) "
+            logger.info(f"splice REJECTED for {len(cmds)} command(s) "
                         f"[{cids}]: {reject} — the in-flight move will finish normally, "
                         f"then they run as a fresh chain")
             log_activity(_activity_logger, "EXEC", "info", "BLEND_SPLICE_REJECTED",
                          id=self._cmd_id(cmds[0]), command=self._fmt_command(cmds[0]),
                          message=reject)
             self._commit_held_tail("splice rejected")
-            self._blend_buffer = list(cmds) + self._blend_buffer   # start a fresh chain
+            with self.abort_gate:                # not a stopped program's commands (2026-11-18 review M1)
+                if self._cmd_epoch == self._epoch:
+                    self._blend_buffer = list(cmds) + self._blend_buffer   # start a fresh chain
             return
 
-        # Accepted. The continuation IS the batch blend's remainder.
-        cont = self._sampler.sample(timed)
+        # Accepted. The continuation IS the batch blend's remainder (cont, sampled and checked above).
 
         # The continuation carries every command that was still held, plus the new one.
         # EVERY un-sent command carries over, not just the last one.
@@ -1581,7 +1899,7 @@ class TrajectoryPlanner(Thread):
         self._held = None
         for c in cmds:
             self._mark_started(c)
-        logger.info(f"[Planner] SPLICED {len(cmds)} command(s) ({ctx['family']}) into the "
+        logger.info(f"SPLICED {len(cmds)} command(s) ({ctx['family']}) into the "
                     f"in-flight move at sample {split} — continuation "
                     f"{cont.positions.shape[0]} samples, {len(new_chain)} command(s)")
         log_activity(_activity_logger, "EXEC", "info", "BLEND_SPLICED",
@@ -1590,7 +1908,7 @@ class TrajectoryPlanner(Thread):
                              f"sd_start={sd_start:.4f}")
         self._dispatch_chain(
             new_chain, cont, cont_boundaries,
-            self._splice_context(new_chain, waypoints, ctx["family"], cont),
+            self._splice_context(new_chain, waypoints, ctx["family"], cont, cont_timing),
             geometry=geom, geom_boundaries=geom_bounds)
 
     def _splice_pending(self, why):
@@ -1599,13 +1917,33 @@ class TrajectoryPlanner(Thread):
             return
         batch = self._blend_buffer
         self._blend_buffer = []
-        logger.info(f"[Planner] splicing {len(batch)} buffered command(s) ({why})")
+        logger.info(f"splicing {len(batch)} buffered command(s) ({why})")
         self._try_splice(batch)
 
-    def _continuation_speed_scale(self, held):
-        options = held["chain"][-1].options
-        return (self._speed_scale_for(options) if held["splice"]["family"] == "joint"
-                else self._cartesian_speed_scale_for(options))
+    def _continuation_timing(self, held, cmds, geom, layout):
+        """A splice continuation's _chain_timing (blends done right, finding 7, 2026-11-22): the held members keep their
+        speeds, the new ones get theirs (_member_speeds on the rest of the path), the reused prefix keeps the batch's
+        per-row speeds (arc length mapped), the new corner takes the slower of the held chain's last move and the first
+        new one (1a); the acceleration is the smallest `accel` and the time scale the fastest speed of the whole stream
+        so far — what one batch of all of it would use. Raises ValueError on a bad duration (the splice is rejected;
+        the fresh chain then falls back and the move reports it by name)."""
+        old = held["splice"]["timing"]
+        off = layout["handoff"] - 1
+        rest = geom[off:]
+        new_speeds = self._member_speeds(cmds, rest, layout["rest_bounds"],
+                                         cartesian=held["splice"]["family"] != "joint")
+        held_speeds = list(old["speeds"][held["sent_cmds"]:])
+        prefix_rows = layout["prefix_rows"]
+        vs = np.empty(geom.shape[0], dtype=np.float64)
+        split_arc = float(self._cumulative_arclength(held["sample"].positions)[held["split"]])
+        vs[:prefix_rows] = self._vel_scale_along(held["geometry"], old["vel_scale"], split_arc, geom[:prefix_rows])
+        vs[off:] = self._chain_vel_scale(rest.shape[0], layout["rest_bounds"], layout["rest_zones"], new_speeds)
+        vs[prefix_rows - 1:layout["handoff"]] = min(held_speeds[-1], new_speeds[0])
+        return {"speeds": held_speeds + new_speeds,
+                "accel_scale": min([old["accel_scale"]]
+                                   + [self._accel_scale_for(self._cmd_options(c)) for c in cmds]),
+                "time_scale": max([old["time_scale"]] + new_speeds),
+                "vel_scale": vs}
 
     def _build_joint_continuation(self, held, cmds, split_q):
         """Reuse the planned geometry from the split; build the new corner + the WHOLE
@@ -1621,8 +1959,13 @@ class TrajectoryPlanner(Thread):
         Splicing N commands adds N chords for the same split, so the chain reaches a
         steady state (braking distance + batch arc) and never dies.
 
-        Returns (geom, handoff_rows, waypoints, reject_reason) where handoff_rows is where
-        the OLD chain's last command hands off — its checkpoint index.
+        Returns (geom, handoff_rows, waypoints, reject_reason, layout) where handoff_rows is
+        where the OLD chain's last command hands off — its checkpoint index — and layout
+        what _continuation_timing needs (_continuation_layout).
+
+        Blends done right (findings 7 and 5a, 2026-11-22): every corner's radius through
+        _blend_radius_mm (a tolerance was read as a raw radius), each corner its own move's
+        continuity (it fell back to c1).
         """
         ctx = held["splice"]
         last_q = ctx["last_target_q"]
@@ -1631,14 +1974,8 @@ class TrajectoryPlanner(Thread):
         for c in cmds:
             args = self._cmd_args(c)
             if len(args) < self.joint_num:
-                return None, None, None, "a queued command is malformed"
+                return None, None, None, "a queued command is malformed", None
             targets.append(np.deg2rad(np.asarray(args[:self.joint_num], dtype=np.float64)))
-
-        prefix, entry_q = self._reused_prefix(
-            held["geometry"], held["geom_split"], split_q, ctx["d_cut_joint"],
-            self._path_spacing)
-        if prefix is None:
-            return None, None, None, "split is already inside the new corner's blend zone"
 
         # Corner sizing, verbatim from _plan_blended_chain, so every corner we build lands
         # exactly where a batch of these same commands would have put it.
@@ -1649,28 +1986,48 @@ class TrajectoryPlanner(Thread):
             w = i + 1
             sb = float(np.linalg.norm(tcp[w] - tcp[w - 1]))
             sa = float(np.linalg.norm(tcp[w + 1] - tcp[w]))
-            r = float(cmds[i].options.blend or 0.0)
+            r = self._blend_radius_mm(cmds[i], tcp[w - 1], tcp[w], tcp[w + 1])
             fracs.append((min(r / sb, 0.5) if sb > 1e-6 else 0.0,
                           min(r / sa, 0.5) if sa > 1e-6 else 0.0))
 
+        # The corner at the held chain's last target, now that the next target is known.
+        prev_q = ctx["prev_q"]
+        tcp_prev = calculate_forward_kinematics(self._robot, prev_q).t * 1000.0
+        r_corner = self._blend_radius_mm(ctx["last_cmd"], tcp_prev, tcp[0], tcp[1])
+        seg_before_mm = float(np.linalg.norm(tcp[0] - tcp_prev))
+        d_cut = min(r_corner / seg_before_mm, 0.5) * float(np.linalg.norm(last_q - prev_q))
+        if d_cut <= 1e-9:
+            return None, None, None, "the corner has no blend (a tolerance with no room)", None
+        if d_cut > ctx["d_cut_joint"] + 1e-9:          # never: the split assumed the largest
+            return None, None, None, "the corner is larger than the split left room for", None
+
+        prefix, entry_q = self._reused_prefix(
+            held["geometry"], held["geom_split"], split_q, d_cut,
+            self._path_spacing)
+        if prefix is None:
+            return None, None, None, "split is already inside the new corner's blend zone", None
+
         seg_after_mm = float(np.linalg.norm(tcp[1] - tcp[0]))
-        frac_after = (min(ctx["blend_mm"] / seg_after_mm, 0.5)
+        frac_after = (min(r_corner / seg_after_mm, 0.5)
                       if seg_after_mm > 1e-6 else 0.0)
         exit_q = last_q + frac_after * (targets[0] - last_q)
 
         spacing = self._path_spacing
-        zone, _ = blend_joint_zone(entry_q, last_q, exit_q, spacing)
+        zone, _ = blend_joint_zone(entry_q, last_q, exit_q, spacing,
+                                   self._cmd_options(ctx["last_cmd"]).blend_continuity)
         # start_trim: the rest of the path starts at the Bezier's EXIT, part-way along the
         # first segment — not at last_q. Without it the builder would treat that exit as a
         # fresh waypoint and recompute every fraction against a shortened segment.
-        rest, rest_bounds = build_composite_joint_path(
-            waypoints, fracs, arclen_spacing=spacing, start_trim=frac_after)
+        rest, rest_bounds, rest_zones = build_composite_joint_path(
+            waypoints, fracs, arclen_spacing=spacing, start_trim=frac_after,
+            continuity=self._corner_continuities(cmds), return_blend_zones=True)
 
         geom = np.vstack([prefix, zone[1:], rest[1:]])
         handoff = prefix.shape[0] + zone[1:].shape[0]      # end of the new Bezier
         # rest row j lands at geom row (handoff + j - 1), so a boundary COUNT b becomes:
         bounds = [handoff] + [handoff + int(b) - 1 for b in rest_bounds]
-        return geom, bounds, [split_q] + waypoints, None
+        return (geom, bounds, [split_q] + waypoints, None,
+                self._continuation_layout(prefix.shape[0], handoff, rest_bounds, rest_zones))
 
     def _build_cartesian_continuation(self, held, cmds, split_q):
         """Same as the joint continuation, in pose space — and the reuse is what makes it
@@ -1682,24 +2039,21 @@ class TrajectoryPlanner(Thread):
         IK can fail for a purely kinematic reason (near-singular, branch jump). That is
         simply one more way to say no: reject, the move finishes, the commands run next.
 
-        Returns (geom, boundary_rows, waypoints, reject_reason).
+        Returns (geom, boundary_rows, waypoints, reject_reason, layout).
+
+        Blends done right (finding 7, 2026-11-22): every corner's radius through _blend_radius_mm
+        (a tolerance was read as a raw radius), the new corner cut as the batch cuts it (min of the
+        radius and half of EITHER segment; it was half the segment before only), each corner its
+        own move's continuity (finding 5a; it was c1) and the chain's IK solver (it was the first
+        new command's).
         """
         if not isinstance(cmds, (list, tuple)):
             cmds = [cmds]
         ctx = held["splice"]
         last_pose = ctx["last_target_pose"]
 
-        cart_spacing = float(np.median(
-            np.linalg.norm(np.diff(held["geometry"], axis=0), axis=1)))
-        prefix, entry_q = self._reused_prefix(
-            held["geometry"], held["geom_split"], split_q, ctx["d_cut_joint"],
-            cart_spacing if cart_spacing > 1e-9 else self._path_spacing)
-        if prefix is None:
-            return None, None, None, "split is already inside the new corner's blend zone"
-
         backend = self._fk_jacobian_backend()
         set_kinematics_backend(backend)
-        entry_pose = calculate_forward_kinematics(self._robot, entry_q)
 
         # Each command resolves against the PREVIOUS one's pose, so relative moves chain
         # exactly as _plan_blended_cartesian_chain does.
@@ -1710,19 +2064,41 @@ class TrajectoryPlanner(Thread):
             cur = tp
 
         waypoints = [last_pose] + targets
-        radii = [float(cmds[i].options.blend or 0.0) for i in range(len(cmds) - 1)]
+        pts_mm = [np.asarray(w.t, dtype=np.float64) * 1000.0 for w in waypoints]
+        radii = [self._blend_radius_mm(cmds[i], pts_mm[i], pts_mm[i + 1], pts_mm[i + 2])
+                 for i in range(len(cmds) - 1)]
 
         seg_after_mm = float(np.linalg.norm(targets[0].t - last_pose.t)) * 1000.0
         if seg_after_mm <= 1e-6:
-            return None, None, None, "next command is a zero-length move"
-        cut_after = min(ctx["blend_mm"], seg_after_mm / 2.0)
-        frac_after = cut_after / seg_after_mm
+            return None, None, None, "next command is a zero-length move", None
+        prev_mm = np.asarray(ctx["prev_pose"].t, dtype=np.float64) * 1000.0
+        seg_before_mm = float(np.linalg.norm(pts_mm[0] - prev_mm))
+        r_corner = self._blend_radius_mm(ctx["last_cmd"], prev_mm, pts_mm[0], pts_mm[1])
+        cut = min(r_corner, seg_before_mm / 2.0, seg_after_mm / 2.0)
+        if cut <= 1e-9:
+            return None, None, None, "the corner has no blend (a tolerance with no room)", None
+        if cut > ctx["cut"] + 1e-9:                    # never: the split assumed the largest
+            return None, None, None, "the corner is larger than the split left room for", None
+        d_cut_joint = float(np.interp(cut, ctx["dist_to_corner"][::-1], ctx["arc_from_end"][::-1]))
+
+        cart_spacing = float(np.median(
+            np.linalg.norm(np.diff(held["geometry"], axis=0), axis=1)))
+        prefix, entry_q = self._reused_prefix(
+            held["geometry"], held["geom_split"], split_q, d_cut_joint,
+            cart_spacing if cart_spacing > 1e-9 else self._path_spacing)
+        if prefix is None:
+            return None, None, None, "split is already inside the new corner's blend zone", None
+        entry_pose = calculate_forward_kinematics(self._robot, entry_q)
+
+        frac_after = cut / seg_after_mm
         exit_pose = interp_pose(last_pose, targets[0], frac_after)
 
         spacing = CART_ARCLEN_SPACING_M
-        zone_poses, _ = blend_zone_poses(entry_pose, last_pose, exit_pose, spacing)
-        rest, rest_bounds = build_composite_cartesian_path(
-            waypoints, radii, arclen_spacing=spacing, start_trim=frac_after)
+        zone_poses, _ = blend_zone_poses(entry_pose, last_pose, exit_pose, spacing,
+                                         self._cmd_options(ctx["last_cmd"]).blend_continuity)
+        rest, rest_bounds, rest_zones = build_composite_cartesian_path(
+            waypoints, radii, arclen_spacing=spacing, start_trim=frac_after,
+            continuity=self._corner_continuities(cmds), return_blend_zones=True)
 
         new_poses = list(zone_poses) + list(rest.poses)[1:]
         cart_path = CartesianPath(
@@ -1731,13 +2107,13 @@ class TrajectoryPlanner(Thread):
 
         solver = SeededIKPathSolver(
             self._robot, self.joint_num,
-            solver=normalize_ik_solver_name(cmds[0].options.ik_solver or "pinocchio"),
+            solver=normalize_ik_solver_name(ctx["ik_solver"] or "pinocchio"),
             config=DEFAULT_IK_CONFIG, kinematics_backend=backend)
         result = solver.solve(cart_path, entry_q)   # seeded from the reused path's end
         if not result.success:
             return None, None, None, (
                 f"continuation IK failed ({result.failure_code}): "
-                f"{result.failure_message}")
+                f"{result.failure_message}"), None
 
         new_joints = result.positions
         geom = np.vstack([prefix, new_joints[1:]])
@@ -1745,7 +2121,100 @@ class TrajectoryPlanner(Thread):
         handoff = prefix.shape[0] + nz - 1                       # end of the new Bezier
         bounds = [handoff] + [prefix.shape[0] + nz + int(b) - 2 for b in rest_bounds]
         bounds[-1] = geom.shape[0]
-        return geom, bounds, [split_q] + waypoints, None
+        return (geom, bounds, [split_q] + waypoints, None,
+                self._continuation_layout(prefix.shape[0], handoff, rest_bounds, rest_zones))
+
+    @staticmethod
+    def _continuation_layout(prefix_rows, handoff, rest_bounds, rest_zones):
+        """Where a continuation's parts sit in its geometry (both builders: the reused prefix's rows, then the new
+        corner up to row `handoff`, then the rest of the path, whose row j is geometry row handoff + j - 1)."""
+        return {"prefix_rows": int(prefix_rows), "handoff": int(handoff),
+                "rest_bounds": [int(b) for b in rest_bounds], "rest_zones": list(rest_zones or ())}
+
+    # ---- blends done right (2026-11-22, TODO/blends_2026-11-21.md; the user's decisions 1a-4a) -------------------
+    # Each move of a blended chain keeps its OWN speed on its part of the path, as industrial arms do (a fixed-shape
+    # corner, the speed planned along the whole path): a corner takes the slower of its two moves (1a); a move's
+    # `duration` becomes its equivalent speed, the chain's total time approximate (2a); the acceleration is the chain's
+    # smallest `accel` (the user, 2026-11-22: TOPPRA has no varying acceleration constraint), its time scaling the
+    # fastest move's. Before, every move ran at the FIRST move's speed / accel and `duration` was never read (M5).
+
+    def _member_speeds(self, chain, geometry, boundaries, cartesian=False, alone_time=None):
+        """One speed scale per chain member, on its own part of `geometry` (rows up to boundaries[i], an exclusive row
+        count): its `speed`, or its `duration` as the equivalent speed — the scale a SINGLE move uses for it
+        (_scale_for_duration): the part's time at 100 % with the member's own `accel` (and `jerk`), divided by the
+        duration. Velocity x s, acceleration x s^2 and jerk x s^3 scale a move's time by exactly 1/s, so that member
+        alone would take the duration; in the chain its corners and the chain's acceleration make the total
+        approximate (decision 2a). alone_time(i, opts, part) -> seconds replaces the TOPPRA probe (the ruckig_corner
+        lane times its straight legs with Ruckig). A duration that is no finite time above 0, or shorter than the
+        part's 100 % time, raises ValueError: the chain falls back to single moves, which report INVALID_DURATION /
+        DURATION_INFEASIBLE by name. Not capped at CARTESIAN_MOVE_MAX_SPEED_SCALE: a single Cartesian move's duration
+        is not either."""
+        speeds, lo = [], 0
+        for i, cmd in enumerate(chain):
+            opts = self._cmd_options(cmd)
+            s = self._cartesian_speed_scale_for(opts) if cartesian else self._speed_scale_for(opts)
+            hi = int(boundaries[i]) if i < len(boundaries) else int(geometry.shape[0])
+            if opts.duration is not None:
+                d = float(opts.duration)
+                if not (np.isfinite(d) and d > 0.0):
+                    raise ValueError(f"chain member {self._cmd_id(cmd)}: duration {d!r} is no time above 0")
+                part = geometry[max(lo - 1, 0):max(hi, lo + 1)]
+                t_full = float(alone_time(i, opts, part) if alone_time is not None
+                               else self._toppra_full_speed_time(part, opts))
+                if t_full > 0.0:
+                    s_eq = t_full / d
+                    if s_eq > 1.0 + 1e-9:
+                        raise ValueError(f"chain member {self._cmd_id(cmd)}: duration {d:g} s is shorter than its path "
+                                         f"allows ({t_full:.3f} s)")
+                    s = float(np.clip(s_eq, 1e-3, 1.0))
+            speeds.append(float(s))
+            lo = hi
+        return speeds
+
+    def _toppra_full_speed_time(self, part, opts):
+        """The time of `part` (joint rows) at 100 % with the member's own `accel`, rest to rest — what a single move's
+        duration probe measures. 0.0 for a part that does not move."""
+        part = np.asarray(part, dtype=np.float64)
+        if part.shape[0] < 2 or not np.any(np.abs(np.diff(part, axis=0)) > 1e-12):
+            return 0.0
+        probe = self._toppra_path_parameterizer.parameterize_path(
+            part, self._max_vel, self._max_accel * self._accel_scale_for(opts), self._dt, speed_scale=1.0)
+        return probe.num_points * self._dt
+
+    @staticmethod
+    def _chain_vel_scale(n_rows, boundaries, zones, speeds):
+        """The speed scale of every geometry row: its member's, and in a corner zone the slower of the two members it
+        joins (decision 1a). zones: build_composite_*_path's blend zones (corner_index k joins members k-1 and k)."""
+        vs = np.empty(int(n_rows), dtype=np.float64)
+        lo = 0
+        for i, b in enumerate(boundaries):
+            vs[lo:int(b)] = speeds[min(i, len(speeds) - 1)]
+            lo = int(b)
+        if lo < n_rows:
+            vs[lo:] = speeds[-1]
+        for z in zones or ():
+            k = int(z["corner_index"]) - 1
+            if 0 <= k < len(speeds) - 1:
+                vs[int(z["start_index"]):int(z["end_index"]) + 1] = min(speeds[k], speeds[k + 1])
+        return vs
+
+    def _chain_timing(self, chain, geometry, boundaries, zones, cartesian=False):
+        """How a zone / tolerance chain is timed, one dict for the batch and its splices: `speeds` (one per member,
+        _member_speeds), `accel_scale` (the chain's smallest `accel`), `time_scale` (the FASTEST member's speed: the
+        acceleration limit is max_accel x accel_scale x time_scale^2, as a single move's x speed^2 — with the
+        slowest's, one slow move made a fast one take tens of seconds to reach its speed) and `vel_scale` (one per
+        geometry row, _chain_vel_scale)."""
+        speeds = self._member_speeds(chain, geometry, boundaries, cartesian=cartesian)
+        return {"speeds": speeds,
+                "accel_scale": min(self._accel_scale_for(self._cmd_options(c)) for c in chain),
+                "time_scale": max(speeds),
+                "vel_scale": self._chain_vel_scale(geometry.shape[0], boundaries, zones, speeds)}
+
+    def _parameterize_chain(self, geometry, timing, sd_start=0.0):
+        """TOPPRA over a chain's (or a splice continuation's) joint geometry with its timing (_chain_timing), to rest."""
+        return self._toppra_path_parameterizer.parameterize_path(
+            geometry, self._max_vel, self._max_accel * timing["accel_scale"], self._dt,
+            speed_scale=timing["time_scale"], sd_start=sd_start, sd_end=0.0, vel_scale=timing["vel_scale"])
 
     def _plan_blended_chain(self, chain):
         """Build + time-parameterize a joint-space zone-blended composite path
@@ -1784,14 +2253,11 @@ class TrajectoryPlanner(Thread):
 
         geometry_positions, boundaries, geometry_blend_zones = build_composite_joint_path(
             waypoints_rad, blend_fracs, arclen_spacing=self._path_spacing,
-            continuity=self._cmd_options(chain[0]).blend_continuity,
+            continuity=self._corner_continuities(chain),
             return_blend_zones=True)
 
-        speed_scale = self._speed_scale_for(chain[0].options)
-        timed = self._toppra_path_parameterizer.parameterize_path(
-            geometry_positions, self._max_vel,
-            self._max_accel * self._accel_scale_for(chain[0].options),
-            self._dt, speed_scale=speed_scale)
+        timing = self._chain_timing(chain, geometry_positions, boundaries, geometry_blend_zones)
+        timed = self._parameterize_chain(geometry_positions, timing)
 
         timed_boundaries = self._map_boundaries_to_timed(geometry_positions, boundaries, timed.positions)
         sample = self._assert_commanded_accel(
@@ -1800,7 +2266,7 @@ class TrajectoryPlanner(Thread):
             "zone/tolerance joint chain")
         self._last_diagnostic = {"blend_zones": self._map_blend_zones_to_timed(
             geometry_positions, geometry_blend_zones, timed.positions)}
-        return sample, timed_boundaries, waypoints_rad, geometry_positions, boundaries
+        return sample, timed_boundaries, waypoints_rad, geometry_positions, boundaries, timing
 
     def _flush_ruckig_corner_chain(self, chain, family):
         """EXPERIMENTAL jerk-limited blending (TODO/blending_design.md §10.1).
@@ -1820,7 +2286,7 @@ class TrajectoryPlanner(Thread):
         """
         if family != "joint":
             logger.warning(
-                f"[Planner] blend_mode='ruckig_corner' is joint-space only (got a "
+                f"blend_mode='ruckig_corner' is joint-space only (got a "
                 f"'{family}' chain) — planning {len(chain)} commands individually instead.")
             for cmd in chain:
                 self._run_single(cmd)
@@ -1828,7 +2294,7 @@ class TrajectoryPlanner(Thread):
 
         if chain[0].options.profile != "ruckig":
             logger.warning(
-                f"[Planner] blend_mode='ruckig_corner' requires profile='ruckig' (got "
+                f"blend_mode='ruckig_corner' requires profile='ruckig' (got "
                 f"'{chain[0].options.profile}') — planning {len(chain)} commands "
                 f"individually instead.")
             for cmd in chain:
@@ -1837,10 +2303,12 @@ class TrajectoryPlanner(Thread):
 
         try:
             sample, boundaries = self._plan_ruckig_corner_chain(chain)
+            self._check_joint_limits(sample.positions, sample.positions[0],
+                                     f"ruckig_corner chain of {len(chain)}")
+            self._check_self_collision(sample.positions, f"ruckig_corner chain of {len(chain)}")
+            self._check_zones(sample.positions, sample.positions[0], f"ruckig_corner chain of {len(chain)}")
         except Exception as e:
-            logger.warning(
-                f"[Planner] ruckig corner blend failed for a {len(chain)}-command chain: "
-                f"{e} — planning individually instead.")
+            self._blend_degraded(chain, f"ruckig corner blend: {e}")
             for cmd in chain:
                 self._run_single(cmd)
             return
@@ -1897,7 +2365,23 @@ class TrajectoryPlanner(Thread):
             blend_dists.append((d_before, d_after))
 
         opts = self._cmd_options(chain[0])
-        jerk_factor = RUCKIG_JERK_FACTOR * float(opts.jerk if opts.jerk is not None else 1.0)
+        jerk_factor = RUCKIG_JERK_FACTOR * (self._jerk_scale_for(opts) or 1.0)
+        # Each leg its own move's speed (or its duration's equivalent), acceleration and jerk (blends done right,
+        # 2026-11-22: every leg ran at the FIRST move's; each leg is a Ruckig solve of its own, so here each move's
+        # own acceleration holds too).
+        full = []                                        # each leg's 100 % limits: its own accel and jerk
+        for cmd in chain:
+            o = self._cmd_options(cmd)
+            js = self._jerk_scale_for(o) or 1.0
+            a = np.asarray(self._max_accel, dtype=np.float64) * self._accel_scale_for(o)
+            j = (np.asarray(self._max_jerk, dtype=np.float64) * js if self._max_jerk is not None
+                 else a * RUCKIG_JERK_FACTOR * js)
+            full.append((np.asarray(self._max_vel, dtype=np.float64), a, j))
+        # boundaries are exclusive row counts (build_composite_joint_path's contract): leg i = waypoint rows i..i+1.
+        speeds = self._member_speeds(
+            chain, np.asarray(waypoints_rad), list(range(2, len(chain) + 2)),
+            alone_time=lambda i, _o, _p: leg_duration(waypoints_rad[i], waypoints_rad[i + 1], *full[i]))
+        leg_limits = [(v * s, a * s * s, j * s ** 3) for (v, a, j), s in zip(full, speeds)]
         result = plan_ruckig_corner_chain(
             waypoints_rad, self._max_vel,
             self._max_accel * self._accel_scale_for(opts), self._dt, blend_dists,
@@ -1905,7 +2389,8 @@ class TrajectoryPlanner(Thread):
             # Same percentage semantics as jerk_factor above: `jerk` scales the budget,
             # whichever source states it. None here keeps the old derivation.
             max_jerk=(None if self._max_jerk is None
-                      else self._max_jerk * float(opts.jerk if opts.jerk is not None else 1.0)))
+                      else self._max_jerk * (self._jerk_scale_for(opts) or 1.0)),
+            leg_limits=leg_limits)
 
         timed = TimedJointPath(positions=result.positions,
                                velocities=result.velocities,
@@ -1945,7 +2430,7 @@ class TrajectoryPlanner(Thread):
 
         Each command resolves its own target pose against the *previous*
         command's resolved pose in the chain (not always the chain's start),
-        so move_linear_rel_wrf/_rel_trf chain correctly — a relative move's
+        so move_linear_rel_world/_rel_tool chain correctly — a relative move's
         delta is relative to where the command before it in the chain ends up,
         exactly as if each had been sent and completed individually.
 
@@ -1980,7 +2465,7 @@ class TrajectoryPlanner(Thread):
             for i in range(len(chain) - 1)]
         cart_path, boundaries, geometry_blend_zones = build_composite_cartesian_path(
             waypoints_se3, blend_radii_mm,
-            continuity=self._cmd_options(chain[0]).blend_continuity,
+            continuity=self._corner_continuities(chain),
             return_blend_zones=True)
 
         solver = SeededIKPathSolver(
@@ -2003,11 +2488,15 @@ class TrajectoryPlanner(Thread):
                 message=(f"condition={diagnostic.get('max_jacobian_condition')}, "
                          f"sigma_min={diagnostic.get('min_jacobian_sigma')}"))
 
-        speed_scale = self._cartesian_speed_scale_for(chain[0].options)
-        timed = self._toppra_path_parameterizer.parameterize_path(
-            result.positions, self._max_vel,
-            self._max_accel * self._accel_scale_for(chain[0].options),
-            self._dt, speed_scale=speed_scale)
+        timing = self._chain_timing(chain, result.positions, boundaries, geometry_blend_zones, cartesian=True)
+        timed = self._parameterize_chain(result.positions, timing)
+        # The path check of a single toppra move_linear, REPORTED (blends done right, finding 4, 2026-11-22: a chain
+        # splines between its IK'd geometry rows and measured nothing). Measured 2026-11-22: ~0.085 mm on 10 mm zones,
+        # 0.226 mm on 0.5 mm tolerance corners (the spline through a tight corner's few rows). Not refused and no
+        # per-sample IK here (the user's call, pending): refusing turns such a G-code stream into stop-and-go at every
+        # corner, and per-sample IK cost 3-6x the planning time and tripped the acceleration backstop at those corners.
+        self._last_diagnostic = diagnostic
+        self._assert_cartesian_path_fidelity(timed.positions, cart_path, refuse=False)
 
         timed_boundaries = self._map_boundaries_to_timed(result.positions, boundaries, timed.positions)
         sample = self._assert_commanded_accel(
@@ -2019,7 +2508,7 @@ class TrajectoryPlanner(Thread):
         self._last_diagnostic = diagnostic
         # The IK-solved joint path IS the geometry for this lane — a splice reuses it
         # verbatim from the split, so the continuation only IK-solves the new corner.
-        return sample, timed_boundaries, waypoints_se3, result.positions, boundaries
+        return sample, timed_boundaries, waypoints_se3, result.positions, boundaries, timing
 
     def _map_boundaries_to_timed(self, geometry_positions, geometry_boundaries, timed_positions):
         """Map each geometry-sample boundary (the end of a command's portion) to
@@ -2097,6 +2586,7 @@ class TrajectoryPlanner(Thread):
         """
         start_idx = 0
         n = sample.positions.shape[0]
+        timed_boundaries = self._member_boundaries(timed_boundaries, n)
         for i, cmd in enumerate(chain):
             end_idx = timed_boundaries[i]
             # Defense in depth: an empty range would send no batch, so this
@@ -2104,7 +2594,7 @@ class TrajectoryPlanner(Thread):
             # wait_idle. _map_boundaries_to_timed already guarantees strictly
             # increasing boundaries; this guard makes a regression loud, not silent.
             if end_idx <= start_idx:
-                logger.error(f"[Planner] blended-chain boundary collapse at cmd {i} "
+                logger.error(f"blended-chain boundary collapse at cmd {i} "
                              f"(start={start_idx}, end={end_idx}) — forcing a 1-sample "
                              f"range so the checkpoint still fires")
                 end_idx = min(start_idx + 1, n)
@@ -2114,14 +2604,35 @@ class TrajectoryPlanner(Thread):
             sent = self._send_range(sample.positions, sample.velocities, sample.torque_ff,
                                      start_idx, end_idx, cid, flags=flags)
             if not sent:
+                # Review, blend finding 11 (2026-11-21): the members after the failed one had left the queue, so
+                # the abort's drain never reached them — their clients waited out their own timeouts. Reported
+                # ABORTED now; not after a Stop (it failed them already).
+                self._abort_unsent(chain[i + 1:])
                 return False
             start_idx = end_idx
         return True
 
+    def _abort_unsent(self, cmds):
+        """After a failed send, the chain members not sent are reported ABORTED — they left the queue, so the abort's
+        drain never reaches them (review, blend finding 11). Not after a Stop: it failed them already."""
+        if self._cmd_epoch == self._epoch:
+            for rest in cmds:
+                self._report_aborted(rest)
+
     def _start_point(self):
+        if self._resync:
+            # RTI left EXEC since the last move was planned (note_exec_exit / interrupt): the
+            # arm may have been jogged, streamed, pushed or homed. Start from where it IS.
+            self._resync = False
+            self._last_endpoint = None
+            self._last_exit_speed = None
         if self._last_endpoint is not None:
             return self._last_endpoint
-        return np.asarray(self._read_current_joints(), dtype=np.float64)[:self.joint_num]
+        # A SNAPSHOT. read_current_joints returns a live view of shared memory and np.asarray of a float64 view
+        # does not copy: `start` kept changing while the move was planned and checked, so a robot settling 0.4 mm
+        # between the two made the zone check see the move's first sample as "deeper than the start" and refuse
+        # the move back OUT of a zone (api_tests/53, 2026-10-02). The joint-limit recovery check had the same race.
+        return np.array(self._read_current_joints(), dtype=np.float64)[:self.joint_num]
 
     def _cmd_id(self, cmd):
         return cmd.id if isinstance(cmd, QueuedCommand) else cmd.get("id", "")
@@ -2130,7 +2641,9 @@ class TrajectoryPlanner(Thread):
         return cmd.seq if isinstance(cmd, QueuedCommand) else int(cmd.get("seq", 0))
 
     def _cmd_name(self, cmd):
-        return cmd.cmd if isinstance(cmd, QueuedCommand) else cmd.get("cmd")
+        # An old name of a command is that command (2026-10-23): the executor already maps them, this covers every
+        # other way in (tests, tools, the offline planner fed directly).
+        return canonical_command(cmd.cmd if isinstance(cmd, QueuedCommand) else cmd.get("cmd"))
 
     def _cmd_args(self, cmd):
         return list(cmd.args) if isinstance(cmd, QueuedCommand) else (cmd.get("args", []) or [])
@@ -2151,7 +2664,7 @@ class TrajectoryPlanner(Thread):
         self._executing_seq = seq
         self._active_command = self._cmd_name(cmd)
         options = self._cmd_options(cmd)
-        self._current_profile = normalize_profile_name(options.profile or "trapezoid")
+        self._current_profile = normalize_profile_name(options.profile or DEFAULT_PROFILE)
         self._last_diagnostic = None
         log_activity(_activity_logger, "EXEC", "info", "CMD_STARTED",
                      id=self._cmd_id(cmd), command=self._fmt_command(cmd),
@@ -2171,7 +2684,10 @@ class TrajectoryPlanner(Thread):
             "profile": self._current_profile,
             "ik_solver": normalize_ik_solver_name(options.ik_solver or "pinocchio"),
             "speed": self._speed_scale_for(options),
-            "blend": self._blend_pct_for(options),
+            # % under exact_velocity, mm of the corners under zone / tolerance / ruckig_corner (blend_strategy says which)
+            "blend": (self._blend_pct_for(options)
+                      if (options.blend_mode or "exact_velocity") == "exact_velocity"
+                      else float(options.blend or 0.0)),
             "completion_policy": options.completion_policy or "settled",
             # Real now: reflect the command's actual blend mode + singularity policy
             # (blend_strategy previously always logged "exact_velocity" even for zone
@@ -2199,13 +2715,11 @@ class TrajectoryPlanner(Thread):
     def _speed_scale_for(self, options):
         if options.speed is None:
             return self._speed_scale
-        speed = float(options.speed)
-        # Per-command speed accepts either API style: 0.4 = 40%, 40 = 40%.
-        scale = speed if speed <= 1.0 else speed / 100.0
-        return float(np.clip(scale, 1e-3, 1.0))
+        # Percent (MotionOptions checked 0 < p <= 100): 40 = 40 %, 0.4 = 0.4 % (command protocol 2, 2026-10-24).
+        return float(np.clip(float(options.speed) / 100.0, 1e-3, 1.0))
 
     def _accel_scale_for(self, options):
-        """`accel` as a fraction of the acceleration limit — the `a` of MoveJoint(v, a, t).
+        """`accel` as a fraction of the acceleration limit — the `a` of a (speed, accel, duration) joint move.
 
         Was ACCEPTED AND SILENTLY IGNORED: `options.accel` was never read anywhere in this
         file, so move_joints(..., accel=25) planned exactly the same trajectory as without it.
@@ -2216,12 +2730,15 @@ class TrajectoryPlanner(Thread):
         """
         if options.accel is None:
             return 1.0
-        a = float(options.accel)
-        scale = a if a <= 1.0 else a / 100.0        # accepts 0.25 or 25
-        return float(np.clip(scale, 1e-3, 1.0))
+        return float(np.clip(float(options.accel) / 100.0, 1e-3, 1.0))   # percent, as speed
+
+    @staticmethod
+    def _jerk_scale_for(options):
+        """`jerk` as a scale of the jerk budget (it is percent in MotionOptions), or None when not set."""
+        return None if options.jerk is None else float(options.jerk) / 100.0
 
     def _scale_for_duration(self, options, natural_duration_s, speed_scale):
-        """Re-scale so the move takes exactly `duration` seconds — the `t` of MoveJoint.
+        """Re-scale so the move takes exactly `duration` seconds — the `t` of a (speed, accel, duration) joint move.
 
         Was also ACCEPTED AND SILENTLY IGNORED (options.duration is read exactly once in this
         file, and that is for the `delay` command, not for motion).
@@ -2231,7 +2748,7 @@ class TrajectoryPlanner(Thread):
         trapezoid, quintic, s_curve, TOPPRA and Ruckig alike. So: plan once, see how long the
         move naturally takes at `speed_scale`, and rescale to hit `t`.
 
-        `t` OVERRIDES `speed`, matching the MoveJoint contract. But it cannot override PHYSICS:
+        `t` OVERRIDES `speed`, as a timed joint move does. But it cannot override PHYSICS:
         if `t` is shorter than the fastest legal move, we reject rather than silently violate a
         joint limit. Saying "I cannot do that in 0.2s" is the only honest answer.
         """
@@ -2249,7 +2766,29 @@ class TrajectoryPlanner(Thread):
                 f"longer, or raise the limits.")
         return float(np.clip(fastest / t, 1e-3, 1.0))
 
+    def _successor_target_problem(self, nxt_target, start, nxt_cid):
+        """The next move_joints' target checks (joint limits, zones, self-collision — what _plan_move_joints checks
+        before planning it), run BEFORE this move commits a corner speed into it (2026-11-19, review M3): a successor
+        that fails them would have left the arm to stop dead at the corner from that speed. Returns the PlannerError's
+        code, or None; the successor is refused by name when its own turn comes."""
+        try:
+            self._check_joint_limits(nxt_target, start, f"move_joints id={nxt_cid} target")
+            self._check_zones(nxt_target, start, f"move_joints id={nxt_cid} target", warn=False)
+            self._check_self_collision(
+                np.vstack([np.asarray(start, dtype=np.float64)[None, :], np.asarray(nxt_target, dtype=np.float64)[None, :]]),
+                f"move_joints id={nxt_cid} target")
+        except PlannerError as e:
+            logger.info(f"the next move (id={nxt_cid}) fails its target check ({e.code}): this move ends at rest, "
+                        f"no corner speed into it")
+            return e.code
+        return None
+
     def _blend_pct_for(self, options):
+        """The exact-velocity blend in percent (0 = the move ends at rest). Only blend_mode 'exact_velocity' has one:
+        under 'zone' / 'tolerance' / 'ruckig_corner' `blend` is millimetres of the chain's corners (2026-11-19, review
+        M2: a chain that fell back to single moves read its 2 mm as 2 % and carried corner speeds)."""
+        if (options.blend_mode or "exact_velocity") != "exact_velocity":
+            return 0.0
         if options.blend is None:
             return self._blend_pct
         return float(np.clip(options.blend, 0.0, 100.0))
@@ -2266,8 +2805,8 @@ class TrajectoryPlanner(Thread):
             return None
 
     def _sample_joint_path(self, path, cid, options, start_vel=None, end_vel=None):
-        profile = normalize_profile_name(options.profile or "trapezoid")
-        time_parameterizer = make_time_parameterizer(profile, options.ramp_fraction, options.jerk,
+        profile = normalize_profile_name(options.profile or DEFAULT_PROFILE)
+        time_parameterizer = make_time_parameterizer(profile, options.ramp_fraction, self._jerk_scale_for(options),
                                                      max_jerk=self._max_jerk)
         max_accel = self._max_accel * self._accel_scale_for(options)
         speed_scale = self._speed_scale_for(options)
@@ -2295,11 +2834,16 @@ class TrajectoryPlanner(Thread):
         is the exit speed this move ends at (0.0 if not blending into a next move);
         the caller applies it to self._last_exit_speed only after confirming the
         batch actually sent, same as self._last_endpoint."""
-        profile = normalize_profile_name(options.profile or "trapezoid")
-        time_parameterizer = make_time_parameterizer(profile, options.ramp_fraction, options.jerk,
+        profile = normalize_profile_name(options.profile or DEFAULT_PROFILE)
+        time_parameterizer = make_time_parameterizer(profile, options.ramp_fraction, self._jerk_scale_for(options),
                                                      max_jerk=self._max_jerk)
         path = self._path_builder.joint_line_from_degrees(start, args)
         target = path.target
+        # Before any planning, so the error names the target rather than a sample of a path.
+        self._check_joint_limits(target, start, f"move_joints id={cid} target")
+        self._check_zones(target, start, f"move_joints id={cid} target")
+        self._check_self_collision(np.vstack([np.asarray(start, dtype=np.float64)[None, :], np.asarray(target, dtype=np.float64)[None, :]]),
+                                   f"move_joints id={cid} target")
         speed_scale = self._speed_scale_for(options)
         blend_pct = self._blend_pct_for(options)
         dist = path.delta
@@ -2314,59 +2858,161 @@ class TrajectoryPlanner(Thread):
         v_corner = 0.0
         if time_parameterizer.supports_boundary_velocity and blend_pct > 0.0:
             nxt = self._peek_next_command()
-            if nxt is not None and self._cmd_name(nxt) == "move_joints":
+            # A dry-run successor is never sent, so there is nothing to carry a corner speed into: this move must
+            # end at rest (2026-10-23 review: it was sent with BLEND_CONTINUES and a nonzero exit speed, RTI then
+            # stopped it dead at the corner, and the move after the dry run started from that speed).
+            # A successor that joins a blend chain (zone / tolerance / ruckig_corner) is planned from REST in the
+            # blend buffer, so nothing carries a corner speed into it either (review, blend finding 1, 2026-11-21:
+            # this move ended at speed and the arm stopped dead at the corner).
+            if (nxt is not None and self._cmd_name(nxt) == "move_joints" and not bool(self._cmd_options(nxt).dry_run)
+                    and not self._is_blend_eligible(nxt)):
                 nxt_args = self._cmd_args(nxt)
-                nxt_profile = normalize_profile_name(self._cmd_options(nxt).profile or "trapezoid")
+                nxt_profile = normalize_profile_name(self._cmd_options(nxt).profile or DEFAULT_PROFILE)
                 if nxt_profile == profile and len(nxt_args) >= self.joint_num:
                     nxt_target = np.deg2rad(np.asarray(nxt_args[:self.joint_num], dtype=np.float64))
-                    dist_b = nxt_target - target
-                    v_corner = compute_corner_speed(
-                        dist, dist_b, self._max_vel, self._max_accel, self._dt,
-                        blend_pct / 100.0, speed_scale=speed_scale,
-                        profile=time_parameterizer.profile)
-                    if v_corner > 1e-9:
-                        end_vel = v_corner * dist / np.linalg.norm(dist)
+                    if self._successor_target_problem(nxt_target, target, self._cmd_id(nxt)) is None:
+                        dist_b = nxt_target - target
+                        v_corner = compute_corner_speed(
+                            dist, dist_b, self._max_vel, self._max_accel, self._dt,
+                            blend_pct / 100.0, speed_scale=speed_scale,
+                            profile=time_parameterizer.profile)
+                        if v_corner > 1e-9:
+                            problem = self._successor_plan_problem(nxt, target, v_corner)
+                            if problem is not None:
+                                logger.info(f"the next move (id={self._cmd_id(nxt)}) cannot be planned from the "
+                                            f"corner speed ({problem}): this move ends at rest")
+                                v_corner = 0.0
+                            else:
+                                end_vel = v_corner * dist / np.linalg.norm(dist)
 
-        # `accel` scales the acceleration limit; `duration` then rescales the whole move to
-        # land on exactly `t`. Both were accepted and SILENTLY IGNORED before today.
+        sample, end_kept = self._time_joint_path(path, time_parameterizer, options, speed_scale, start_vel, end_vel,
+                                                 cid)
+        if not end_kept:
+            v_corner = 0.0
+        if start_vel is not None and sample.num_points > 2:
+            # Entered at the corner speed: row 0 IS the move before's last row (the corner, at that speed). Sent twice,
+            # the arm stood one tick still at the corner while every velocity said it moves (review M8 / F6,
+            # 2026-11-22). RTI plays this move from its second row on.
+            sample = ExecTrajectorySample(positions=sample.positions[1:], velocities=sample.velocities[1:],
+                                          torque_ff=sample.torque_ff[1:])
+        return sample, v_corner
+
+    def _time_joint_path(self, path, time_parameterizer, options, speed_scale, start_vel, end_vel, cid):
+        """A move_joints path timed and sampled, with the acceleration backstop: (sample, end_kept).
+
+        `accel` scales the acceleration limit; `duration` then rescales the whole move to land on exactly `t`. When the
+        closed-form solve refuses the boundary speeds (compute_corner_speed said "safe", the trapezoid disagreed —
+        rare), the move is planned to END AT REST (end_kept False) — never without its START speed (review, blend
+        finding 2, 2026-11-21: the old fallback dropped both, and a move the one before had already committed a corner
+        speed into started from rest: a velocity step to 0 in one tick). A start speed that cannot be met raises
+        PLAN_FAIL (the trial plan of the move before keeps that from happening; _brake_committed_corner handles what is
+        left). The duration's probe is inside the same handling (it was outside, and its ValueError escaped)."""
         max_accel = self._max_accel * self._accel_scale_for(options)
-        if options.duration is not None:
-            probe = time_parameterizer.parameterize(
-                path, self._max_vel, max_accel, self._dt, speed_scale=speed_scale,
-                start_vel=start_vel, end_vel=end_vel)
-            speed_scale = self._scale_for_duration(
-                options, probe.num_points * self._dt, speed_scale)
 
+        def solve(sv, ev):
+            scale = speed_scale
+            if options.duration is not None:
+                probe = time_parameterizer.parameterize(path, self._max_vel, max_accel, self._dt, speed_scale=scale,
+                                                        start_vel=sv, end_vel=ev)
+                scale = self._scale_for_duration(options, probe.num_points * self._dt, scale)
+            return time_parameterizer.parameterize(path, self._max_vel, max_accel, self._dt, speed_scale=scale,
+                                                   start_vel=sv, end_vel=ev)
+
+        end_kept = end_vel is not None
         try:
-            timed = time_parameterizer.parameterize(
-                path, self._max_vel, max_accel, self._dt,
-                speed_scale=speed_scale, start_vel=start_vel, end_vel=end_vel)
+            try:
+                timed = solve(start_vel, end_vel)
+            except (TOPPRAUnavailable, TOPPRAInfeasible):
+                raise
+            except ValueError as e:
+                if end_vel is None:
+                    raise
+                logger.warning(f"blend into the next move infeasible for id={cid} ({e}): this move ends at rest")
+                timed, end_kept = solve(start_vel, None), False
         except TOPPRAUnavailable as e:
             raise PlannerError("TOPPRA_UNAVAILABLE", str(e)) from e
         except TOPPRAInfeasible as e:
-            # Real TOPPRA failure, not a blend-boundary-velocity issue — must be
-            # caught before the generic `except ValueError` below (TOPPRAInfeasible
-            # is a ValueError subclass), otherwise it would be misread as "blend
-            # infeasible" and silently retried without blend instead of surfacing
-            # the actual TOPPRA error.
+            # Real TOPPRA failure, not a blend-boundary-velocity issue — caught before the generic ValueError
+            # (TOPPRAInfeasible is a ValueError subclass), so it surfaces as itself.
             raise PlannerError("TOPPRA_INFEASIBLE", str(e)) from e
         except ValueError as e:
-            # compute_corner_speed said "safe" but the closed-form trapezoid solve
-            # disagreed (should be rare — see trajectory_profiles.py's derivation
-            # notes) — fall back to planning this move with no boundary velocity at
-            # all rather than propagate a broken profile. Safe but suboptimal, same
-            # philosophy as SEND_TIMEOUT/GRIPPER_TIMEOUT elsewhere in this file.
-            logger.warning(f"[Planner] blend infeasible for id={cid}, "
-                           f"planning normally instead: {e}")
-            timed = time_parameterizer.parameterize(
-                path, self._max_vel, max_accel, self._dt,
-                speed_scale=speed_scale)
-            v_corner = 0.0
+            if start_vel is not None:
+                raise PlannerError("PLAN_FAIL", f"move_joints id={cid} cannot start at the corner speed the move "
+                                                f"before ends at ({e})") from e
+            raise
 
         sample = self._assert_commanded_accel(
             self._sampler.sample(timed), self._joint_accel_limit(options),
             "move_joints")
-        return sample, v_corner
+        return sample, end_kept
+
+    def _successor_plan_problem(self, nxt, start, v_corner):
+        """The next move_joints planned in FULL before this move commits a corner speed into it (review, blend finding
+        2, 2026-11-21, the user: "trial-plan next move"): its path from this move's target, its own options, starting
+        at that corner speed along its line, ending at rest — and checked the way its own turn will check it (joint
+        limits, zones, self-collision along its samples, the acceleration backstop, its duration / jerk / profile).
+        The target-only check before (M3) let a successor fail on its path after the corner speed was committed: a dead
+        stop from speed. Returns why not (a code), or None. Nothing is sent, nothing of the planner's state changes;
+        zone warnings are not logged (its own turn logs them)."""
+        cid = self._cmd_id(nxt)
+        options = self._cmd_options(nxt)
+        try:
+            profile = normalize_profile_name(options.profile or DEFAULT_PROFILE)
+            tp = make_time_parameterizer(profile, options.ramp_fraction, self._jerk_scale_for(options),
+                                         max_jerk=self._max_jerk)
+            path = self._path_builder.joint_line_from_degrees(start, self._cmd_args(nxt))
+            norm = float(np.linalg.norm(path.delta))
+            start_vel = v_corner * path.delta / norm if norm > 1e-9 else None
+            sample, _ = self._time_joint_path(path, tp, options, self._speed_scale_for(options), start_vel, None, cid)
+            where = f"move_joints id={cid} (the next move, planned ahead)"
+            self._check_joint_limits(sample.positions, start, where)
+            self._check_zones(sample.positions, start, where, warn=False)
+            self._check_self_collision(sample.positions, where)
+        except PlannerError as e:
+            return e.code
+        except (ValueError, RuntimeError) as e:          # a profile's own refusal; ruckig raises RuntimeError
+            return type(e).__name__
+        return None
+
+    def _brake_committed_corner(self, cmd):
+        """A move_joints failed after the move before committed a corner speed into it (review, blend finding 2's
+        leftover, 2026-11-21: the trial plan passed, something changed since — new zones, a setting). RTI plays the move
+        before to its end at that speed and then has nothing: a dead stop in one tick. Instead it brakes to rest along
+        THIS move's own line, at the line's acceleration limit (constant deceleration, never past its target), sent
+        with a checkpoint nobody waits for; the move then reports its failure as usual. Nothing when no corner speed is
+        committed (the usual case) or the arm left EXEC since (the start point resyncs). Never raises."""
+        if self._cmd_name(cmd) != "move_joints" or self._last_exit_speed is None:
+            return
+        cid = self._cmd_id(cmd)
+        try:
+            start = np.asarray(self._start_point(), dtype=np.float64)
+            v = self._last_exit_speed                    # None again when the arm left EXEC (_start_point resynced)
+            if v is None:
+                return
+            delta = np.asarray(self._path_builder.joint_line_from_degrees(start, self._cmd_args(cmd)).delta,
+                               dtype=np.float64)
+            length = float(np.linalg.norm(delta))
+            if length <= 1e-9:
+                logger.error(f"move_joints id={cid} failed after a corner speed into it and has no line to brake along")
+                return
+            u = delta / length
+            moving = np.abs(u) > 1e-12
+            decel = float(np.min(np.asarray(self._max_accel, dtype=np.float64)[moving] / np.abs(u[moving])))
+            t_stop = v / decel
+            t = np.minimum(np.arange(int(np.ceil(t_stop / self._dt)) + 2) * self._dt, t_stop)
+            s = np.minimum(v * t - 0.5 * decel * t ** 2, length)
+            pos = start[None, :] + s[:, None] * u[None, :]
+            vel = np.maximum(v - decel * t, 0.0)[:, None] * u[None, :]
+            vel[-1] = 0.0
+            sent = self._send_chunks(pos, vel, f"{cid}:brake")
+            with self.abort_gate:
+                if sent and self._cmd_epoch == self._epoch:
+                    self._last_endpoint = pos[-1].copy()
+                self._last_exit_speed = None
+            logger.warning(f"move_joints id={cid} failed after the move before committed a corner speed into it: "
+                           f"braked to rest along its line ({float(s[-1]):.4f} rad in {t_stop:.3f} s)")
+        except Exception as e:                           # noqa: BLE001 — the failure is reported by the caller
+            logger.error(f"move_joints id={cid}: could not brake from the corner speed: {e}")
 
     def _pose_from_args(self, args):
         return pose_from_xyz_rpy(args, label="Cartesian pose")
@@ -2399,7 +3045,7 @@ class TrajectoryPlanner(Thread):
             if DEFAULT_IK_CONFIG.is_singularity_warning(condition, sigma_min):
                 diagnostic["singularity_warning"] = True
                 logger.warning(
-                    f"[Planner] IK target near singularity: condition={condition:.1f}, "
+                    f"IK target near singularity: condition={condition:.1f}, "
                     f"sigma_min={sigma_min:.3e}")
         except Exception as exc:
             diagnostic["singularity_warning"] = str(exc)
@@ -2413,14 +3059,41 @@ class TrajectoryPlanner(Thread):
         rotation_error = float(np.arccos(np.clip(c, -1.0, 1.0)))
         return translation_error, rotation_error
 
+    def _reach_hint(self, target_pose, start):
+        """The sentence a refused move_pose ends with (review M6, 2026-11-22, the user: refuse with a hint, no automatic
+        reconfiguration): is_reachable()'s global search (motion/reachability.py) on the planner's own model, in the
+        planner's thread (one model per thread). Names the joints that reach the pose when another arm configuration
+        does, or says that none does; "" when the search itself cannot run."""
+        if self._joint_lo is None:
+            return ""
+        try:
+            if getattr(self, "_reach_starts", None) is None:
+                self._reach_starts = make_starts(self._joint_lo, self._joint_hi)
+            q = find_reachable(self._robot, np.asarray(target_pose.A, dtype=np.float64), start, self._joint_lo,
+                               self._joint_hi, self._reach_starts)
+        except Exception:  # noqa: BLE001 — a hint must never hide the refusal it explains
+            logger.debug("move_pose: the reachability search for the hint failed", exc_info=True)
+            return ""
+        if q is None:
+            return " — no arm configuration reaches this pose inside the joint limits (is_reachable() says no)"
+        return (f" — the pose is reachable in another arm configuration, joints "
+                f"{np.round(np.rad2deg(q), 1).tolist()} deg (what is_reachable() answers): move_joints() there first, "
+                f"then move_pose()")
+
     def _solve_endpoint_pose(self, start, args, cid, options):
         if self._robot is None:
             raise NotImplementedError("move_pose needs a robot model for IK")
-
-        solver = normalize_ik_solver_name(options.ik_solver or "pinocchio")
-
         target_pose = self._pose_from_args(args)
         start = np.asarray(start, dtype=np.float64)[:self.joint_num]
+        try:
+            return self._solve_endpoint_pose_from(start, target_pose, args, cid, options)
+        except PlannerError as e:
+            if e.code not in ("IK_TARGET_UNREACHABLE", "IK_PARTIAL_PATH", "IK_MARGIN_VIOLATION", "IK_POSE_ERROR"):
+                raise
+            raise PlannerError(e.code, e.message + self._reach_hint(target_pose, start)) from None
+
+    def _solve_endpoint_pose_from(self, start, target_pose, args, cid, options):
+        solver = normalize_ik_solver_name(options.ik_solver or "pinocchio")
         # Solve through the SAME machinery as every path/blend IK — SeededIKPathSolver
         # with DEFAULT_IK_CONFIG — so move_pose shares one config AND gets the DLS
         # fallback (a bare ik_LM call misses many reachable targets; see solve_pose).
@@ -2482,16 +3155,18 @@ class TrajectoryPlanner(Thread):
                 command=f"move_pose({', '.join(map(str, args))})" if args else "move_pose",
                 message=(f"condition={self._last_diagnostic.get('jacobian_condition'):.1f}, "
                          f"sigma_min={self._last_diagnostic.get('jacobian_sigma_min'):.3e}"))
-        logger.info(f"[Planner] move_pose id={cid} IK via {solver} -> "
+        logger.info(f"move_pose id={cid} IK via {solver} -> "
                     f"{np.round(np.rad2deg(q), 2).tolist()} deg")
         return q
 
     def _plan_move_pose(self, start, args, cid, options):
+        # A dry run is planned in full and stops at _plan_and_send's dry-run gate, after the joint-limit, zone and
+        # self-collision checks (2026-10-23 review: it returned here, after the IK, so it skipped them).
         target = self._solve_endpoint_pose(start, args, cid, options)
-        if bool(options.dry_run):
-            return None
         path = self._path_builder.joint_line_from_radians(start, target)
-        return self._sample_joint_path(path, cid, options)
+        # The read-only acceleration backstop every other move has (2026-10-23 review: move_pose had none).
+        return self._assert_commanded_accel(
+            self._sample_joint_path(path, cid, options), self._joint_accel_limit(options), "move_pose")
 
     def _move_linear_sample_count(self, options):
         if options.samples is None:
@@ -2502,12 +3177,12 @@ class TrajectoryPlanner(Thread):
         delta_or_target = self._pose_from_args(args)
         if ctype == "move_linear":
             return delta_or_target, "absolute"
-        if ctype == "move_linear_rel_wrf":
+        if ctype == "move_linear_rel_world":
             target = np.asarray(start_pose.A, dtype=np.float64).copy()
             target[:3, :3] = delta_or_target.A[:3, :3] @ start_pose.A[:3, :3]
             target[:3, 3] = start_pose.t + delta_or_target.t
             return SE3(target, check=False), "wrf"
-        if ctype == "move_linear_rel_trf":
+        if ctype == "move_linear_rel_tool":
             return start_pose * delta_or_target, "trf"
         raise ValueError(f"unknown Cartesian linear command '{ctype}'")
 
@@ -2565,7 +3240,7 @@ class TrajectoryPlanner(Thread):
                 f"{result.failure_message} at sample {result.first_failure_index}")
 
         logger.info(
-            f"[Planner] {ctype} id={cid} solved {cart_path.num_samples} "
+            f"{ctype} id={cid} solved {cart_path.num_samples} "
             f"IK samples via {solver_name} (dry_run={bool(dry_run)})")
         return result
 
@@ -2623,6 +3298,7 @@ class TrajectoryPlanner(Thread):
     # (the TOPPRA bug was 860%). Do NOT tighten this toward 1.0 — you will start rejecting
     # legitimate TOPPRA moves. Do NOT loosen it past ~1.3 without re-measuring.
     ACCEL_BACKSTOP_TOLERANCE = 1.15
+    VEL_BACKSTOP_TOLERANCE = 1.05      # the speed backstop (review M7): every lane plans at or under the limit
 
     # WHICH LIMIT THIS GUARDS — read before "improving" it.
     #
@@ -2665,23 +3341,37 @@ class TrajectoryPlanner(Thread):
 
     def _assert_commanded_accel(self, sample, accel_limit, where):
         """Refuse to SEND a trajectory whose commanded acceleration exceeds what it was
-        planned against. Read-only: returns `sample` untouched, or raises."""
+        planned against. Read-only: returns `sample` untouched, or raises.
+
+        Then the commanded SPEED against the joints' speed limits (review M7, 2026-11-22: no lane had a speed backstop;
+        the Cartesian retimer's stretch loop gives up after 8 rounds without failing). An acceleration fault is reported
+        as ACCEL_LIMIT_VIOLATION as before, even when it also overshoots the speed."""
         vel = np.asarray(sample.velocities, dtype=np.float64)
-        if vel.shape[0] < 3:
-            return sample
-        acc = np.diff(vel, axis=0) / self._dt
-        lim = np.asarray(accel_limit, dtype=np.float64) * self.ACCEL_BACKSTOP_TOLERANCE
-        ratio = np.abs(acc) / np.maximum(lim[None, :], 1e-12)
-        worst = float(ratio.max())
-        if worst > 1.0:
-            j = int(np.unravel_index(int(np.argmax(ratio)), ratio.shape)[1])
-            peak = float(np.abs(acc[:, j]).max())
-            raise PlannerError(
-                "ACCEL_LIMIT_VIOLATION",
-                f"{where}: commanded acceleration exceeds the limit it was planned against — "
-                f"J{j} peaks at {peak:.3f} rad/s^2 against a {float(accel_limit[j]):.3f} rad/s^2 "
-                f"limit ({peak / max(float(accel_limit[j]), 1e-12):.2f}x, backstop trips above "
-                f"{self.ACCEL_BACKSTOP_TOLERANCE:.2f}x). Nothing was sent.")
+        if vel.shape[0] >= 3:
+            acc = np.diff(vel, axis=0) / self._dt
+            lim = np.asarray(accel_limit, dtype=np.float64) * self.ACCEL_BACKSTOP_TOLERANCE
+            ratio = np.abs(acc) / np.maximum(lim[None, :], 1e-12)
+            worst = float(ratio.max())
+            if worst > 1.0:
+                j = int(np.unravel_index(int(np.argmax(ratio)), ratio.shape)[1])
+                peak = float(np.abs(acc[:, j]).max())
+                raise PlannerError(
+                    "ACCEL_LIMIT_VIOLATION",
+                    f"{where}: commanded acceleration exceeds the limit it was planned against — "
+                    f"J{j + 1} peaks at {peak:.3f} rad/s^2 against a {float(accel_limit[j]):.3f} rad/s^2 "   # J1 = 1
+                    f"limit ({peak / max(float(accel_limit[j]), 1e-12):.2f}x, backstop trips above "
+                    f"{self.ACCEL_BACKSTOP_TOLERANCE:.2f}x). Nothing was sent.")
+        if vel.size and self._max_vel is not None:
+            vlim = np.asarray(self._max_vel, dtype=np.float64) * self.VEL_BACKSTOP_TOLERANCE
+            vratio = np.abs(vel) / np.maximum(vlim[None, :], 1e-12)
+            if float(vratio.max()) > 1.0:
+                j = int(np.unravel_index(int(np.argmax(vratio)), vratio.shape)[1])
+                peak = float(np.abs(vel[:, j]).max())
+                raise PlannerError(
+                    "VELOCITY_LIMIT_VIOLATION",
+                    f"{where}: commanded speed exceeds the joint's speed limit — J{j + 1} peaks at {peak:.3f} rad/s "
+                    f"against {float(self._max_vel[j]):.3f} rad/s ({peak / max(float(self._max_vel[j]), 1e-12):.2f}x, "
+                    f"backstop trips above {self.VEL_BACKSTOP_TOLERANCE:.2f}x). Nothing was sent.")
         return sample
 
     def _utilization_metrics(self, vel, acc=None):
@@ -2758,7 +3448,7 @@ class TrajectoryPlanner(Thread):
         try:
             result = solver.solve(dense, pos_spline[0])
         except Exception as exc:
-            logger.warning(f"[Planner] per-sample IK failed ({exc}); keeping the splined path")
+            logger.warning(f"per-sample IK failed ({exc}); keeping the splined path")
             return None
         pos = np.asarray(result.positions, dtype=np.float64)
         if pos.shape != pos_spline.shape:
@@ -2784,7 +3474,7 @@ class TrajectoryPlanner(Thread):
         self._last_diagnostic["ik_per_sample"] = int(n)
         return pos, vel
 
-    def _assert_cartesian_path_fidelity(self, sampled, cart_path):
+    def _assert_cartesian_path_fidelity(self, sampled, cart_path, refuse=True):
         """Every commanded sample must lie ON the programmed Cartesian path.
 
         WHY. We do not interpolate blindly: with `cart_path` in hand, _ik_every_sample solves
@@ -2804,6 +3494,9 @@ class TrajectoryPlanner(Thread):
             interpolation legitimately bows off the CHORDS between sparse waypoints (1.3mm).
         There is no ground truth to check against unless the caller hands us the actual
         Cartesian path. So when `cart_path` is None we do not guess — we skip.
+
+        refuse=False (a blended Cartesian chain, finding 4): the deviation is recorded and a stray past the
+        tolerance is logged as a warning, not raised.
         """
         if cart_path is None or sampled.shape[0] < 3:
             return
@@ -2817,14 +3510,23 @@ class TrajectoryPlanner(Thread):
         seg = ref[1:] - a
         seg_len2 = np.einsum("ij,ij->i", seg, seg)
         seg_len2 = np.where(seg_len2 > 1e-18, seg_len2, 1.0)
-        rel = xyz[:, None, :] - a[None, :, :]
-        t = np.clip(np.einsum("ijk,jk->ij", rel, seg) / seg_len2[None, :], 0.0, 1.0)
-        closest = a[None, :, :] + t[:, :, None] * seg[None, :, :]
-        dev = np.linalg.norm(xyz[:, None, :] - closest, axis=2).min(axis=1)
-        worst = float(dev.max())
+        # Every sample against every segment, in blocks of samples (review M8 / F11, 2026-11-22: at once, a 10-turn
+        # circle made samples x segments x 3 arrays of ~1.1 GB, three or four alive). The same numbers, bounded memory.
+        block = max(1, self.FIDELITY_BLOCK_PAIRS // max(1, seg.shape[0]))
+        worst = 0.0
+        for i in range(0, xyz.shape[0], block):
+            part = xyz[i:i + block]
+            rel = part[:, None, :] - a[None, :, :]
+            t = np.clip(np.einsum("ijk,jk->ij", rel, seg) / seg_len2[None, :], 0.0, 1.0)
+            closest = a[None, :, :] + t[:, :, None] * seg[None, :, :]
+            dev = np.linalg.norm(part[:, None, :] - closest, axis=2).min(axis=1)
+            worst = max(worst, float(dev.max()))
         tol = float(DEFAULT_IK_CONFIG.pose_translation_tolerance_m)
         self._last_diagnostic["cartesian_path_deviation_m"] = worst
-        if worst > tol:
+        if worst > tol and not refuse:
+            logger.warning(f"blended Cartesian chain: the commanded tool path strays {worst * 1000:.3f}mm from the "
+                           f"programmed one (tolerance {tol * 1000:.3f}mm) — the spline through a tight corner")
+        elif worst > tol:
             raise PlannerError(
                 "CARTESIAN_PATH_DEVIATION",
                 f"the commanded tool path strays {worst * 1000:.3f}mm from the programmed "
@@ -2885,8 +3587,13 @@ class TrajectoryPlanner(Thread):
         sdot_max = float(np.min(vlim / worst))
         sddot_max = float(np.min(alim / worst))
 
+        # The path's jerk limit, mapped from the joints' as sdot / sddot are (review M7, 2026-11-22): the six joint
+        # limits went into this one-axis problem as they were, and the solver used the first — J1's 28.8 rad/s^3 where
+        # J2 allows 9.0. make_time_parameterizer still scales it by the move's `jerk`.
+        path_jerk = (None if self._max_jerk is None
+                     else np.array([float(np.min(np.asarray(self._max_jerk, dtype=np.float64) / worst))]))
         parameterizer = make_time_parameterizer(profile, options.ramp_fraction,
-                                                options.jerk, max_jerk=self._max_jerk)
+                                                self._jerk_scale_for(options), max_jerk=path_jerk)
         if options.duration is not None:
             probe = parameterizer.parameterize(
                 JointPath(start=np.zeros(1), target=np.array([total])),
@@ -2900,8 +3607,11 @@ class TrajectoryPlanner(Thread):
             sdot_max *= d_scale
             sddot_max *= d_scale * d_scale
             if isinstance(parameterizer, RuckigTimeParameterizer):
+                # The jerk limit scales with d_scale^3 (it was dropped here: a timed move fell back to accel x 3)
                 parameterizer = RuckigTimeParameterizer(
-                    jerk_factor=parameterizer.jerk_factor * d_scale)
+                    jerk_factor=parameterizer.jerk_factor * d_scale,
+                    max_jerk=(None if parameterizer.max_jerk is None
+                              else parameterizer.max_jerk * d_scale ** 3))
         stretch = 1.0
         pos = vel = acc = None
         for _ in range(8):
@@ -2927,7 +3637,8 @@ class TrajectoryPlanner(Thread):
         pos[-1] = waypoints[-1]
         vel[-1] = 0.0
 
-        if cart_path is not None and bool(getattr(options, "dry_run", False)) is False:
+        # A dry run refines too: it must check the trajectory the real run would send (2026-10-23 review).
+        if cart_path is not None:
             refined = self._ik_every_sample(cart_path, s_t, total, pos, vel)
             if refined is not None:
                 pos, vel = refined
@@ -2982,7 +3693,7 @@ class TrajectoryPlanner(Thread):
             pos = np.repeat(waypoints[:1], 2, axis=0)
             return self._sampler.sample(TimedJointPath(pos, np.zeros_like(pos), 2))
 
-        profile = normalize_profile_name(options.profile or "trapezoid")
+        profile = normalize_profile_name(options.profile or DEFAULT_PROFILE)
         speed_scale = self._cartesian_speed_scale_for(options)
 
         if profile == "toppra":
@@ -2991,20 +3702,26 @@ class TrajectoryPlanner(Thread):
             # `accel` and `duration` were ignored on THIS branch even after they were wired
             # into the scalar one — the branch returns early, so it needs them explicitly.
             max_accel = self._max_accel * self._accel_scale_for(options)
-            if options.duration is not None:
-                probe = self._toppra_path_parameterizer.parameterize_path(
+            # The same codes as the joint moves for the same failures (2026-10-23 review: they escaped as PLAN_FAIL).
+            try:
+                if options.duration is not None:
+                    probe = self._toppra_path_parameterizer.parameterize_path(
+                        waypoints, self._max_vel, max_accel, self._dt, speed_scale=speed_scale)
+                    speed_scale = self._scale_for_duration(
+                        options, probe.num_points * self._dt, speed_scale)
+                timed = self._toppra_path_parameterizer.parameterize_path(
                     waypoints, self._max_vel, max_accel, self._dt, speed_scale=speed_scale)
-                speed_scale = self._scale_for_duration(
-                    options, probe.num_points * self._dt, speed_scale)
-            timed = self._toppra_path_parameterizer.parameterize_path(
-                waypoints, self._max_vel, max_accel, self._dt, speed_scale=speed_scale)
+            except TOPPRAUnavailable as e:
+                raise PlannerError("TOPPRA_UNAVAILABLE", str(e)) from e
+            except TOPPRAInfeasible as e:
+                raise PlannerError("TOPPRA_INFEASIBLE", str(e)) from e
             pos, vel = timed.positions, timed.velocities
 
             # Refine to per-sample IK, same as the scalar lanes. TOPPRA hands back q(t)
             # directly rather than an s(t) schedule, so recover the schedule from the output
             # itself: FK each sample, measure how far along the TOOL path it is, and re-solve
             # at the exact pose that arc length corresponds to.
-            if cart_path is not None and not bool(getattr(options, "dry_run", False)):
+            if cart_path is not None:          # a dry run refines too (2026-10-23 review)
                 s_of_t = self._cartesian_arclength(pos)
                 refined = self._ik_every_sample(cart_path, s_of_t, float(s_of_t[-1]), pos, vel)
                 if refined is not None:
@@ -3042,54 +3759,10 @@ class TrajectoryPlanner(Thread):
         return self._retime_cartesian_on_arclength(waypoints, options, profile, speed_scale,
                                                    cart_s=cart_s, cart_path=cart_path)
 
-    def _dead_old_cartesian_retimer(self, waypoints, options, speed_scale):
-        """UNUSED — kept only so the diff is legible. Delete on the next pass."""
-        vel_limit = np.maximum(self._max_vel * speed_scale, 1e-6)
-        dq = np.diff(waypoints, axis=0)
-        base_seg_dt = np.max(np.abs(dq) / vel_limit[None, :], axis=1)
-        base_seg_dt = np.maximum(base_seg_dt, 2.0 * self._dt)
-
-        stretch = 1.0
-        pos = vel = acc = None
-        ts = None
-        for _ in range(8):
-            times = np.concatenate(([0.0], np.cumsum(base_seg_dt * stretch)))
-            duration = float(times[-1])
-            n = max(2, int(round(duration / self._dt)) + 1)
-            ts = np.linspace(0.0, duration, n)
-            spline = CubicSpline(
-                times, waypoints, axis=0,
-                bc_type=((1, np.zeros(self.joint_num)), (1, np.zeros(self.joint_num))))
-            pos = np.asarray(spline(ts), dtype=np.float64)
-            vel = np.asarray(spline(ts, 1), dtype=np.float64)
-            acc = np.asarray(spline(ts, 2), dtype=np.float64)
-
-            vel_ratio = float(np.max(np.abs(vel) / (self._max_vel[None, :] + 1e-12)))
-            acc_ratio = float(np.max(np.abs(acc) / (self._max_accel[None, :] + 1e-12)))
-            ratio = max(vel_ratio, np.sqrt(acc_ratio))
-            if ratio <= 1.0:
-                break
-            stretch *= ratio * 1.10
-
-        if pos is None or vel is None or not np.all(np.isfinite(pos)) or not np.all(np.isfinite(vel)):
-            raise PlannerError("IK_PARTIAL_PATH", "retimed Cartesian trajectory is not finite")
-
-        self._assert_sampled_joint_limits(pos)
-        self._last_diagnostic.update({
-            "cartesian_speed_scale": float(speed_scale),
-            "trajectory_points": int(pos.shape[0]),
-            "trajectory_duration_s": float(ts[-1]) if ts is not None else 0.0,
-            "retime_stretch": float(stretch),
-            **self._utilization_metrics(vel, acc),
-        })
-        return self._sampler.sample(TimedJointPath(pos, vel, pos.shape[0]))
-
     def _plan_move_linear(self, ctype, start, args, cid, options):
-        dry_run = bool(options.dry_run)
-        result = self._solve_move_linear_path(ctype, start, args, cid, options, dry_run=dry_run)
-        if dry_run:
-            logger.info(f"[Planner] {ctype} dry-run id={cid}; no trajectory sent")
-            return None
+        # A dry run is planned in full (timing too) and stops at _plan_and_send's dry-run gate, after the joint-limit,
+        # zone and self-collision checks (2026-10-23 review: it returned here, after the IK, so it skipped them).
+        result = self._solve_move_linear_path(ctype, start, args, cid, options, dry_run=bool(options.dry_run))
         # The profile must be timed against CARTESIAN distance, not joint distance — see
         # _cartesian_arclength.
         cart_s = self._cartesian_arclength(result.positions)
@@ -3105,8 +3778,10 @@ class TrajectoryPlanner(Thread):
         """Return the base curve command and its argument frame."""
         if "_rel_" not in ctype:
             return ctype, "absolute"
-        base, frame = ctype.rsplit("_rel_", 1)
-        if frame not in ("wrf", "trf"):
+        base, suffix = ctype.rsplit("_rel_", 1)
+        # The commands end in _rel_world / _rel_tool (2026-10-23); "wrf" / "trf" stay the planner's own frame tokens.
+        frame = {"world": "wrf", "tool": "trf"}.get(suffix)
+        if frame is None:
             raise PlannerError("BAD_ARGUMENTS", f"unknown curve frame in '{ctype}'")
         return base, frame
 
@@ -3229,7 +3904,7 @@ class TrajectoryPlanner(Thread):
                 result.failure_code or "IK_PARTIAL_PATH",
                 f"{result.failure_message} at sample {result.first_failure_index}")
         logger.info(
-            f"[Planner] {ctype} id={cid} solved {cart_path.num_samples} IK samples via "
+            f"{ctype} id={cid} solved {cart_path.num_samples} IK samples via "
             f"{solver_name} (dry_run={bool(dry_run)})")
         return result
 
@@ -3266,17 +3941,14 @@ class TrajectoryPlanner(Thread):
             })
             if scale < 1.0:
                 logger.warning(
-                    "[Planner] curve timing slowed to %.0f%% after curvature acceleration check",
+                    "curve timing slowed to %.0f%% after curvature acceleration check",
                     scale * 100.0)
             return sample
         raise last_error
 
     def _plan_move_curve(self, ctype, start, args, cid, options):
-        dry_run = bool(options.dry_run)
-        result = self._solve_curve_path(ctype, start, args, cid, options, dry_run=dry_run)
-        if dry_run:
-            logger.info(f"[Planner] {ctype} dry-run id={cid}; no trajectory sent")
-            return None
+        # A dry run is planned in full, as for move_linear (2026-10-23 review).
+        result = self._solve_curve_path(ctype, start, args, cid, options, dry_run=bool(options.dry_run))
         return self._retime_curve_path(result, options)
 
     def _cartesian_arclength(self, waypoints):
@@ -3310,17 +3982,30 @@ class TrajectoryPlanner(Thread):
             self._status_sock.send_json(
                 {"checkpoint_id": cid or "", "status": "complete"}, flags=zmq.NOBLOCK)
         except zmq.Again:
-            logger.error(f"[Planner] could not report completion for {cid}")
+            logger.error(f"could not report completion for {cid}")
 
     def _plan_and_send(self, cmd):
         ctype = self._cmd_name(cmd)
         cid = self._cmd_id(cmd)
         args = self._cmd_args(cmd)
         options = self._cmd_options(cmd)
+        if options.duration is not None and not (np.isfinite(float(options.duration))
+                                                 and float(options.duration) > 0.0):
+            # One rule for every move (review M8, 2026-11-22): infinity was accepted and ran 1000x slower (a 2 s move,
+            # ~500 000 rows), NaN failed later under another code.
+            raise PlannerError("INVALID_DURATION",
+                               f"duration must be a finite number of seconds above 0 (got {options.duration})")
 
-        if ctype in ("gripper_open", "gripper_close", "move_gripper"):
+        if ctype in ("open_gripper", "close_gripper", "move_gripper"):
             self._last_exit_speed = None   # gripper breaks any in-flight blend chain
-            self._send_gripper(ctype, args, cid)
+            values = self._gripper_values(ctype, args)
+            if bool(options.dry_run):
+                # A dry run sends nothing, as for every move (2026-10-24: a "dry" gripper command moved the jaws —
+                # this branch sent them before any setting was read). The values are checked all the same.
+                logger.info(f"{ctype} dry-run id={cid}; nothing sent")
+                self._report_complete(cid)
+                return
+            self._send_gripper(ctype, values, cid)
             return
 
         start = self._start_point()
@@ -3338,12 +4023,20 @@ class TrajectoryPlanner(Thread):
 
         elif ctype == "delay":
             secs = float(options.duration) if options.duration is not None else (float(args[0]) if args else 0.0)
+            # The moves' rule for a time (2026-10-23 review: 0 or less, or NaN, became a silent ~8 ms hold; infinity
+            # failed as PLAN_FAIL).
+            if not (np.isfinite(secs) and secs > 0.0):
+                raise PlannerError("INVALID_DURATION", f"a pause needs a time above 0 seconds (got {secs})")
+            if secs > self.MAX_DELAY_S:
+                raise PlannerError("INVALID_DURATION",
+                                   f"a pause of {secs:g} s is longer than {self.MAX_DELAY_S:g} s, the most one delay() "
+                                   f"holds: call delay() again, or wait in your program")
             n = max(2, int(round(secs / self._dt)))
             pos = np.repeat(start[None, :], n, axis=0)
             vel = np.zeros((n, self.joint_num))
             sample = self._sampler.sample(TimedJointPath(pos, vel, n))
 
-        elif ctype in ("move_linear", "move_linear_rel_wrf", "move_linear_rel_trf"):
+        elif ctype in ("move_linear", "move_linear_rel_world", "move_linear_rel_tool"):
             self._last_exit_speed = None
             sample = self._plan_move_linear(ctype, start, args, cid, options)
             if sample is None:
@@ -3351,9 +4044,9 @@ class TrajectoryPlanner(Thread):
                 return
 
         elif ctype in (
-                "move_arc", "move_arc_rel_wrf", "move_arc_rel_trf",
-                "move_circle", "move_circle_rel_wrf", "move_circle_rel_trf",
-                "move_spline", "move_spline_rel_wrf", "move_spline_rel_trf"):
+                "move_arc", "move_arc_rel_world", "move_arc_rel_tool",
+                "move_circle", "move_circle_rel_world", "move_circle_rel_tool",
+                "move_spline", "move_spline_rel_world", "move_spline_rel_tool"):
             self._last_exit_speed = None
             sample = self._plan_move_curve(ctype, start, args, cid, options)
             if sample is None:
@@ -3363,17 +4056,35 @@ class TrajectoryPlanner(Thread):
         else:
             raise ValueError(f"unknown motion command '{ctype}'")
 
+        # The last gate before RTI, for EVERY command type. move_joints was the one command
+        # that could drive a joint into its endstop: nothing checked it anywhere downstream
+        # (not ExecHandler, not dispatch, not the drive firmware).
+        self._check_joint_limits(sample.positions, start, f"{ctype} id={cid}")
+        self._check_zones(sample.positions, start, f"{ctype} id={cid}")
+        self._check_self_collision(sample.positions, f"{ctype} id={cid}")
+        if bool(options.dry_run):
+            # Every move's dry run ends here, planned in full and past every check above; nothing sent, the planner's
+            # endpoint untouched (2026-10-23: move_joints ignored dry_run and MOVED the arm; the review the same day
+            # found the Cartesian moves returning after their IK, before the checks). The arm is at rest: the move
+            # before a dry run is planned to end at rest (the lookahead above skips a dry-run successor), so the next
+            # real move starts from rest too.
+            logger.info(f"{ctype} dry-run id={cid}; no trajectory sent")
+            self._last_exit_speed = None
+            self._report_complete(cid)
+            return
         flags = BATCH_FLAG_BLEND_CONTINUES if v_corner > 1e-9 else 0
         sent = self._send_chunks(sample.positions, sample.velocities, cid, sample.torque_ff, flags=flags)
         if sent:
-            self._last_endpoint = sample.positions[-1].copy()
-            # Gated on sent, same as _last_endpoint above: a failed send means we
-            # don't actually know the arm's exit state, so don't let the next
-            # command inherit a blend assumption that might not hold. delay always
-            # ends at rest (v_corner=0 from the default above), which correctly
-            # breaks any in-flight blend chain once it takes effect.
-            self._last_exit_speed = v_corner if v_corner > 1e-9 else None
-            logger.info(f"[Planner] {ctype} id={cid} → {sample.num_points} waypoints "
+            with self.abort_gate:                # flush() resets these under the same lock (2026-11-18 review M1)
+                if self._cmd_epoch == self._epoch:
+                    self._last_endpoint = sample.positions[-1].copy()
+                    # Gated on sent, same as _last_endpoint above: a failed send means we
+                    # don't actually know the arm's exit state, so don't let the next
+                    # command inherit a blend assumption that might not hold. delay always
+                    # ends at rest (v_corner=0 from the default above), which correctly
+                    # breaks any in-flight blend chain once it takes effect.
+                    self._last_exit_speed = v_corner if v_corner > 1e-9 else None
+            logger.info(f"{ctype} id={cid} → {sample.num_points} waypoints "
                         f"({(sample.num_points - 1) * self._dt:.2f}s)")
         # else: _send_chunks already reported the error; leave _last_endpoint and
         # _last_exit_speed alone so the next command starts from the last state we
@@ -3392,7 +4103,9 @@ class TrajectoryPlanner(Thread):
 
         Returns True if all chunks sent, False if a send timed out partway (already
         reported via _report_error — whatever chunks DID send are still valid and
-        will play out on RTI; the client sees an error instead of a hung wait_idle).
+        will play out on RTI; the client sees an error instead of a hung wait_idle),
+        or if the program was stopped meanwhile (nothing reported: the Stop failed its
+        commands; the caller must write nothing back into the planner's state).
         """
         n = pos.shape[0]
         if torque_ff is None:
@@ -3417,6 +4130,18 @@ class TrajectoryPlanner(Thread):
         continuation (or the tail) we send next, rather than completing the command and
         settling. The command's checkpoint fires later, on whichever range does end it.
         """
+        problem = self._range_problem(pos, vel, torque_ff, range_start, range_end)
+        if problem is not None:
+            # 2026-11-18 review M4: every check before this one is a comparison, which a NaN passes; RTI's EXEC handler
+            # then raised on the sample inside its tick and RTI ended. An empty range sent nothing, so its checkpoint
+            # never fired and the client waited for ever. Refused here, where every send passes; nothing of the range
+            # is sent, and the next plan starts from the measured position (earlier ranges may have been sent).
+            logger.error(f"id={cid}: not sent — {problem}")
+            with self.abort_gate:
+                self._last_endpoint = None
+            self._report_error(cid, "PLAN_FAIL", f"the move's samples cannot be played: {problem} — nothing of it "
+                                                 f"was sent")
+            return False
         for start_idx in range(range_start, range_end, self.MAX_CHUNK_SIZE):
             end_idx = min(start_idx + self.MAX_CHUNK_SIZE, range_end)
             is_last = terminal and (end_idx == range_end)
@@ -3425,34 +4150,105 @@ class TrajectoryPlanner(Thread):
                                torque_ff[start_idx:end_idx],
                                checkpoint_id=cid if is_last else "", is_last_chunk=is_last,
                                flags=chunk_flags)
-            try:
-                self._traj_sock.send(batch)
-            except zmq.Again:
-                logger.error(f"[Planner] send timed out (RTI not draining) — "
-                            f"{end_idx}/{range_end} waypoints sent for id={cid}")
-                self._report_error(cid, "SEND_TIMEOUT",
-                                   "RTI not consuming trajectory batches")
-                return False
+            # Each try under abort_gate, so a Stop's flush (which counts the epoch up and sends the fence under the
+            # same lock) can never fall between the epoch check and the send; non-blocking, so the lock is never held
+            # while RTI is not draining (a Stop / disable must not wait on it) — retried outside it until the timeout.
+            deadline = time.monotonic() + self.SEND_TIMEOUT_MS / 1000.0
+            while True:
+                with self.abort_gate:
+                    if self._cmd_epoch != self._epoch:
+                        logger.info(f"id={cid}: not sent — the program was stopped (epoch "
+                                    f"{self._cmd_epoch} -> {self._epoch})")
+                        # False, not True (2026-11-18 review M1): every caller then writes nothing back — the Stop's
+                        # flush() reset the endpoint / exit speed / held tail, and a stopped command's plan finishing
+                        # afterwards used to put its end point back, so the next move started from there (a step).
+                        return False
+                    try:
+                        self._traj_sock.send(batch, flags=zmq.NOBLOCK)
+                        break
+                    except zmq.Again:
+                        pass
+                if time.monotonic() >= deadline:
+                    logger.error(f"send timed out (RTI not draining) — "
+                                f"{end_idx}/{range_end} waypoints sent for id={cid}")
+                    self._report_error(cid, "SEND_TIMEOUT",
+                                       "RTI not consuming trajectory batches")
+                    return False
+                time.sleep(0.002)
         return True
 
-    def _send_gripper(self, ctype, args, cid):
+    @staticmethod
+    def _member_boundaries(boundaries, n):
+        """Each chain member's end index, every member with at least one sample and the last ending at n (review, blend
+        finding 8 / M4, 2026-11-21: three identical targets at a chain's end collapsed the boundaries to n, n+1 — an
+        empty slice past the end that passed every check and went out as a 0-point batch; RTI refused it and the
+        program ended). Repeated targets at the end take the trajectory's LAST samples — the arm at their (same)
+        target — so each completes when the arm is there, never before. Unchanged when already well formed."""
+        b = [int(x) for x in boundaries]
+        if not b or n < len(b):
+            return b                                     # cannot give each a sample: _range_problem refuses it
+        b[-1] = n
+        for i in range(len(b) - 2, -1, -1):
+            b[i] = min(b[i], b[i + 1] - 1)
+        b[0] = max(b[0], 1)
+        for i in range(1, len(b)):
+            b[i] = max(b[i], b[i - 1] + 1)
+        return b
+
+    def _range_problem(self, pos, vel, torque_ff, range_start, range_end):
+        """Why samples [range_start:range_end) cannot go to RTI, or None: no sample in the range (also a range at or
+        past the trajectory's end — 2026-11-21, blend finding 8: its empty slice passed every check), or a value that
+        is not finite (the first one named)."""
+        if range_end <= range_start or range_start < 0 or range_end > len(pos):
+            return (f"no sample in it (samples {range_start} to {range_end} of {len(pos)}: a repeated target?)")
+        for name, arr in (("position", pos), ("speed", vel), ("torque", torque_ff)):
+            part = np.asarray(arr[range_start:range_end])
+            if part.ndim != 2 or part.shape[1] != self.joint_num:
+                return f"its {name} samples have the shape {part.shape}, not (N, {self.joint_num})"
+            bad = ~np.isfinite(part)
+            if bad.any():
+                k, j = np.argwhere(bad)[0]
+                return f"its {name} at sample {range_start + int(k)} of J{int(j) + 1} is {float(part[k, j])}"
+        return None
+
+    def _gripper_values(self, ctype, args):
+        """(position, speed, current) of a gripper command, every value checked (2026-10-24: positions and speeds
+        wrapped at 256 — move_gripper(256) opened fully —, the current reached the drive unchecked — -1 was 65535 mA —,
+        and a speed of None, which the client sends for a current without a speed, is the default speed). The
+        current's ceiling is the gripper XML's <Ilim>. Raises PlannerError BAD_ARGUMENTS."""
+        def whole(value, what, lo, hi):
+            try:
+                f = float(value)
+            except (TypeError, ValueError):
+                raise PlannerError("BAD_ARGUMENTS", f"{ctype}: the {what} {value!r} is not a number") from None
+            if not (np.isfinite(f) and f == int(f) and lo <= int(f) <= hi):
+                raise PlannerError("BAD_ARGUMENTS", f"{ctype}: the {what} {value!r} is not a whole number "
+                                                    f"from {lo} to {hi}")
+            return int(f)
+
+        if ctype == "open_gripper":
+            position = self.GRIPPER_OPEN_POS
+        elif ctype == "close_gripper":
+            position = self.GRIPPER_CLOSE_POS
+        else:  # move_gripper
+            if not args or args[0] is None:
+                raise PlannerError("BAD_ARGUMENTS", "move_gripper needs a position, 0 (open) to 255 (closed)")
+            position = whole(args[0], "position", 0, 255)
+        speed = (whole(args[1], "speed", 0, 255) if len(args) > 1 and args[1] is not None
+                 else self.GRIPPER_DEFAULT_SPEED)
+        cap = int(self._gripper_current_limit_ma) if self._gripper_current_limit_ma else 65535
+        current = (whole(args[2], "current in mA", 1, cap) if len(args) > 2 and args[2] is not None
+                   else min(self.GRIPPER_DEFAULT_CURRENT, cap))
+        return position, speed, current
+
+    def _send_gripper(self, ctype, values, cid):
         """Send gripper_set:<pos>:<speed>:<current>:1 to RTI on the existing command
         socket (RTI already handles this string identically regardless of sender — the
         GUI uses the exact same format). Does NOT checkpoint here — see module
         docstring: completion is tracked asynchronously via gripper_object_detection
         by _poll_gripper_completions(), the same way move_joints's real completion is
         signaled by ExecHandler rather than by the planner blocking."""
-        if ctype == "gripper_open":
-            position = self.GRIPPER_OPEN_POS
-        elif ctype == "gripper_close":
-            position = self.GRIPPER_CLOSE_POS
-        else:  # move_gripper
-            if not args:
-                raise ValueError("move_gripper needs [position] (0-255 raw scale, "
-                                "1=open .. 254=closed — matches the GUI slider)")
-            position = int(args[0])
-        speed = int(args[1]) if len(args) > 1 else self.GRIPPER_DEFAULT_SPEED
-        current = int(args[2]) if len(args) > 2 else self.GRIPPER_DEFAULT_CURRENT
+        position, speed, current = values      # checked by _gripper_values
 
         # Only one physical target can be in flight (_gripper_fw_state is a single
         # value on RTI, overwritten by each new gripper_set). If a previous command
@@ -3466,33 +4262,37 @@ class TrajectoryPlanner(Thread):
             self._pending_gripper = None
 
         rti_msg = f"gripper_set:{position}:{speed}:{current}:1"
-        self._cmd_sock.send_string(json.dumps({"msg": rti_msg, "id": cid, "source": "planner"}))
-        logger.info(f"[Planner] {ctype} id={cid} → {rti_msg}")
+        try:
+            self._cmd_sock.send_string(json.dumps({"msg": rti_msg, "id": cid, "source": "planner"}))
+        except zmq.Again:                  # RTI not running (review B6): not queued for a later RTI
+            self._report_error(cid, "SEND_TIMEOUT", "RTI is not running: the gripper command was not sent")
+            return
+        logger.info(f"{ctype} id={cid} → {rti_msg}")
 
         if self._read_gripper_status is None:
             # No gripper status feed wired up — can't track real completion, so at
             # least don't hang the caller forever. Fire-and-forget as a fallback.
-            logger.warning(f"[Planner] no read_gripper_status configured — "
+            logger.warning(f"no read_gripper_status configured — "
                            f"id={cid} checkpoints immediately, not on real completion")
             try:
                 self._status_sock.send_json(
                     {"checkpoint_id": cid, "status": "complete"}, flags=zmq.NOBLOCK)
             except zmq.Again:
-                logger.error(f"[Planner] could not report gripper checkpoint for {cid}")
+                logger.error(f"could not report gripper checkpoint for {cid}")
             return
 
         # (cid, deadline, commanded target, consecutive-nonzero count). The target
         # is kept because two of the three completion criteria need it: distance
         # to it, and which DIRECTION we are travelling.
-        self._pending_gripper = [cid, time.monotonic() + self.GRIPPER_SETTLE_TIMEOUT_S,
+        self._pending_gripper = [cid, time.monotonic() + self._gripper_settle_timeout(speed),
                                  int(position), 0]
 
     def _poll_gripper_completions(self):
         """Decide whether the one in-flight gripper command has finished.
 
         THREE independent criteria, any of which completes it. One is not enough:
-        `gripper_object_detection` is a Robotiq-style code (0 moving, 1/2 object
-        while opening/closing, 3 at target) whose behaviour on a NEW move — reset
+        `gripper_object_detection` is the gripper's status code (0 moving, 1/2 object
+        while closing/opening, 3 at target) whose behaviour on a NEW move — reset
         to 0, or hold the previous value — has never been verified on hardware.
         A stale nonzero would complete every command on its first poll.
 
@@ -3501,8 +4301,8 @@ class TrajectoryPlanner(Thread):
              code is useless.
           2. DEBOUNCED + DIRECTION-CHECKED code. Nonzero for GRIPPER_DEBOUNCE_TICKS
              consecutive polls (one glitched frame cannot complete a command), AND
-             consistent with the direction of travel: on this gripper 1 = fully
-             open and 254 = fully closed, so "object while opening" (1) is only
+             consistent with the direction of travel: on this gripper 0 = fully
+             open and 255 = fully closed, so "object while opening" (2) is only
              believable when the target is MORE OPEN than where we are. A stale
              code from the opposite direction is rejected — which is exactly the
              failure the unverified reset behaviour would produce.
@@ -3511,9 +4311,10 @@ class TrajectoryPlanner(Thread):
 
         Called from run() after every processed command and on each idle timeout.
         """
-        if self._pending_gripper is None or self._read_gripper_status is None:
+        pending = self._pending_gripper           # one reference: flush() may clear the field from another thread
+        if pending is None or self._read_gripper_status is None:
             return
-        cid, deadline, target, streak = self._pending_gripper
+        cid, deadline, target, streak = pending
         obj = self._read_gripper_status()
         position = self._read_gripper_position() if self._read_gripper_position else None
 
@@ -3525,17 +4326,19 @@ class TrajectoryPlanner(Thread):
             # gripper_result() claim "object detected" on a move that simply
             # travelled to its target. Reaching the target with no believable
             # object is exactly what code 3 means, so say that instead.
-            outcome = obj if self._code_matches_direction(obj, target, position) else 3
+            # Code 0 ("still moving") is no outcome either (2026-10-24): the firmware reports 3 only within 5 encoder
+            # ticks, so a poll inside the 5-unit band forwarded 0 and wait_released_part() failed an open that arrived.
+            outcome = obj if obj != 0 and self._code_matches_direction(obj, target, position) else 3
             self._finish_gripper(cid, outcome,
                                  f"position {position} within "
-                                 f"{self.GRIPPER_POSITION_TOLERANCE} of {target}"
+                                 f"{self.GRIPPER_POSITION_TOLERANCE} of {target}, code {outcome}"
                                  + ("" if outcome == obj
-                                    else f" (ignored inconsistent object_detection={obj})"))
+                                    else f" (the gripper's code {obj} not taken)"))
             return
 
         # --- 2. debounced, direction-checked status code ------------------------
         streak = streak + 1 if obj != 0 else 0
-        self._pending_gripper[3] = streak
+        pending[3] = streak
         if streak >= self.GRIPPER_DEBOUNCE_TICKS:
             if self._code_matches_direction(obj, target, position):
                 self._finish_gripper(cid, obj, f"object_detection={obj} "
@@ -3545,36 +4348,37 @@ class TrajectoryPlanner(Thread):
             # previous command. Say so once rather than silently completing.
             if streak == self.GRIPPER_DEBOUNCE_TICKS:
                 logger.warning(
-                    f"[Planner] gripper id={cid} ignoring object_detection={obj}: "
+                    f"gripper id={cid} ignoring object_detection={obj}: "
                     f"inconsistent with travel from {position} to {target} "
                     f"(likely stale from the previous command)")
 
         # --- 3. timeout ---------------------------------------------------------
         if time.monotonic() >= deadline:
             self._pending_gripper = None
-            logger.error(f"[Planner] gripper id={cid} timed out waiting to settle "
+            logger.error(f"gripper id={cid} timed out waiting to settle "
                          f"(object_detection={obj}, position={position}, target={target})")
-            self._report_error(cid, "GRIPPER_TIMEOUT",
+            self._report_error(cid, "GRIPPER_SETTLE_TIMEOUT",
                                "gripper did not report a settled position in time")
 
     def _code_matches_direction(self, obj, target, position):
         """Is this object-detection code consistent with the way we are travelling?
 
-        Scale: 1 = fully open, 254 = fully closed, so OPENING decreases position.
-          1 = object while opening -> only believable if the target is more open
-          2 = object while closing -> only believable if the target is more closed
+        Scale: 0 = fully open, 255 = fully closed, so OPENING decreases position.
+          1 = object while closing -> only believable if the target is more closed
+          2 = object while opening -> only believable if the target is more open
           3 = reached target, no object -> direction carries no information
-        With no position feed there is nothing to cross-check against, so the code
-        is taken at face value (the old behaviour).
+        The firmware's own meaning of 1 and 2, as Spectral_BLDC 1.21+ reports it (2026-11-15; 1.20 swapped them and
+        this check was written against the swap). With no position feed there is nothing to cross-check against, so
+        the code is taken at face value (the old behaviour).
         """
         if obj == 3:
             return True
         if position is None:
             return True
         if obj == 1:
-            return target < position
-        if obj == 2:
             return target > position
+        if obj == 2:
+            return target < position
         return True
 
     def _finish_gripper(self, cid, obj, reason):
@@ -3589,14 +4393,198 @@ class TrajectoryPlanner(Thread):
             self._status_sock.send_json(
                 {"checkpoint_id": cid, "status": "complete",
                  "gripper_object": int(obj)}, flags=zmq.NOBLOCK)
-            logger.info(f"[Planner] gripper id={cid} settled — {reason}")
+            logger.info(f"gripper id={cid} settled — {reason}")
         except zmq.Again:
-            logger.error(f"[Planner] could not report gripper checkpoint for {cid}")
+            logger.error(f"could not report gripper checkpoint for {cid}")
 
     def _report_error(self, cid, code, message):
+        # The abort's STATE CHANGES — the latch, and dropping everything queued behind the
+        # failure — happen BEFORE this error leaves. A client that sees the failure can react at
+        # once (a script catching MotionFailed, calling clear_errors and queueing its next
+        # program). If either were still pending then, it would land on the NEXT program: a late
+        # latch re-aborts it, a late drain swallows its first moves. Measured in the test, both.
+        # Only the ABORTED *reports* for the dropped commands go out after this error, so a
+        # client reads the cause first (on the arm they arrived cause-last, which reads backwards).
+        with self.abort_gate:                    # a submission never lands between the latch and the drain
+            aborting = self._latch_abort(cid, code, message)
+            dropped = self._finish_abort(aborting) if aborting else ()
         try:
             self._status_sock.send_json(
                 {"checkpoint_id": cid or "", "status": "error",
                  "code": code, "message": message}, flags=zmq.NOBLOCK)
         except zmq.Again:
-            logger.error(f"[Planner] could not report error for {cid} (status backpressure)")
+            logger.error(f"could not report error for {cid} (status backpressure)")
+        for cmd in dropped:
+            self._report_aborted(cmd, aborting)
+
+    # Failures that do NOT abort the program. Gripper outcomes and the strict-completion settle
+    # timeout stay per-command for now (user decision 2026-09-30); ABORTED is the abort itself.
+    # SETTLE_TIMEOUT is reported by RTI, never by the planner — listed so the rule is in one place.
+    NON_ABORTING_CODES = frozenset({"ABORTED", "GRIPPER_SETTLE_TIMEOUT", "SUPERSEDED", "SETTLE_TIMEOUT"})
+
+    # Joint-limit comparison slack (rad): absorbs float noise, far below anything physical.
+    JOINT_LIMIT_TOL = 1e-6
+
+    def _command_failed(self, cid, code, message):
+        """For a subclass that reports failures its own way (the dry run): abort unless exempt."""
+        with self.abort_gate:
+            aborting = self._latch_abort(cid, code, message)
+            dropped = self._finish_abort(aborting) if aborting else ()
+        for cmd in dropped:
+            self._report_aborted(cmd, aborting)
+
+    def _latch_abort(self, cid, code, message):
+        """Set the abort latch for a failure that aborts. Returns the latch dict, or None when
+        the code is exempt or an abort is already latched (the FIRST failure is the cause)."""
+        if code in self.NON_ABORTING_CODES or self._abort is not None:
+            return None
+        self._abort = {"cid": cid, "code": code, "message": message}
+        return self._abort
+
+    def _finish_abort(self, abort):
+        """A queued command failed: the program stops here.
+
+        Everything ALREADY sent to RTI is before the failure and finishes normally — a held
+        braking tail is committed, not dropped, because RTI is mid-motion and without it would
+        run dry at speed. Everything queued BEHIND the failure is answered ABORTED unplanned,
+        and new commands are refused until clear_errors (clear_abort()). Industrial arms commonly
+        do the same: an error clears the motion queue and commands are ignored until a reset.
+        Returns the dropped commands; the CALLER reports them ABORTED, after the failure itself.
+        """
+        cid, code, message = abort["cid"], abort["code"], abort["message"]
+        logger.error(f"motion ABORTED: command {cid} failed ({code}: {message}) — "
+                     f"the rest of the program is cancelled until clear_errors")
+        log_activity(_activity_logger, "EXEC", "error", "MOTION_ABORTED", id=cid,
+                     message=f"{code}: {message}")
+        self._last_exit_speed = None
+        if code == "SEND_TIMEOUT":
+            # RTI is not consuming: part of this move may have reached it, so where the arm
+            # stops is unknown, and sending it a held tail would only block again.
+            self._held = None
+            self._last_endpoint = None
+        elif self._held is not None:
+            self._commit_held_tail("aborting after a failed command")
+        dropped = self._blend_buffer
+        self._blend_buffer = []
+        try:
+            while True:
+                dropped.append(self._queue.get_nowait())
+        except Empty:
+            pass
+        return dropped
+
+    def _report_aborted(self, cmd, abort=None):
+        a = abort or self._abort or {}
+        if a.get("cid"):
+            why = f"not executed: command {a['cid']} failed earlier ({a.get('code')})"
+        else:
+            why = f"not executed: {a.get('message', 'motion was aborted')}"
+        self._report_error(self._cmd_id(cmd), "ABORTED", why + " — clear errors to run motion again")
+
+    def set_self_collision(self, model):
+        """Install the self-collision model (utility/self_collision.SelfCollisionModel) — or None for no check."""
+        self._self_collision = model
+
+    def _check_self_collision(self, positions, label):
+        """Raise PlannerError('SELF_COLLISION') if any sample of the path brings two links within the PLANNER margin
+        (TODO/self_collision_plan.md). Same gate as _check_joint_limits: the whole path, before anything moves.
+        A path that STARTS within the margin may move the parts apart, never closer (the escape rule, 2026-10-07)."""
+        model = getattr(self, "_self_collision", None)
+        if model is None:
+            return
+        hit = model.check_path(positions, "planner")
+        if hit is None:
+            return
+        k, a, b, gap, why = hit
+        n = int(np.atleast_2d(np.asarray(positions)).shape[0])
+        where = f"at sample {k + 1} of {n} ({100.0 * k / max(n - 1, 1):.0f} % of the way)"
+        if why == "within":
+            # THIS pair's planner margin (per-pair overrides differ; the smallest of all pairs — what this said until
+            # 2026-10-13 — made a correct refusal read "4.8 mm apart; the margin is 3 mm")
+            own = [float(m) for pf, m in zip(model.pair_frames, model.margins["planner"]) if set(pf) == {a, b}]
+            margin = own[0] if own else float(model.margins["planner"].min())
+            text = (f"the arm would run into itself — {model.describe(a, b)} would be {1e3 * gap:.1f} mm apart {where}; "
+                    f"their margin is {1e3 * margin:.0f} mm")
+        elif why == "closer":
+            text = (f"the arm starts with {model.describe(a, b)} within the self-collision margin and this move brings "
+                    f"them CLOSER ({1e3 * gap:.1f} mm {where}) — from there only a move that takes them apart is allowed")
+        else:
+            text = (f"the arm starts within the self-collision margin and this move brings ANOTHER pair, "
+                    f"{model.describe(a, b)}, within it ({1e3 * gap:.1f} mm {where}) — from there only a move that "
+                    f"takes the parts apart is allowed")
+        raise PlannerError("SELF_COLLISION", f"{label}: {text}")
+
+    def _check_joint_limits(self, positions, start, label):
+        """Raise PlannerError('JOINT_LIMIT') if any sample leaves the software joint limits.
+
+        RECOVERY: a joint that STARTS outside its range (pushed there by hand, or a limit
+        tightened in the XML) may stay as far out as it already is, never farther — so a move
+        back into range is accepted and nothing can drive it further out. Same rule as RTI's
+        _brake_at_limits and JOG.
+        """
+        if self._joint_lo is None:
+            return
+        pos = np.atleast_2d(np.asarray(positions, dtype=np.float64))[:, :self.joint_num]
+        st = np.asarray(start, dtype=np.float64)[:self.joint_num]
+        lo = np.minimum(self._joint_lo, st) - self.JOINT_LIMIT_TOL
+        hi = np.maximum(self._joint_hi, st) + self.JOINT_LIMIT_TOL
+        over = pos > hi[None, :]
+        under = pos < lo[None, :]
+        bad = np.flatnonzero(np.any(over | under, axis=0))
+        if bad.size == 0:
+            return
+        j = int(bad[0])
+        worst = float(pos[:, j].max() if np.any(over[:, j]) else pos[:, j].min())
+        raise PlannerError(
+            "JOINT_LIMIT",
+            f"{label}: J{j + 1} would reach {np.degrees(worst):.2f} deg, outside its software "
+            f"limits [{np.degrees(self._joint_lo[j]):.2f}, {np.degrees(self._joint_hi[j]):.2f}] deg")
+
+    def set_zones(self, zones, tool_spheres):
+        """Install the active cell's zones (startup, and command_executor's reload_zones). Validates the
+        tool spheres; the zones arrive validated from config/xml_parser.parse_cell_zones()."""
+        active = tuple(z for z in zones if z["enabled"])
+        self._zone_setup = (active, robot_spheres(tool_spheres))
+
+    def _tcp_poses(self, positions):
+        """Flat row-major TCP poses for joint samples — from the planner's OWN model (pinocchio keeps
+        one scratch buffer per model; this thread is its only user)."""
+        robot = self._robot
+        fk = getattr(robot, "pinocchio_fkine", None)
+        if fk is not None:
+            return [fk(q).ravel().tolist() for q in positions]
+        return [np.asarray(robot.fkine(q).A, dtype=np.float64).ravel().tolist() for q in positions]
+
+    def _check_zones(self, positions, start, label, warn=True):
+        """Raise PlannerError('ZONE_LIMIT') if any sample takes a robot sphere into a stop-zone of the
+        active cell (with the zone's margin). Same RECOVERY rule as the joint limits: a robot that
+        starts in violation may stay as deep as it is, never deeper. Warn-zones are logged, not refused
+        (warn=False: not even logged — a look-ahead check of a move that is checked again when planned)."""
+        zones, spheres = self._zone_setup
+        if not zones:
+            return
+        if self._robot is None:
+            raise PlannerError("ZONE_CHECK_UNAVAILABLE",
+                               f"{label}: safety zones are active but there is no robot model to check them")
+        pos = np.atleast_2d(np.asarray(positions, dtype=np.float64))[:, :self.joint_num]
+        poses = self._tcp_poses(pos)
+        start_pose = self._tcp_poses(np.atleast_2d(np.asarray(start, dtype=np.float64))[:, :self.joint_num])[0]
+        hit = first_path_violation(zones, poses, spheres, start_pose, reaction="stop")
+        if hit is not None:
+            zone, i, pen, k = hit
+            what = "the TCP" if k == 0 else f"tool sphere {k}"
+            side = "leave allowed" if zone["kind"] == "allowed" else "enter forbidden"
+            where = f"{100.0 * i / max(len(poses) - 1, 1):.0f}% of the move" if len(poses) > 1 else "the target"
+            raise PlannerError(
+                "ZONE_LIMIT",
+                f"{label}: {what} would {side} zone '{zone['name']}' by {1000.0 * pen:.1f} mm "
+                f"(margin {1000.0 * zone['margin']:.0f} mm included) at {where}")
+        if not warn:
+            return
+        warn = first_path_violation(zones, poses, spheres, start_pose, reaction="warn")
+        if warn is not None:
+            zone = warn[0]
+            logger.warning(f"{label}: passes through warn-zone '{zone['name']}' "
+                           f"({1000.0 * warn[2]:.1f} mm) — allowed, reaction=warn")
+            log_activity(_activity_logger, "EXEC", "warning", ZONE_WARNING,
+                         message=f"{label} passes through zone '{zone['name']}'")
