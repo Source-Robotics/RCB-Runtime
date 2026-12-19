@@ -7,8 +7,10 @@ recorded, the inertia part of the commanded torque (j_t_inertia), ordered by `ti
 (records: set, label, joint, t0, t1 in ticks), the gain sets, the tick length.
 
 replay_segment() plays ONE move's commanded stream into the plant through the drive loops
-(sim.actuator_model.DriveLoops): each tick's command is held for the drive loops of that tick (25 at 6250 Hz), as a
-drive holds its last command; the plant starts from the measured state at the move's first tick.
+(sim.actuator_model.DriveLoops): each tick's command stays in force for the drive loops of that tick (25 at 6250 Hz),
+its position running on at its speed as the table's setpoint_run_on_ms says (2026-12-19); the plant starts from the
+measured state at the move's first tick. A table without the run-on holds the position still for the tick: the torque
+is then a sawtooth at speed and the value read at the tick's end its lowest point, not what the joint needs to move.
 
   feedforward "model"     the drives get what holds THIS plant (its own gravity and velocity terms) + the recording's
                           inertia part — the simulated arm is then in the real arm's situation even where the two
@@ -171,8 +173,9 @@ def replay_segment(seg: dict, table: dict, plant, feedforward: str = "model", de
         # this tick's feedforward, worked out ONCE at the tick's start and held for its loops — as the robot does
         ff = plant.bias() + inertia_ff[k] if feedforward == "model" else tq_c[k]
         out["q"][k], out["v"][k], out["torque"][k], out["torque_ff"][k] = plant.position(), plant.speed(), torque, ff
-        for _ in range(per_tick):
-            torque = loops.position(q_c[k], plant.position(), dt_loop, speed_ff=v_c[k], torque_ff=ff).copy()
+        for loop in range(per_tick):
+            torque = loops.position(q_c[k], plant.position(), dt_loop, speed_ff=v_c[k], torque_ff=ff,
+                                    since_command=loop * dt_loop).copy()
             plant.step(torque, dt_loop)
     return out
 

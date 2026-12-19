@@ -18,6 +18,9 @@ THREE LEVELS of the same model:
   exact    DriveLoops — the drive's cascade as its firmware runs it, once per loop (6250 Hz): position P -> speed PI ->
            torque, both clamped, on the drive's own speed estimate and the encoder's whole ticks. The physics must
            step at the drive's rate (the speed estimate is unstable at long steps: DriveLoops refuses them).
+           Between two commands the position setpoint RUNS ON at the commanded speed, as the drive's does (2026-12-19,
+           the robot XML's <setpoint_run_on_ms>): a caller that holds a command for several loops says how long ago it
+           came (since_command).
   reduced  DriveLoops(estimator=ESTIMATOR_NONE, encoder_steps=False) — the same cascade and clamps on the simulator's
            TRUE speed, one state per joint (the integral), at the simulator's own step: for simulators that step in
            milliseconds.
@@ -63,8 +66,10 @@ PER_JOINT = ("ticks_per_rad", "nm_per_ma", "torque_limit_nm", "speed_limit_rad_s
              "friction_coulomb_nm", "friction_viscous_nm_s", "friction_load_per_nm",
              "position_gain_per_s", "speed_gain_nm_s_per_rad", "speed_integral_nm_per_rad",
              "pd_stiffness_nm_per_rad", "pd_damping_nm_s_per_rad", "speed_estimate_hz")
-# Per joint too, but OPTIONAL (2026-12-03): a table written before it is read as every joint on KIND_DEFAULT.
-OPTIONAL_PER_JOINT = ("speed_estimate_kind",)
+# Per joint too, but OPTIONAL: a table written before speed_estimate_kind (2026-12-03) is read as every joint on
+# KIND_DEFAULT, one written before setpoint_run_on_ms (2026-12-19) as 0 — the setpoint stands still between commands.
+OPTIONAL_PER_JOINT = ("speed_estimate_kind", "setpoint_run_on_ms")
+RUN_ON_MAX_MS = 100              # the longest setpoint run-on the drive takes (its parameter 94)
 
 
 def _positive(cfg: dict, key: str, n: int) -> np.ndarray:
@@ -128,6 +133,7 @@ def build_table(cfg: dict, rotor_inertia: Sequence[float], loop_hz: float = LOOP
         "pd_damping_nm_s_per_rad": _nonnegative(cfg, "motor_KD", n) * both,
         "speed_estimate_hz": _positive(cfg, "motor_speed_estimate_hz", n),
         "speed_estimate_kind": _kinds(cfg, n),
+        "setpoint_run_on_ms": _nonnegative(cfg, "motor_setpoint_run_on_ms", n),   # not sent = 0, the drive's power-up
     }
     return {"format": FORMAT, "robot": str(cfg.get("robot_name", "")), "joint_count": n, "loop_hz": float(loop_hz),
             "joints": {k: [float(v) for v in joints[k]] for k in PER_JOINT + OPTIONAL_PER_JOINT}}
@@ -148,6 +154,10 @@ def check_table(table: dict) -> dict:
     if kinds is not None and (not isinstance(kinds, list) or len(kinds) != n
                               or not all(float(v) in (0.0, 1.0, 2.0) for v in kinds)):
         raise ValueError(f"actuator table: 'speed_estimate_kind' is not {n} values of 0, 1 or 2")
+    run_on = table["joints"].get("setpoint_run_on_ms")
+    if run_on is not None and (not isinstance(run_on, list) or len(run_on) != n
+                               or not all(float(v) in range(RUN_ON_MAX_MS + 1) for v in run_on)):
+        raise ValueError(f"actuator table: 'setpoint_run_on_ms' is not {n} whole numbers of 0-{RUN_ON_MAX_MS} ms")
     return table
 
 
@@ -175,7 +185,7 @@ def save_table(table: dict, path: str | Path) -> None:
     check_table(table)
     out = dict(table)
     out["joints"] = {k: [float(f"{float(v):.12g}") for v in table["joints"][k]] for k in _present(table)}
-    Path(path).write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    Path(path).write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
 
 
 def load_table(path: str | Path) -> dict:
@@ -231,6 +241,11 @@ class DriveLoops:
     current_loop_hz   None = the torque is the command at once; a value (or one per joint) = a first-order lag at
                       that bandwidth, the current loop's
     encoder_steps     True = the drive sees the position in whole encoder ticks, as on the arm
+
+    The setpoint's run-on (position() and pd(); the drive's Setpoint_forward, firmware 111+): since_command = seconds
+    since the command came, 0 in the loop it comes in. The position setpoint is then the command + its speed x that
+    time, for at most the table's setpoint_run_on_ms, and stands after it. The default 0 is a new command every loop:
+    nothing runs on.
     """
 
     def __init__(self, table: dict, estimator: str = ESTIMATOR_TABLE, current_loop_hz=None,
@@ -252,6 +267,10 @@ class DriveLoops:
         self.pd_stiffness = np.asarray(j["pd_stiffness_nm_per_rad"], dtype=np.float64)
         self.pd_damping = np.asarray(j["pd_damping_nm_s_per_rad"], dtype=np.float64)
         self.estimate_w = 2.0 * math.pi * np.asarray(j["speed_estimate_hz"], dtype=np.float64)
+        # the longest run-on, s: the drive counts it in whole loops, rounded down (6 ms = 37 loops = 5.92 ms)
+        loop_hz = float(table["loop_hz"])
+        self.run_on_s = np.floor(np.asarray(j.get("setpoint_run_on_ms", [0.0] * self.n), dtype=np.float64)
+                                 * loop_hz / 1000.0) / loop_hz
         self.current_w = None if current_loop_hz is None else \
             2.0 * math.pi * np.broadcast_to(np.asarray(current_loop_hz, dtype=np.float64), (self.n,)).copy()
         self.integral = np.zeros(self.n)        # the speed loop's integral, Nm
@@ -330,23 +349,32 @@ class DriveLoops:
         np.clip(self.integral, -self.torque_limit, self.torque_limit, out=self.integral)
         return self._deliver(self.speed_gain * error + self.integral + torque_ff, dt)
 
-    def position(self, q_target, q, dt: float, speed_ff=0.0, torque_ff=0.0, speed=None) -> np.ndarray:
+    def _run_on(self, q_target, speed, since_command: float) -> np.ndarray:
+        """The position setpoint now, rad: the command's + how far it has run on at the command's speed."""
+        if not since_command >= 0.0:
+            raise ValueError("DriveLoops: since_command (s since the command came) cannot be below zero")
+        return np.asarray(q_target, dtype=np.float64) + speed * np.minimum(since_command, self.run_on_s)
+
+    def position(self, q_target, q, dt: float, speed_ff=0.0, torque_ff=0.0, speed=None,
+                 since_command: float = 0.0) -> np.ndarray:
         """Position mode: speed setpoint = position gain x (target - position) + speed feedforward, then the speed
-        loop. Returns the joint torque, Nm."""
+        loop. The target runs on at speed_ff. Returns the joint torque, Nm."""
+        target = self._run_on(q_target, speed_ff, since_command)
         seen = self._measure(q, dt, speed)
-        return self._speed_loop(self.position_gain * (np.asarray(q_target, dtype=np.float64) - seen) + speed_ff,
-                                torque_ff, dt)
+        return self._speed_loop(self.position_gain * (target - seen) + speed_ff, torque_ff, dt)
 
     def velocity(self, speed_target, q, dt: float, torque_ff=0.0, speed=None) -> np.ndarray:
         """Velocity mode: the speed loop on the given setpoint."""
         self._measure(q, dt, speed)
         return self._speed_loop(np.zeros(self.n) + speed_target, torque_ff, dt)
 
-    def pd(self, q_target, q, dt: float, speed_target=0.0, torque_ff=0.0, speed=None) -> np.ndarray:
+    def pd(self, q_target, q, dt: float, speed_target=0.0, torque_ff=0.0, speed=None,
+           since_command: float = 0.0) -> np.ndarray:
         """PD mode: stiffness x position error + damping x speed error + feedforward, clamped. No integral, no speed
-        limit (as in the drive)."""
+        limit (as in the drive). The target runs on at speed_target."""
+        target = self._run_on(q_target, speed_target, since_command)
         seen = self._measure(q, dt, speed)
-        return self._deliver(self.pd_stiffness * (np.asarray(q_target, dtype=np.float64) - seen)
+        return self._deliver(self.pd_stiffness * (target - seen)
                              + self.pd_damping * (speed_target - self.speed) + torque_ff, dt)
 
     def torque(self, torque, q, dt: float, speed=None) -> np.ndarray:

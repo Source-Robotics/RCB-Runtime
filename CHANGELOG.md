@@ -21,6 +21,11 @@ What changed in each version of the RCB runtime. The newest version is at the to
   `.venv/bin/python -m pip install -r requirements.txt`. When the package is missing, the system check and the
   Versions card say so, and `robot.get_versions()` reports the package's `path` as `None`. Only the dashboard's jaw
   view and the self-collision geometry tool read the models; the arm moves without them.
+- For simulators: the drive model (`sim/actuator_model.py`) lets a joint's position setpoint run on at the commanded
+  speed between two commands, as the drives do since firmware 111 (`<setpoint_run_on_ms>`). A replayed recording's
+  torques (`tools/mujoco_arm.py replay`) were wrong at speed without it. The actuator file
+  (`robots/<robot>_actuators.json`) has a new, optional `setpoint_run_on_ms`; a file without it reads as before.
+  Nothing changes on the robot.
 
 ## [5.0.0] - 2026-12-18
 
