@@ -13,6 +13,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+## [5.2.0] - 2026-12-19
+
 ### Changed
 
 - The robot models (URDFs and meshes) now come from the pip package `source-robotics-descriptions`, version 3.1.0,
