@@ -19,6 +19,10 @@ that the ideal joint does not, so the safety monitor's checks can trip in simula
 joint cannot pass the position it was at when the block began, on one side (the endstop's unless told), and pushed
 into it reports its current limit, exactly as at an endstop: a load the homing current cannot lift, or something in
 the way — homing sees a stall where there is no endstop, and both passes repeat it.
+
+2026-12-19 — `settings` holds what RTI's frames set on the drive beyond the two limits (gains, the voltage limit, the
+speed estimate, the setpoint's run-on, brake or coast), for the joint physics of sim/mujoco_drives.py; the ideal joint
+above uses none of it. With that physics the joints' step() is not called: it moves them.
 """
 from __future__ import annotations
 
@@ -31,6 +35,7 @@ OUT_IN_PING, IN_CAN_ID, IN_IDLE, IN_SAVE, IN_RESET, IN_WATCHDOG = 10, 11, 12, 13
 IN_KP_KD, IN_KIIQ_KPIQ, IN_KPV_KIV, IN_KPP, IN_LIMITS, IN_IQ, IN_KT = 16, 17, 18, 19, 20, 21, 22
 OUT_IN_TEMPERATURE, OUT_IN_VOLTAGE, OUT_IN_DEVICE_INFO, OUT_IN_ERRORS, OUT_IN_IQ, OUT_IN_ENCODER = 23, 24, 25, 26, 27, 28
 IN_HALL, OUT_HALL, OUT_IN_KT, IN_VLIM = 31, 32, 33, 34
+IN_SETTINGS, IN_PARAMETER = 35, 36
 OUT_GRIPPER, IN_GRIPPER, IN_GRIPPER_CALIB = 60, 61, 62
 
 FAULTS = ("temperature", "encoder", "vbus", "driver", "velocity", "current")   # the errors poll's flags, S4
@@ -38,6 +43,14 @@ FAULTS = ("temperature", "encoder", "vbus", "driver", "velocity", "current")   #
 POLLS = (OUT_IN_PING, OUT_IN_TEMPERATURE, OUT_IN_VOLTAGE, OUT_IN_DEVICE_INFO, OUT_IN_ERRORS, OUT_IN_IQ,
          OUT_IN_ENCODER, OUT_IN_KT)
 CONFIG = (IN_KP_KD, IN_KIIQ_KPIQ, IN_KPV_KIV, IN_KPP, IN_IQ, IN_KT, IN_VLIM)
+
+# What `settings` takes from a frame, and from a parameter write (number: name, float or int32): the drive's own units
+SETTING_FRAMES = {IN_KPP: (">f", ("KPP",)), IN_KPV_KIV: (">ff", ("KPV", "KIV")), IN_KP_KD: (">ff", ("KP", "KD")),
+                  IN_VLIM: (">i", ("voltage_limit_mv",))}
+PARAMETERS = {8: ("KPP", ">f"), 9: ("KPV", ">f"), 10: ("KIV", ">f"), 13: ("KP", ">f"), 14: ("KD", ">f"),
+              17: ("voltage_limit_mv", ">i"), 18: ("brake", ">i"), 50: ("speed_estimate_kind", ">i"),
+              51: ("speed_estimate_hz", ">i"), 94: ("setpoint_run_on_ms", ">i")}
+SETTINGS_BIT_BRAKE = 0x01
 
 # Controller modes (the firmware's Controller_mode)
 IDLE, POSITION, SPEED, CURRENT, PD, HALL = 0, 1, 2, 3, 4, 8
@@ -102,6 +115,7 @@ class SimDrive:
         self.velocity_limit = 1.0e9             # until RTI's config arrives
         self.current_limit = 1.0e9
         self.config = {}                        # the gains etc., as received (raw bytes per command id)
+        self.settings = {}                      # the same decoded, and the parameters: SETTING_FRAMES, PARAMETERS
         self.temperature = temperature
         self.vbus_mv = vbus_mv
         self.info = (hw_version, batch, sw_version, serial)
@@ -150,6 +164,7 @@ class SimDrive:
         self.mode = IDLE
         self.velocity_limit = self.current_limit = 1.0e9
         self.config = {}
+        self.settings = {}
         self.wd_time_ms, self.wd_action, self._wd_reset = 0, 0, True
         self.estop_error = self.watchdog_error = False
         self.fault = None
@@ -277,6 +292,14 @@ class SimDrive:
             self.mode = IDLE
         elif cmd in CONFIG:
             self.config[cmd] = data
+            fmt, names = SETTING_FRAMES.get(cmd, ("", ()))
+            if names and len(data) == struct.calcsize(fmt):
+                self.settings.update(zip(names, struct.unpack(fmt, data)))
+        elif cmd == IN_PARAMETER and len(data) == 5 and data[0] in PARAMETERS:
+            name, fmt = PARAMETERS[data[0]]
+            self.settings[name] = struct.unpack(fmt, data[1:5])[0]
+        elif cmd == IN_SETTINGS and len(data) == 2 and data[0] & SETTINGS_BIT_BRAKE:
+            self.settings["brake"] = data[1] & SETTINGS_BIT_BRAKE
         if resets:
             self.last_cmd_ms = ms
         self._watchdog(ms)

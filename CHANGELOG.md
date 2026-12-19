@@ -13,6 +13,14 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+### Added
+
+- For simulators, on a PC with Linux and MuJoCo: `tools/sim_run.py --physics mujoco` runs the real runtime against an arm with
+  gravity, inertia, friction and endstops. Its drives run the gains and limits the runtime sends them; the arm has to
+  be homed, as the real one. `--pose` picks the pose it powers up in. Without the option the joints are ideal, as
+  before. Nothing changes on the robot.
+- For simulators: `tools/sim_run.py --realtime` gives RTI and the simulated drives real-time priority.
+
 ### Changed
 
 - The robot models (URDFs and meshes) now come from the pip package `source-robotics-descriptions`, version 3.1.0,
@@ -33,6 +41,7 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- For simulators: the simulated drives no longer trip their CAN watchdog when the computer pauses all of them for a moment.
 - For simulators: a joint loaded by `tools/mujoco_arm.py` sticks under a push smaller than its friction. With MuJoCo's
   own settings it crept instead, and J4 and J5 ran past their targets after a stop. `check` now pushes every joint to
   test it.

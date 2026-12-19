@@ -42,9 +42,14 @@ THE VOLTAGE LIMIT (2026-12-19): the faster a joint turns, the more of the drive'
 inductance take; past the limit the motor gets less torque than asked for (DriveLoops._voltage_limited). The static
 level has only the torque limit, at every speed.
 
+EACH JOINT IN ITS OWN MODE (2026-12-19): DriveLoops.each() — for the simulated drives behind the real runtime
+(sim/mujoco_drives.py), where one joint homes while another holds. It also has what a drive does when it is off (the
+phases shorted or open) and the integral's stop at the current limit (parameter 105, `anti_windup`).
+
 NOT MODELLED: the current loop's own lag unless current_loop_hz is given, the few ms the current takes to settle at the
-voltage limit, the integral's stop at the current limit (the drive's parameter 105), and the drive's optional position
-input filter, integral deadband and anti-cogging (off as shipped).
+voltage limit, the integral's stop at the current limit in the one-mode calls (position(), velocity()), the drive's speed
+limit in torque and PD modes (parameter 101), and its optional position input filter, integral deadband and anti-cogging
+(off as shipped).
 """
 from __future__ import annotations
 
@@ -79,6 +84,9 @@ PER_JOINT = ("ticks_per_rad", "nm_per_ma", "torque_limit_nm", "speed_limit_rad_s
 VOLTAGE_PER_JOINT = ("voltage_limit_v", "circuit_resistance_ohm", "reactance_ohm_s_per_rad", "back_emf_v_s_per_rad")
 OPTIONAL_PER_JOINT = ("speed_estimate_kind", "setpoint_run_on_ms") + VOLTAGE_PER_JOINT
 RUN_ON_MAX_MS = 100              # the longest setpoint run-on the drive takes (its parameter 94)
+# DriveLoops.each()'s mode per joint: the drive's own numbers (Controller_mode; 0 = idle, which brakes), and -1 = idle
+# with the drive set to coast
+COAST, BRAKE, POSITION, SPEED, TORQUE, PD = -1, 0, 1, 2, 3, 4
 
 
 def _positive(cfg: dict, key: str, n: int) -> np.ndarray:
@@ -313,6 +321,7 @@ class DriveLoops:
             self.nm_per_a = np.asarray(j["nm_per_ma"], dtype=np.float64) * 1000.0
         self.current_w = None if current_loop_hz is None else \
             2.0 * math.pi * np.broadcast_to(np.asarray(current_loop_hz, dtype=np.float64), (self.n,)).copy()
+        self.anti_windup = np.zeros(self.n, dtype=bool)   # parameter 105, each() only
         self.integral = np.zeros(self.n)        # the speed loop's integral, Nm
         self.speed = np.zeros(self.n)           # the speed estimate the loops use, rad/s
         self.speed_setpoint = np.zeros(self.n)  # the speed loop's setpoint of the last call, rad/s
@@ -444,6 +453,83 @@ class DriveLoops:
         """Current mode: the commanded torque, clamped. The speed estimate still runs (the drive reports it)."""
         self._measure(q, dt, speed)
         return self._deliver(np.zeros(self.n) + torque, dt)
+
+    def each(self, mode, q_target, speed_target, torque, q, dt: float, true_speed, since_command) -> np.ndarray:
+        """One loop with every joint in its OWN mode (COAST ... PD, an integer array). q_target, speed_target and torque
+        are each joint's command as its mode takes it: position mode the target, the speed feedforward and the torque
+        feedforward; speed mode the speed and the torque feedforward; PD mode all three; torque mode the torque. A joint
+        in position, speed, PD or torque mode gets what position() ... torque() give it. true_speed: the joints' real
+        speed, for the brake of a drive that is off: its shorted phases act on the motor, not on the drive's estimate.
+
+        The integral moves in position and speed mode only. When it is dropped is the caller's (the drive does it when a
+        position or speed command finds it in any other mode).
+
+        Every argument but dt is an array. Joint by joint in plain numbers and not as arrays: for six joints that takes a
+        third of the time, and the simulated drives have to keep up with the real clock."""
+        if self.estimator == ESTIMATOR_NONE or self.voltage_limit is None or self.current_w is not None:
+            raise ValueError("DriveLoops.each: needs the drive's own speed estimate and the motor's circuit values, and has "
+                             "no current-loop lag")
+        if not dt > 0.0 or float(since_command.min()) < 0.0:
+            raise ValueError("DriveLoops.each: dt must be above zero, since_command not below")
+        if max(self.estimate_w.tolist()) * dt > MAX_ESTIMATOR_STEP:
+            raise ValueError(f"DriveLoops.each: a step of {dt * 1e3:.3f} ms is too long for this speed estimate")
+        if not self._ready:
+            self.reset(q)
+        columns = (mode, q_target, speed_target, torque, q, true_speed, since_command, self.ticks_per_rad, self.run_on_s,
+                   self.estimate_w, self.direct, self.position_gain, self.speed_gain, self.speed_integral, self.pd_stiffness,
+                   self.pd_damping, self.speed_limit, self.torque_limit, self.anti_windup, self.voltage_limit,
+                   self.resistance, self.reactance, self.back_emf, self.nm_per_a, self._q_seen, self._pll_err,
+                   self._pll_int, self.speed, self.integral, self.speed_setpoint)
+        rows = []
+        for (m, target, want, push, at, turning, age, ticks, run_on, w, direct, kpp, kpv, kiv, kp, kd, top_speed, limit,
+             hold, volts, r, reactance, emf, nm_per_a, last, err, integ, v, total, setpoint) in zip(
+                *[c.tolist() for c in columns]):
+            # the speed estimate (_measure)
+            seen = round(at * ticks) / ticks if self.encoder_steps else at
+            delta = err + (seen - last) - v * dt
+            integ += w * w * dt * delta
+            if direct:
+                err, v = delta, integ + 2.0 * w * delta
+            else:
+                err = delta * (1.0 - 2.0 * w * dt)
+                if abs(integ) < 0.5 * w * w * dt / ticks:
+                    integ = 0.0
+                v = integ
+            if m <= BRAKE:
+                out = 0.0
+                if m == BRAKE:       # phases shorted: the back-EMF drives a current through the motor's own circuit
+                    x = reactance * turning
+                    out = -nm_per_a * emf * turning * r / (r * r + x * x)
+                rows.append((seen, err, integ, v, total, setpoint, out))
+                continue
+            if m == POSITION or m == SPEED:
+                setpoint = want
+                if m == POSITION:
+                    setpoint += kpp * (target + want * min(age, run_on) - seen)
+                setpoint = min(max(setpoint, -top_speed), top_speed)
+                error = setpoint - v
+                push += kpv * error                                                     # proportional + feedforward
+                full = push + total
+                if not (hold and ((full >= limit and error > 0.0) or (full <= -limit and error < 0.0))):
+                    total += error * kiv * dt
+                total = min(max(total, -limit), limit)      # also while it is held: the limit may have come down
+                push += total
+            elif m == PD:
+                push += kp * (target + want * min(age, run_on) - seen) + kd * (want - v)
+            out = min(max(push, -limit), limit)
+            # the voltage the motor would need for it at this speed; only past the limit is there less (_voltage_limited)
+            amps, x, back = out / nm_per_a, reactance * v, emf * v
+            if (r * amps + back) ** 2 + (x * amps) ** 2 > volts * volts:
+                z2 = r * r + x * x
+                g, b = r / z2, x / z2
+                s_d, s_q = back * b, amps + back * g
+                a = math.sqrt(max((s_d * s_d + s_q * s_q) / (volts * volts) - b * b, 0.0)) - g
+                if a > 0.0:
+                    out -= a * (s_q * (a + g) + s_d * b) / ((a + g) * (a + g) + b * b) * nm_per_a
+            rows.append((seen, err, integ, v, total, setpoint, out))
+        (self._q_seen[:], self._pll_err[:], self._pll_int[:], self.speed[:], self.integral[:], self.speed_setpoint[:],
+         self.out[:]) = np.array(rows).T
+        return self.out
 
 
 class OneJointSim:

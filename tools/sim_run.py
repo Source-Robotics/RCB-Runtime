@@ -21,6 +21,12 @@
                          under the venv's Python, data + report in temp_data/sim/coverage/ and, with the nets' last
                          coverage run, their union in temp_data/sim/coverage/union/ (docs/testing.md). A process
                          killed with SIGKILL (the executor_lost / rti_lost faults) loses its data: run those without it.
+        --realtime       RTI and the simulated drives at real-time priority (SCHED_FIFO), for a PC that does other work
+                         beside the simulation: a busy moment there held them up for 20-30 ms, and once (2026-12-19) for
+                         over 100 ms, which trips every simulated drive's watchdog. Refused without the right to it.
+        --physics mujoco the arm in MuJoCo behind the drives' real control loops (gravity, friction, inertia, the gains
+                         RTI sends; sim/mujoco_drives.py) instead of ideal joints. A PC only: it needs mujoco and the
+                         description package next to this folder. --pose NAME: the named pose it powers up in (park)
     sudo systemctl start autorun.service         # afterwards; then re-home the arm
 
 Everything the runtime writes goes under temp_data/sim/ (project_paths.SIMULATION); each run's process output under
@@ -51,6 +57,7 @@ SIM_RTI_LOG = os.path.join(SIM_DIR, "logs", "RTI.log")
 SHM_MODE = "/dev/shm/robot_mode"
 BOOT_TIMEOUT_S = 40.0
 VENV_PY = os.path.join(ROOT, ".venv", "bin", "python")
+DRIVES_TIMEOUT_S = 30.0
 EXECUTOR_PORT = 29000
 # The robot's interpreter (2026-10-16: autorun.sh starts the supervisor with .venv's python3, which starts the rest)
 PY = os.path.join(ROOT, ".venv", "bin", "python3") if os.path.exists(os.path.join(ROOT, ".venv", "bin", "python3")) \
@@ -105,9 +112,24 @@ def _log_lines_since(path, offset):
 
 
 # Simulation has no real-time core: every process shares the general cores. RTI and the simulated drives run at
-# normal priority; the dashboard, the executor and the collision worker are niced, so a busy dashboard cannot starve
-# the drives — it did once (2026-10-13: every node went silent in the same ms mid-homing, a CAN_LOST on all of them).
+# normal priority (--realtime: at REALTIME_PRIORITY); the dashboard, the executor and the collision worker are niced, so a
+# busy dashboard cannot starve the drives — it did once (2026-10-13: every node went silent in the same ms mid-homing, a
+# CAN_LOST on all of them).
 NICE = {"GUI": 10, "executor": 5, "worker": 5, "recorder": 5}
+REALTIME = ("drives", "RTI")
+REALTIME_PRIORITY = 50
+
+
+def _realtime_allowed():
+    """May this user start a process at REALTIME_PRIORITY? Tried on a process that only exits."""
+    try:
+        return subprocess.run(["true"], preexec_fn=_take_realtime, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _take_realtime():
+    os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(REALTIME_PRIORITY))
 
 
 def _layout_path(env):
@@ -138,11 +160,25 @@ def _wait_for_layout(env, rti_proc, timeout_s=60.0):
     return False
 
 
-def _start(name, argv, run_dir, env):
+def _wait_for_drives(proc):
+    """Until the simulated drives answer on their control channel (MuJoCo takes a few seconds to load the arm), or they
+    exited, or DRIVES_TIMEOUT_S. True when they answer."""
+    from sim.drives import request
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < DRIVES_TIMEOUT_S and proc.poll() is None:
+        try:
+            return bool(request({"cmd": "state"}, timeout=0.5).get("ok"))
+        except OSError:                                    # nobody on the port yet, or no answer in time
+            time.sleep(0.1)
+    return False
+
+
+def _start(name, argv, run_dir, env, realtime=False):
     out = open(os.path.join(run_dir, f"{name}.out.log"), "w")
     nice = NICE.get(name, 0)
+    before = _take_realtime if realtime and name in REALTIME else (lambda: os.nice(nice)) if nice else None
     p = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
-                         preexec_fn=(lambda: os.nice(nice)) if nice else None)
+                         preexec_fn=before)
     print(f"  started {name} (pid {p.pid})", flush=True)
     return p, out
 
@@ -166,8 +202,14 @@ def main():
     ap.add_argument("--tests", default="", help="api_tests to run after the boot, e.g. 00_status,49_is_reachable")
     ap.add_argument("--faults", default="", help="fault scenarios after the boot (and the tests): all, or names")
     ap.add_argument("--coverage", action="store_true", help="measure the runtime with coverage (temp_data/sim/coverage)")
+    ap.add_argument("--physics", choices=("ideal", "mujoco"), default="ideal", help="what moves the joints (a PC)")
+    ap.add_argument("--pose", default="park", help="with --physics mujoco: the named pose the arm powers up in")
+    ap.add_argument("--realtime", action="store_true", help="RTI and the drives at real-time priority (a PC)")
     args = ap.parse_args()
 
+    if args.realtime and not _realtime_allowed():
+        print(f"REFUSED: --realtime: this user may not use real-time priority {REALTIME_PRIORITY} (ulimit -r).")
+        return 2
     if _service_active():
         print("REFUSED: the robot service is running. Stop it first: sudo systemctl stop autorun.service "
               "(the arm goes limp: park or support it).")
@@ -205,13 +247,18 @@ def main():
     procs = []
     ok = True
     try:
-        procs.append(("drives", *_start("drives", _argv("drives", args.coverage), run_dir, env)))
-        time.sleep(1.0)
+        drives = _argv("drives", args.coverage)
+        if args.physics != "ideal":
+            drives = drives + ["--physics", args.physics, "--pose", args.pose]
+        procs.append(("drives", *_start("drives", drives, run_dir, env, args.realtime)))
+        if not _wait_for_drives(procs[-1][1]):
+            print(f"FAILED: the simulated drives did not start — see {os.path.relpath(run_dir, ROOT)}/drives.out.log")
+            return 1
         # Review I3 (2026-11-20): RTI owns the shared memory layout — the others start once it has published it, so
         # after an update that resized a segment none of them meets the old one (they refuse it, and nothing restarts
         # them here as the supervisor would). The old run's published layout is cleared first.
         _clear_layout(env)
-        procs.append(("RTI", *_start("RTI", _argv("RTI", args.coverage), run_dir, env)))
+        procs.append(("RTI", *_start("RTI", _argv("RTI", args.coverage), run_dir, env, args.realtime)))
         if not _wait_for_layout(env, procs[-1][1]):
             print("  RTI published no shared memory layout within 60 s — starting the others anyway")
         for name in ("executor", "worker", "recorder") + (("GUI",) if args.gui else ()):
@@ -277,7 +324,7 @@ def main():
                 for k, (n, p, out) in enumerate(procs):
                     if n == name:
                         out.close()
-                        procs[k] = (name, *_start(name, _argv(name, args.coverage), run_dir, env))
+                        procs[k] = (name, *_start(name, _argv(name, args.coverage), run_dir, env, args.realtime))
 
             def _wait_executor(timeout):
                 t1 = time.monotonic()

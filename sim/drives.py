@@ -5,6 +5,9 @@ at ~1 kHz. Normally started by tools/sim_run.py; by hand:
 
     cd ~/Desktop/RCB-Runtime && RCB_SIM=1 python3 -m sim.drives
 
+--physics mujoco (2026-12-19, a PC only): the joints are the arm's in MuJoCo behind the drives' real loops
+(sim/mujoco_drives.py) instead of the ideal ones; --pose: where it stands at power-up; --scene: another model file.
+
 Runs at normal priority on the general cores; SIGTERM / Ctrl-C stops it. S4 (2026-10-13): a control channel on
 udp 127.0.0.1:SIMULATOR_PORT (config/networking.py) — JSON requests: {"cmd": "state"}, {"cmd": "silence" | "reboot",
 "node": n, "ms": t}, {"cmd": "fault", "node": n, "kind": FAULTS | "clear"}, {"cmd": "drop", "node": n, "every": k,
@@ -14,6 +17,7 @@ ticks/s) | "lag" (tau, s) | "buzz" (ma, hz) | "block" (dir: +1 / -1, default the
 """
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -31,6 +35,7 @@ from utility import sim_mode                                              # noqa
 
 STEP_S = 0.001
 REPORT_S = 10.0
+HELD_UP_S = 0.020
 
 
 REACH_S = 3.0          # an endstop / the magnet sits this long (at the homing speed) from the start, on the homing side
@@ -61,14 +66,38 @@ def homing_layout(speed, direction, timeout_s, hall, max_travel_ticks=None):
     return s * dist, s, None
 
 
-def build_drives():
-    """{node: SimDrive} for the active robot's joints (+ its CAN gripper): Kt from the robot / gripper XMLs, the
-    endstops and J6's magnet placed from the homing fields (the same defaults as robotics/homing/config.py)."""
+class SimClock:
+    """The simulated drives' own time, s from 0. It follows the wall clock, but a moment in which THIS process did not run
+    counts as HELD_UP_S at most: a real drive never stands still with the computer. Windows pauses the whole Linux system
+    it hosts now and then (67 ms on every core, seen 2026-12-19; over 100 ms once), and every simulated drive then found its
+    100 ms watchdog run out. A runtime that stalls while the drives run still trips them."""
+    def __init__(self, wall=time.monotonic):
+        self.wall, self.last = wall, wall()
+        self.time, self.holds, self.lost = 0.0, 0, 0.0
+
+    def now(self):
+        wall = self.wall()
+        step, self.last = wall - self.last, wall
+        if step > HELD_UP_S:
+            self.holds, self.lost = self.holds + 1, self.lost + step - HELD_UP_S
+            step = HELD_UP_S
+        self.time += step
+        return self.time
+
+
+def load_configs():
+    """(the system's, the active robot's with its gripper): the XMLs RTI loads."""
     import config.xml_parser as xp
     from project_paths import GRIPPERS_DIR, ROBOTS_DIR, SYSTEM_XML
     sysc = xp.load_system_config(SYSTEM_XML, ROBOTS_DIR)
-    cfg = xp.load_full_robot_config(str(sysc["robot_xml_path"]), grippers_dir=GRIPPERS_DIR,
-                                    active_gripper=sysc["active_gripper"])
+    return sysc, xp.load_full_robot_config(str(sysc["robot_xml_path"]), grippers_dir=GRIPPERS_DIR,
+                                           active_gripper=sysc["active_gripper"])
+
+
+def build_drives(configs=None):
+    """{node: SimDrive} for the active robot's joints (+ its CAN gripper): Kt from the robot / gripper XMLs, the
+    endstops and J6's magnet placed from the homing fields (the same defaults as robotics/homing/config.py)."""
+    sysc, cfg = configs or load_configs()
     n = int(sysc["joint_num"])
     drives = {}
     for i in range(n):
@@ -124,11 +153,29 @@ def drive_state(d, f, ms):
                                           ("block", d.block_until_ms > ms)) if v}}
 
 
-def control(drives, faults, msg, ms):
+def build_physics(drives, configs, pose, scene=None):
+    """The joints' physics (sim/mujoco_drives.py), the arm standing at the robot XML's named pose `pose`."""
+    from project_paths import PAR6_DESCRIPTION_DIR, ROBOTS_DIR
+    from robotics.named_poses import named_poses_rad
+    from sim.mujoco_drives import arm_physics
+    sysc, cfg = configs
+    poses = named_poses_rad(cfg)
+    if pose not in poses:
+        raise ValueError(f"the robot XML has no pose {pose!r} (it has {', '.join(sorted(poses)) or 'none'})")
+    return arm_physics(drives, cfg, str(sysc["active_gripper"]),
+                       os.path.join(ROBOTS_DIR, f"{cfg['robot_name']}_actuators.json"),
+                       str(PAR6_DESCRIPTION_DIR.parent.parent), poses[pose], scene)
+
+
+def control(drives, faults, msg, ms, physics=None):
     """One control-channel request (a dict) -> the reply (a dict). The S4 fault injection, pure (no sockets)."""
     cmd = msg.get("cmd")
     if cmd == "state":
-        return {"ok": True, "now_ms": ms, "nodes": {str(n): drive_state(d, faults[n], ms) for n, d in drives.items()}}
+        reply = {"ok": True, "now_ms": ms,
+                 "nodes": {str(n): drive_state(d, faults[n], ms) for n, d in drives.items()}}
+        if physics is not None:                   # where the arm really is: what the runtime can only know by homing
+            reply["true_deg"] = [round(math.degrees(q), 4) for q in physics.plant.position()]
+        return reply
     try:
         node = int(msg["node"])
     except (KeyError, TypeError, ValueError):
@@ -149,6 +196,8 @@ def control(drives, faults, msg, ms):
             return {"ok": False, "error": f"fault kind {kind!r} not in {FAULTS}"}
     elif cmd == "drop":
         f.drop_every, f.drop_until_ms, f.dropped = int(msg.get("every", 2)), ms + int(msg.get("ms", 1000)), 0
+    elif cmd == "physics" and physics is not None and not d.gripper:
+        return {"ok": False, "error": "the disturbances are the ideal joints' (no --physics mujoco)"}
     elif cmd == "physics":                               # S6 disturbances
         kind, until = msg.get("kind"), ms + int(_num(msg.get("ms"), 1000))
         if kind == "push":
@@ -172,12 +221,26 @@ def control(drives, faults, msg, ms):
     return {"ok": True, "now_ms": ms}
 
 
-def main():
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="the simulated drives on the virtual CAN bus")
+    ap.add_argument("--physics", choices=("ideal", "mujoco"), default="ideal", help="what moves the joints")
+    ap.add_argument("--pose", default="park", help="mujoco: the robot XML's named pose the arm is in at power-up")
+    ap.add_argument("--scene", help="mujoco: another scene file than the description package's for the gripper")
+    args = ap.parse_args(argv)
     if not sim_mode.interface_up(sim_mode.SIM_CAN_INTERFACE):
         print(f"[sim] {sim_mode.SIM_CAN_INTERFACE} is not up — {sim_mode.VCAN_HELP}", file=sys.stderr)
         return 2
     import can
-    drives = build_drives()
+    configs = load_configs()
+    drives = build_drives(configs)
+    physics = None
+    if args.physics == "mujoco":
+        try:
+            physics = build_physics(drives, configs, args.pose, args.scene)
+        except (ImportError, OSError, ValueError) as e:
+            print(f"[sim] --physics mujoco: {e}", file=sys.stderr)
+            return 2
+    moved = set() if physics is None else set(range(len(physics.drives)))     # the nodes the physics moves
     faults = {n: Faults() for n in drives}
     bus = can.interface.Bus(channel=sim_mode.SIM_CAN_INTERFACE, interface="socketcan")
     ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)       # the S4 control channel (127.0.0.1 only)
@@ -188,20 +251,26 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
     print(f"[sim] {len(drives)} simulated drive(s) on {sim_mode.SIM_CAN_INTERFACE}: nodes {sorted(drives)}"
           f"{' (gripper ' + str(max(drives)) + ')' if any(d.gripper for d in drives.values()) else ''}; control "
-          f"channel udp 127.0.0.1:{SIMULATOR_PORT}", flush=True)
-    t0 = last_step = last_report = time.monotonic()
+          f"channel udp 127.0.0.1:{SIMULATOR_PORT}; joints: {args.physics}", flush=True)
+    clock = SimClock()
+    last_step = last_report = now = 0.0
     frames = replies = 0
     try:
         while not stop:
             msg = bus.recv(timeout=0.0005)
-            now = time.monotonic()
-            ms = int((now - t0) * 1000)
+            now = clock.now()
+            ms = int(now * 1000)
+            if physics is not None:
+                physics.advance(now, ms)                 # first: a frame is answered with where the joint is now
             if msg is not None and not msg.is_error_frame and not msg.is_extended_id:
                 node, cmd, _err = split_id(msg.arbitration_id)
                 d = drives.get(node)
                 if d is not None and not faults[node].silent(ms):
                     frames += 1
-                    for arb, data in d.handle(cmd, msg.data, msg.is_remote_frame, ms):
+                    answers = d.handle(cmd, msg.data, msg.is_remote_frame, ms)
+                    if node in moved and not msg.is_remote_frame:
+                        physics.command(node, cmd)
+                    for arb, data in answers:
                         if faults[node].drop_reply(ms):
                             continue
                         bus.send(can.Message(arbitration_id=arb, data=data, is_extended_id=False))
@@ -212,7 +281,7 @@ def main():
                 req = None
             if req:
                 try:
-                    reply = control(drives, faults, json.loads(req), ms)
+                    reply = control(drives, faults, json.loads(req), ms, physics)
                 except (ValueError, TypeError) as e:
                     reply = {"ok": False, "error": f"bad request: {e}"}
                 if reply.get("ok") and json.loads(req).get("cmd") != "state":
@@ -221,21 +290,25 @@ def main():
             for n, f in faults.items():
                 if f.reboot and not f.silent(ms):
                     drives[n].reboot()
+                    if n in moved:
+                        physics.reboot(n)
                     f.reboot = False
                     print(f"[sim] {ms} ms node {n} rebooted (its config lost)", flush=True)
             if now - last_step >= STEP_S:
-                for d in drives.values():
-                    d.step(now - last_step, ms)
+                for n, d in drives.items():
+                    if n not in moved:
+                        d.step(now - last_step, ms)
                 last_step = now
             if now - last_report >= REPORT_S:
                 errs = [n for n, d in drives.items() if d.error]
-                print(f"[sim] {frames} frames in, {replies} replies out; drives in error: {errs or 'none'}", flush=True)
+                print(f"[sim] {frames} frames in, {replies} replies out; drives in error: {errs or 'none'}; this process "
+                      f"was held up {clock.holds} x, {clock.lost * 1000:.0f} ms left out", flush=True)
                 last_report = now
     finally:
         bus.shutdown()
         ctl.close()
-        print(f"[sim] stopped after {time.monotonic() - t0:.1f} s: {frames} frames in, {replies} replies out",
-              flush=True)
+        print(f"[sim] stopped after {now:.1f} s: {frames} frames in, {replies} replies out; held up {clock.holds} x, "
+              f"{clock.lost * 1000:.0f} ms left out", flush=True)
     return 0
 
 
