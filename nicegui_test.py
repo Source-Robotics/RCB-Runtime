@@ -6,13 +6,9 @@ import math
 import asyncio
 import time
 import psutil
-import os
-import json
 import gc
 import logging
 logger = logging.getLogger("gui")  # docs/logging.md "Logger names"
-import sys       # Firmware tab: spawns the flasher CLI with this interpreter
-import signal    # Firmware tab: SIGINT to cancel a running flash
 
 # ── GC tuning: smooth out the periodic ~1 ms plot freezes ──────────────────
 # The live-plot loop rebuilds the whole windowed series each frame (~5k short-
@@ -30,18 +26,29 @@ from utility.logger_setup import setup_logging          # noqa: E402
 setup_logging(str(GUI_LOG), log_to_console=True)
 
 import gui_page_core as page_core    # this page's command channel, control ownership, browser-loss rules (no look)
+import gui_status_bar_core as status_bar_core   # what the status bar shows and does (no look)
+import gui_jog_core as jog_core      # the jog card: its settings, a press and a release, what it shows (no look)
+import gui_gripper_core as gripper_core     # the Gripper tab: what it shows, what its controls send (no look)
+import gui_motor_core as motor_core  # the Motor tab's values and every drive readout's texts (no look)
+import gui_rt_diagnostics_core as rt_diagnostics_core   # RT Diagnostics: loop, link, nodes, GUI timing (no look)
+import gui_power_core as power_core  # the Power & CB tab's values (no look)
+import gui_io_core as io_core        # the I/O tab's signals and what each means (no look)
+import gui_system_info_core as system_info_core   # System Info: its texts, and publishing them (no look)
+import gui_errors_core as errors_core    # the Errors tab: the live error latch as lines (no look)
+import gui_pid_config_core as pid_config_core   # PID Config: the gain tables, the tuner's loads and Apply (no look)
+import gui_filters_core as filters_core  # Tune Filters: config/filters.xml as a form, and saving it (no look)
+import gui_firmware_core as firmware_core   # Firmware: the bus handover, the flasher and its images (no look)
+import gui_plots_core as plots_core   # Plots: its history, units, window, traces, path, CSV (no look)
 from gui_joint_tcp_rows import joint_tcp_rows
 from config.xml_parser import load_system_config, load_full_robot_config
-from config.system_config import publish_static_system_info, publish_memory_info, publish_disk_info
 from project_paths import SYSTEM_XML, ROBOTS_DIR, GRIPPERS_DIR, ACTIVITY_RTI_LOG, ACTIVITY_EXEC_LOG, ACTIVITY_REC_LOG, CONFIG_DIR
 from utility.signal_filters import FILTER_KINDS
-# Pure constants — importing rti_handler pulls no hardware, it is the RT-side motion
-# generator module. Used so the RTI panel shows the real budget rather than a copy of it
-# that can drift (TODO/RTI_mode_plan.md §9.1 is what happens when numbers get retyped).
-from motion.rti_handler import COMMAND_TIMEOUT_S, SUCCESS_WINDOW_TICKS, SUCCESS_WARN, SUCCESS_BAD
-from utility.filter_config import ALL_SIGNALS, default_filter_config
+# A pure constant — importing rti_handler pulls no hardware, it is the RT-side motion generator module. Used so the
+# RTI panel's help text names the real window rather than a copy of it that can drift (TODO/RTI_mode_plan.md §9.1 is
+# what happens when numbers get retyped). The budget and the thresholds: gui_rt_diagnostics_core.py reads them.
+from motion.rti_handler import SUCCESS_WINDOW_TICKS
+from utility.filter_config import ALL_SIGNALS
 from gui_processes import add_processes_card   # System Info: processes / threads / cores
-from data.shared_memory_index import ESTOP_1 as _ESTOP_1   # for plot event markers
 
 shared_data.setup(joints=6)
 
@@ -50,17 +57,11 @@ shared_data.setup(joints=6)
 # producer: it runs on the box at normal priority and already uses psutil, so this stays well
 # clear of RTI's RT loop. Platform/CPU cannot change without a reboot -> publish once, here.
 # Memory is refreshed on a slow timer further down (it moves, but not fast).
-publish_static_system_info(shared_data)
-publish_memory_info(shared_data)
-publish_disk_info(shared_data)
+system_info_core.publish_static(shared_data)
 
 JOINTS = 6
 
 _sys_cfg = load_system_config(SYSTEM_XML, ROBOTS_DIR)
-# The gripper Mode toggle (review G7, 2026-11-19): 'syncing' while the display follows the robot (the handler then
-# sends nothing); the last click's time, so the sync does not undo it before the robot confirms.
-_grp_mode_sync = {'syncing': False, 'clicked_at': 0.0}
-GRIPPER_MODE_CONFIRM_S = 1.0
 # Times shown in the box's chosen zone (config/system.xml <display_timezone>, the System Info tab's "Time" card)
 import utility.display_time as display_time  # noqa: E402
 display_time.set_zone(_sys_cfg.get("display_timezone"))
@@ -81,9 +82,13 @@ _JOINT_BASE = 1 if _CLIENT_PROTOCOL >= 4 else 0
 setup_process(core=1, rt=False)   # GUI: own core, normal scheduling (only RTI is RT)
 
 
-# RTI process liveness tracking — compared each GUI refresh tick
-_prev_rti_tick  = -1
-_rti_stale_cnt  = 0   # consecutive refreshes with no tick change
+# RTI process liveness tracking — compared each GUI refresh tick (gui_status_bar_core.rti_alive): this page's memory
+# of the last loop tick seen and of the consecutive refreshes with no tick change
+_status_liveness = status_bar_core.new_liveness()
+
+# How THIS dashboard shows what a readout means. The part cores (gui_*_core.py) give a meaning with each status —
+# gui_page_core's ok / warning / fault / off — and never a colour.
+_STATUS_COLOUR = {"ok": "positive", "warning": "orange", "fault": "negative", "off": "grey"}
 
 # Refresh rates — tables and plots run on SEPARATE timers so each can be tuned
 # without affecting the other. Tables only need ~10 Hz to be readable (faster
@@ -94,28 +99,10 @@ TABLE_REFRESH_S  = 1.0 / TABLE_REFRESH_HZ
 PLOT_REFRESH_HZ  = 20
 PLOT_REFRESH_S   = 1.0 / PLOT_REFRESH_HZ
 
-# GUI loop timing
-_gui_last_t      = 0.0
-_gui_exec_last   = 0.0   # exec time of the previous iteration (ms)
-_gui_period_ema  = 0.0
-_gui_exec_ema    = 0.0
-_gui_period_peak = 0.0
-_gui_exec_peak   = 0.0
-_GUI_EMA_ALPHA   = 0.1   # smoothing factor for EMA
-
-# rti['rti_substate'] -> (badge text, quasar colour). Codes are owned by
-# motion/rti_handler.py::SUBSTATE_CODE; keep the two in step.
-_RTI_SUBSTATE_UI = {
-    0: ("NO PC PAIRED",   "grey"),
-    1: ("CONNECTED",      "blue"),      # streaming state, control not claimed
-    2: ("CONTROL ACTIVE", "positive"),  # PC is driving; timing rules enforced
-    3: ("STOPPING",       "warning"),   # clean release, holding position
-    4: ("STOPPED: ERROR", "negative"),  # timeout / packet loss, error latched
-}
-
-# Plot-loop timing (separate timer) — used for the FPS readout on the Plots tab.
-_plot_last_t      = 0.0
-_plot_period_ema  = 0.0
+# This page's refresh timing (the RT Diagnostics tab's GUI Loop card): gui_rt_diagnostics_core.tick_start / tick_end
+# around update_tables.
+_gui_timing = rt_diagnostics_core.new_timing()
+_GUI_EMA_ALPHA = rt_diagnostics_core.EMA_ALPHA   # the Plots loop's rate is smoothed the same way
 
 # ─── Activity Log: gui_activity_tab.py (2026-10-15) ────────────────────────────
 _ACTIVITY_LOG_SOURCES = {"RTI": str(ACTIVITY_RTI_LOG), "EXEC": str(ACTIVITY_EXEC_LOG),
@@ -205,83 +192,61 @@ async def handle_take_control():
     Taking control does NOT stop what the previous holder already queued: ownership gates
     NEW commands only. The dialog says so, because "take control" reads as "and stop them".
     """
-    # The holder's label is a client's own name: shown as plain text in the Markdown below (review G9, 2026-11-20 — raw
-    # HTML in a name passed through). Defined here, not imported: the dashboard re-runs this script per page load
-    # while imported modules stay as first imported, so a new import would break page loads until a GUI restart.
-    import html as _html
-    import re as _re
-    holder = _ctl_view["holder"] or "another client"
-    holder = _re.sub(r"([\\`*_{}\[\]()#+\-.!|~])", r"\\\1", _html.escape(str(holder), quote=False))
-    gate = bool(float(shared_data.rti["force_confirm_enabled"][0]) >= 0.5)
+    # What the dialog says is status_bar_core.takeover_question: the holder's label is a client's own name, shown as
+    # plain text in the Markdown below (review G9, 2026-11-20 — raw HTML in a name passed through), and whether the
+    # control box will ask (takeover approval).
+    question = status_bar_core.takeover_question(_page, shared_data)
     with ui.dialog() as dlg, ui.card().classes("max-w-xl"):
         ui.label("Take control?").classes("text-lg font-bold")
-        ui.markdown(
-            f"**{holder}** holds control and may be running a program.\n\n"
-            "Taking control does **not** stop anything it already queued — press Stop "
-            "first if that matters."
-            + ("\n\nThe **control box will ask for confirmation**: hold B2 to allow, "
-               "tap B1 to deny. This waits up to 20 s." if gate else
-               "\n\nTakeover approval is OFF, so this takes effect immediately.")
-        ).classes("text-sm")
+        ui.markdown(question["text"]).classes("text-sm")
         with ui.row().classes("gap-2 justify-end w-full mt-2"):
             ui.button("Cancel", on_click=lambda: dlg.submit(False)).props("outline")
             ui.button("Take control", on_click=lambda: dlg.submit(True)).props("color=orange")
     if not await dlg:
         return
-    ui.notify("Waiting for approval at the control box…" if gate else "Taking control…",
-              type="info")
+    ui.notify(question["waiting"], type="info")
     # Own thread, NOT the ordered queue: this can block for the whole confirmation window,
     # and Disable / jog-stop must never sit behind it (page_core.take_control).
     page_core.take_control(_page)
 
 
 def handle_release_control():
-    _exec(lambda r: r.release_control(), "release_control")
+    status_bar_core.release_control(_page)
 
 
-def handle_enable():       _exec(lambda r: r.enable(), "enable")
-def handle_disable():      _exec(lambda r: r.disable(), "disable")
-def handle_home():         _exec(lambda r: r.home(), "home")
-def handle_enter_exec():   _exec(lambda r: r.enter_exec_mode(), "enter_exec_mode")
-def handle_exit_exec():    _exec(lambda r: r.enter_idle_mode(), "enter_idle_mode")
+# The top row's commands: each is gui_status_bar_core's (what it sends, and that Disable is never held back).
+def handle_enable():       status_bar_core.enable(_page)
+def handle_disable():      status_bar_core.disable(_page)
+def handle_home():         status_bar_core.home(_page)
+def handle_enter_exec():   status_bar_core.enter_exec(_page)
+def handle_exit_exec():    status_bar_core.exit_exec(_page)
 
 
 # Named poses (2026-11-30, robotics/named_poses.py, TODO/named_poses_plan.md): the top row's "Go to". The list is the
-# robot XML's, read like the rest of this page (_xml_cfg); the move itself is the executor's move_to_named_pose.
-GO_TO_SPEED_PCT = 20.0          # % of the joint speed limits: a pose move from the dashboard is never a fast one
+# robot XML's, read like the rest of this page (_xml_cfg); the move itself is the executor's move_to_named_pose, at
+# status_bar_core.GO_TO_SPEED_PCT (20 % of the joint speed limits: a pose move from the dashboard is never a fast one).
 
 
 def _named_poses_deg():
-    from robotics.named_poses import named_poses_deg
-    try:
-        return named_poses_deg(_xml_cfg or {})
-    except (KeyError, TypeError, ValueError):
-        return {}
+    return status_bar_core.named_poses(_xml_cfg)
 
 
 async def handle_go_to_pose(name):
     """Move the arm to a named pose: asks first (the target in degrees), then EXEC if needed + the move at
-    GO_TO_SPEED_PCT. Needs the arm homed, as every absolute move does."""
-    pose = _named_poses_deg().get(name)
-    if pose is None:
-        ui.notify(f"This robot has no named pose {name!r}.", type="warning")
+    status_bar_core.GO_TO_SPEED_PCT. Needs the arm homed, as every absolute move does."""
+    poses = _named_poses_deg()
+    refusal = status_bar_core.go_to_refusal(shared_data, poses, name)
+    if refusal:
+        message, kind = refusal
+        if kind == "negative":
+            ui.notify(message, type=kind, timeout=10000)       # not homed: the note stays 10 s
+        else:
+            ui.notify(message, type=kind)
         return
-    if shared_data.homed_state.get() != "HOMED":
-        ui.notify("The robot is NOT HOMED, so it cannot be moved to a pose. Home it first.", type="negative",
-                  timeout=10000)
+    title, text = status_bar_core.go_to_question(name, poses[name])
+    if not await _fw_confirm(title, text, ok_text="MOVE", color="primary"):
         return
-    pretty = ", ".join(f"{v:.1f}" for v in pose)
-    if not await _fw_confirm(f"Move the arm to {name}?",
-                             f"Target (degrees): {pretty}\nSpeed: {GO_TO_SPEED_PCT:.0f} % of the joint limits.\n\n"
-                             "The arm will move. Make sure its path is clear.",
-                             ok_text="MOVE", color="primary"):
-        return
-
-    def _go(r):
-        if (r.get_status() or {}).get("mode") != "EXEC":
-            r.enter_exec_mode(wait=True)
-        r.move_to_named_pose(name, speed=GO_TO_SPEED_PCT)
-    _exec(_go, f"move_to_named_pose({name})")
+    status_bar_core.go_to_pose(_page, name)
 
 def handle_clear_errors():
     """Signal RTI to wipe the error latch. Any still-active errors re-latch next tick.
@@ -290,27 +255,24 @@ def handle_clear_errors():
     MOTION ABORT (a failed queued move stops the program until cleared). The shared-memory
     write stays: it works even when the executor is down, which is the point of it. RTI may
     therefore see two clears in a row — harmless, the second only restarts the settle wait.
+    Both, in that order, and not as a person's action for the idle clock: status_bar_core.clear_errors.
     """
-    shared_data.clear_error_signal.set("1")
-    _page_sender().submit(lambda r: r.clear_errors(wait=False), "clear_errors")
+    status_bar_core.clear_errors(_page, shared_data)
 
 def handle_reset_loop_stats():
     """Signal RTI to zero the since-start loop-timing peaks (max period/exec/jitter,
     overrun count) and the rolling p95/p99 window. The p95/p99 values themselves
     don't need this to stay meaningful (they're always a rolling last-500-tick
     window) — this is for the "since start" peaks, which otherwise persist across
-    RTI restarts (same shared-memory segment, re-attached not recreated)."""
-    shared_data.loop_stats_reset_signal.set("1")
+    RTI restarts (same shared-memory segment, re-attached not recreated). gui_rt_diagnostics_core.reset_loop_stats."""
+    rt_diagnostics_core.reset_loop_stats(shared_data)
 
 
 def handle_reload_filters():
     """Rebuild the signal filters from config/filters.xml — hot reload, no restart, no re-home. Edit the tau/type
-    in the XML, click this, see it live. Since 2026-10-04 this goes through command_executor (`reload_filters`):
-    the executor parses the file and hands RTI the spec table, so RTI reads no file in its loop; each filter's
-    internal state resets, so a brief (~one filter window) transient is expected right after. A malformed file is
-    refused and the filters in force stay."""
-    _exec(lambda r: r.reload_filters(), "reload_filters")
-    ui.notify("Reloading signal filters from config/filters.xml", type="info")
+    in the XML, click this, see it live (gui_filters_core.reload)."""
+    filters_core.reload(_page)
+    ui.notify(filters_core.RELOADING_MESSAGE, type="info")
 
 _sw_estop_btn = None  # set after UI is built
 
@@ -326,9 +288,8 @@ async def handle_limp_toggle():
     Its purpose is diagnostic: with every motor commanded by nothing, anything
     still moving or buzzing is the driver's own firmware rather than the runtime.
     """
-    mode = shared_data.robot_mode.get()
-    if mode == "SAFETY_STOP":
-        _exec(lambda r: r.release_safety_stop(), "release_safety_stop")
+    if status_bar_core.motors_are_off(shared_data):
+        status_bar_core.restore_motors(_page)
         return
 
     with ui.dialog() as dlg, ui.card().classes("max-w-xl"):
@@ -348,17 +309,15 @@ async def handle_limp_toggle():
                       on_click=lambda: dlg.submit(True)).props("color=red")
     if not await dlg:
         return
-    _exec(lambda r: r.safety_stop(), "safety_stop")
+    status_bar_core.cut_motors(_page)
 
 
 def handle_sw_estop_toggle():
     """Toggle software e-stop. Assert if inactive, release if active."""
-    current = int(shared_data.rti["software_estop"][0])
-    shared_data.rti["software_estop"][0] = 0 if current else 1
+    active = status_bar_core.toggle_sw_estop(shared_data)      # straight to shared memory: no executor needed
     if _sw_estop_btn is not None:
-        active = bool(shared_data.rti["software_estop"][0])
         _sw_estop_btn.props("color=orange" if active else "color=red size=sm")
-        _sw_estop_btn.text = "Release E-Stop" if active else "SW E-STOP"
+        _sw_estop_btn.text = status_bar_core.sw_estop_text(active)
 
 # ─────────────────────────────────────────────────────────────
 # Column definitions
@@ -396,30 +355,10 @@ info_columns = [
 ]
 
 
-def _fmt_kt_src(value):
-    """Where a Kt value actually came from: read off the motor over CAN, or the XML fallback
-    (motor didn't answer, or kt_source=xml). Resolved once at startup by utility/kt_init.py."""
-    return "CAN" if float(value) else "XML"
-
-
 IDLE_TOOLTIP = ("What the drive does when it is idle (disabled, Idle, a watchdog trip), as the drive reports it: "
                 "brake = its windings are shorted, so it resists being turned and slows to a stop, but it does not "
                 "hold a position; coast = it turns freely. --- = not read yet, or firmware before 109.")
 
-
-def _fmt_board(arr, i=0):
-    """A drive's board id (parameter 86, 2026-11-16) as 8 hex digits; --- when not read (0) or no field yet."""
-    if arr is None or not int(arr[i]):
-        return "---"
-    return f"{int(arr[i]) & 0xFFFFFFFF:08X}"
-
-
-def _fmt_idle(arr, i=0):
-    """A drive's idle behaviour from shared memory (data/update_shared_data.idle_brake_code). `arr` is None while a
-    dashboard started before the field existed runs (shared memory modules stay as first imported)."""
-    if arr is None:
-        return "---"
-    return {2: "brake", 1: "coast"}.get(int(arr[i]), "---")
 
 error_columns = [
     {'name': 'joint', 'label': 'Joint',      'field': 'joint'},
@@ -494,12 +433,6 @@ pid_columns = [
     {'name': 'vlim',     'label': 'V Limit (mV)',   'field': 'vlim'},
 ]
 
-
-def _fmt_vlim(value):
-    """Voltage limit for the config tables. 0 is the driver's "use VBUS" mode, not a 0 mV limit —
-    show it as such rather than a bare zero."""
-    return "VBUS" if float(value) == 0.0 else f"{float(value):.0f}"
-
 # ─────────────────────────────────────────────────────────────
 # STATUS BAR  (always visible, top of page)
 # ─────────────────────────────────────────────────────────────
@@ -565,27 +498,24 @@ with ui.card().classes("w-full mb-2"):
         def _handle_grav_comp_toggle():
             # the robot's state, not this page's (2026-11-18, review G4: the button always started "ON" and toggled a
             # page flag — after a reload, or on a second page, a click sent the same state again)
-            enabled = not (shared_data.rti["gravity_comp_enabled"][0] > 0.5)
-            _exec(lambda r: r.set_gravity_comp(enabled), "gravity_comp")
+            enabled = status_bar_core.toggle_gravity_comp(_page, shared_data)
             _grav_comp_btn.props(f"color={'positive' if enabled else 'grey'}")
-            _grav_comp_btn.set_text("Grav Comp ON" if enabled else "Grav Comp OFF")
+            _grav_comp_btn.set_text(status_bar_core.switch("Grav Comp", enabled)["text"])
         _grav_comp_btn = ui.button("Grav Comp ON", icon="downhill_skiing",
                                    on_click=_handle_grav_comp_toggle).props("color=positive outline size=sm")
 
         # Inertia / Coriolis feedforward on the commanded motion (2026-10-10, utility/mode_dispatch._add_dynamics_ff):
         # two switches, starting as system.xml <dynamics_feedforward> says (ON as shipped). The buttons read the ROBOT's
-        # state (synced in update_tables), so they stay right when a script toggles them.
-        def _dyn_toggle(key, cmd, call):
-            enabled = not (shared_data.rti[key][0] > 0.5)
-            _exec(lambda r: call(r, enabled), cmd)
+        # state (synced in _refresh_status_bar), so they stay right when a script toggles them; a click asks for the
+        # opposite of it (status_bar_core.toggle_inertia_comp / toggle_coriolis_comp).
         _inertia_btn = ui.button("Inertia OFF", icon="speed",
-                                 on_click=lambda: _dyn_toggle("inertia_comp_enabled", "inertia_comp",
-                                                              lambda r, e: r.set_inertia_comp(e))).props("color=grey outline size=sm")
+                                 on_click=lambda: status_bar_core.toggle_inertia_comp(_page, shared_data)
+                                 ).props("color=grey outline size=sm")
         _inertia_btn.tooltip("Inertia feedforward M(q)·q̈ on the commanded motion — EXEC, JOG, RTI position/velocity. "
                              "Not in freedrive, holds, homing or RTI torque commands. Start state: system.xml <dynamics_feedforward>.")
         _coriolis_btn = ui.button("Coriolis OFF", icon="sync_alt",
-                                  on_click=lambda: _dyn_toggle("coriolis_comp_enabled", "coriolis_comp",
-                                                               lambda r, e: r.set_coriolis_comp(e))).props("color=grey outline size=sm")
+                                  on_click=lambda: status_bar_core.toggle_coriolis_comp(_page, shared_data)
+                                  ).props("color=grey outline size=sm")
         _coriolis_btn.tooltip("Coriolis / centripetal feedforward C(q, q̇)·q̇ on the commanded motion — same modes as "
                               "Inertia. Start state: system.xml <dynamics_feedforward>.")
 
@@ -606,10 +536,8 @@ with ui.card().classes("w-full mb-2"):
             _pl_z = ui.number("z mm", value=0.0, step=1, format="%.0f").props("dense outlined").classes("w-20")
 
             def _apply_payload():
-                m = float(_pl_mass.value or 0.0)
-                com = tuple(float(v.value or 0.0) / 1000.0 for v in (_pl_x, _pl_y, _pl_z))
-                _exec(lambda r: r.set_payload(m, com), "set_payload")
-                ui.notify(f"Payload {m:.3f} kg at ({com[0]*1000:.0f}, {com[1]*1000:.0f}, {com[2]*1000:.0f}) mm requested", type="info")
+                ui.notify(status_bar_core.set_payload(_page, _pl_mass.value, (_pl_x.value, _pl_y.value, _pl_z.value)),
+                          type="info")
 
             _pl_btn = ui.button("Apply", icon="fitness_center", on_click=_apply_payload).props("size=sm outline") \
                 .tooltip("Declare the part the gripper holds (tool frame: +z out of the flange). 0 = gripper alone. "
@@ -623,26 +551,17 @@ with ui.card().classes("w-full mb-2"):
         # Physical confirmation for a FORCED control takeover (arbitration plan 4.4).
         # Reads its initial state from shared memory rather than assuming, so the button
         # never shows OFF while the robot is actually enforcing it.
-        _fc_state = [bool(float(shared_data.rti["force_confirm_enabled"][0]) >= 0.5)]
-
-        def _fc_label(on):
-            return "Takeover approval ON" if on else "Takeover approval OFF"
+        _fc_state = [status_bar_core.force_confirm_enabled(shared_data)]
 
         def _handle_force_confirm_toggle():
             _fc_state[0] = not _fc_state[0]
             on = _fc_state[0]
-            _exec(lambda r: r.set_force_confirm(on), "set_force_confirm")
+            message, kind = status_bar_core.set_force_confirm(_page, on)
             _fc_btn.props(f"color={'positive' if on else 'grey'}")
-            _fc_btn.set_text(_fc_label(on))
-            ui.notify(
-                "Takeover approval ON: taking control away from a program that holds it now needs "
-                "B2 held on the control box."
-                if on else
-                "Takeover approval OFF: any program or PC on the network can take control away "
-                "from another at once, without anyone at the robot agreeing.",
-                type="positive" if on else "warning")
+            _fc_btn.set_text(status_bar_core.force_confirm_label(on))
+            ui.notify(message, type=kind)
 
-        _fc_btn = ui.button(_fc_label(_fc_state[0]), icon="touch_app",
+        _fc_btn = ui.button(status_bar_core.force_confirm_label(_fc_state[0]), icon="touch_app",
                             on_click=_handle_force_confirm_toggle) \
             .props(f"color={'positive' if _fc_state[0] else 'grey'} outline size=sm")
         _fc_btn.tooltip("Click to switch. The ? next to it explains what it does.")
@@ -698,48 +617,18 @@ with ui.card().classes("w-full mb-2"):
 # Read live jog config from shared memory so a fresh GUI tab reflects whatever
 # RTI currently has — XML defaults at boot, or whatever the user last set.
 # RTI writes these via JogHandler._mirror_all_to_shared_memory + set_* methods.
-_PROFILE_IDX_TO_NAME = {0: 'trapezoidal', 1: 'scurve'}
-_CONTROL_IDX_TO_NAME = {0: 'pid',         1: 'pd'}
-
-_initial_speed_pct    = float(shared_data.rti['jog_speed_pct'][0])
-_initial_accel_time   = float(shared_data.rti['jog_accel_time'][0])
-_initial_jerk_factor  = float(shared_data.rti['jog_jerk_factor'][0])
-_initial_profile      = _PROFILE_IDX_TO_NAME.get(int(shared_data.rti['jog_profile_idx'][0]),  'scurve')
-_initial_control_mode = _CONTROL_IDX_TO_NAME.get(int(shared_data.rti['jog_control_mode'][0]), 'pid')
-
-# Safety fallback: if RTI hasn't started yet, shared memory reads as 0 — use
-# the XML-equivalent defaults so the GUI is usable in isolation.
-if _initial_speed_pct   <= 0.0: _initial_speed_pct   = 0.20
-if _initial_accel_time  <= 0.0: _initial_accel_time  = 0.55
-if _initial_jerk_factor <= 0.0: _initial_jerk_factor = 3.0
-
-_jog_state = {
-    'speed_pct':    _initial_speed_pct,
-    'accel_time':   _initial_accel_time,
-    'profile':      _initial_profile,
-    'jerk_factor':  _initial_jerk_factor,
-    'control_mode': _initial_control_mode,
-}
-
-def _jog_start(joint_idx, direction):
-    # Gate the START only. The release path (_jog_stop) must ALWAYS go through, and this is
-    # why the card is dimmed with opacity and not pointer-events:none — a card that stopped
-    # receiving the mouse-up because control changed hands mid-press would leave the arm
-    # jogging with no way for its own button to end it.
-    if _ctl_view["other"]:
-        return False
-    speed = _jog_state['speed_pct'] * 100.0          # the slider's fraction; jog() takes percent (protocol 2)
-    _exec(lambda r: r.jog(joint_idx + _JOINT_BASE, direction, speed), "jog_set")
-    return True
-
-def _jog_stop():
-    _exec(lambda r: r.jog_stop(), "jog_stop")
+# This page's jog state (gui_jog_core.new_jog): those settings — with the XML-equivalent defaults while RTI has not
+# started and shared memory reads 0, so the GUI is usable in isolation — and whether this page holds a jog. Starting
+# a jog is gated by who holds control (jog_core.start). The release path (jog_core.stop) must ALWAYS go through, and
+# this is why the card is dimmed with opacity and not pointer-events:none — a card that stopped receiving the mouse-up
+# because control changed hands mid-press would leave the arm jogging with no way for its own button to end it.
+_jog = jog_core.new_jog(shared_data, _JOINT_BASE)
 
 
 def _left_button(e):
     """A mouse event from the LEFT button (a right press opened the context menu and its release never came: the jog
     ran on — 2026-11-18 review G3)."""
-    return not isinstance(getattr(e, "args", None), dict) or e.args.get("button", 0) == 0
+    return jog_core.left_button(e)
 
 
 # The held jog's keep-alive from the browser (2026-11-18 review G3; gui_jog_keepalive.py): every element with the
@@ -753,103 +642,85 @@ except Exception:                                   # noqa: BLE001 — a page wi
 with ui.card().classes("w-full mb-2") as _jog_card:
     with ui.row().classes("items-center gap-3 flex-wrap px-3 py-2"):
         ui.label("Jog").classes("font-bold text-sm text-gray-500 uppercase tracking-wide")
-        ui.button("Enter JOG", icon="open_with",
-                  on_click=lambda: _exec(lambda r: r.enter_jog_mode(), "enter_jog_mode")
+        ui.button("Enter JOG", icon="open_with", on_click=lambda: jog_core.enter(_page)
                   ).props("color=primary outline size=sm")
-        ui.button("Exit JOG", icon="close",
-                  on_click=lambda: _exec(lambda r: r.enter_idle_mode(), "enter_idle_mode")
+        ui.button("Exit JOG", icon="close", on_click=lambda: jog_core.leave(_page)
                   ).props("color=grey outline size=sm")
         ui.separator().props("vertical")
         ui.label("Speed:").classes("text-sm text-gray-500")
-        _speed_init = int(round(_initial_speed_pct * 100))
+        _speed_init = int(round(_jog['speed_pct'] * 100))
         _jog_speed_slider = ui.slider(min=1, max=100, value=_speed_init).classes("w-36")
         _jog_speed_label  = ui.label(f"{_speed_init}%").classes("text-sm font-mono w-8")
 
         def _on_jog_speed(e):
-            _jog_state['speed_pct'] = e.args / 100.0
-            _jog_speed_label.set_text(f"{e.args}%")
+            jog_core.set_speed(_jog, e.args)
+            _jog_speed_label.set_text(jog_core.speed_text(e.args))
             _refresh_jog_speed_labels()
         _jog_speed_slider.on('update:model-value', _on_jog_speed)
 
         ui.separator().props("vertical")
         ui.label("Accel:").classes("text-sm text-gray-500")
-        _accel_init = int(round(_initial_accel_time * 100))
+        _accel_init = int(round(_jog['accel_time'] * 100))
         _jog_accel_slider = ui.slider(min=5, max=400, value=_accel_init).classes("w-36")
-        _jog_accel_label  = ui.label(f"{_initial_accel_time:.2f}s").classes("text-sm font-mono w-12")
+        _jog_accel_label  = ui.label(f"{_jog['accel_time']:.2f}s").classes("text-sm font-mono w-12")
 
         def _on_jog_accel(e):
-            t = e.args / 100.0
-            _jog_state['accel_time'] = t
-            _jog_accel_label.set_text(f"{t:.2f}s")
-            _exec(lambda r: r.set_jog_accel(t), "jog_accel")
+            _jog_accel_label.set_text(jog_core.accel_text(e.args))
+            jog_core.set_accel(_page, _jog, e.args)
         _jog_accel_slider.on('update:model-value', _on_jog_accel)
 
         ui.separator().props("vertical")
         ui.label("Profile:").classes("text-sm text-gray-500")
 
         def _on_jog_profile(e):
-            _jog_state['profile'] = e.value
-            _exec(lambda r: r.set_jog_profile(e.value), "jog_profile")
+            jog_core.set_profile(_page, _jog, e.value)
         _jog_profile_toggle = ui.toggle({'trapezoidal': 'TRAPEZOIDAL', 'scurve': 'S-CURVE'},
-                                        value=_initial_profile, on_change=_on_jog_profile)
+                                        value=_jog['profile'], on_change=_on_jog_profile)
 
         with ui.row().classes("items-center gap-2") as _jog_jerk_row:
             ui.separator().props("vertical")
             ui.label("Jerk:").classes("text-sm text-gray-500")
-            _jerk_init = int(round(_initial_jerk_factor * 10))
+            _jerk_init = int(round(_jog['jerk_factor'] * 10))
             _jog_jerk_slider = ui.slider(min=5, max=200, value=_jerk_init).classes("w-28")
-            _jog_jerk_label  = ui.label(f"{_initial_jerk_factor:.1f}×").classes("text-sm font-mono w-8")
+            _jog_jerk_label  = ui.label(f"{_jog['jerk_factor']:.1f}×").classes("text-sm font-mono w-8")
         _jog_jerk_row.bind_visibility_from(_jog_profile_toggle, 'value', value='scurve')
 
         def _on_jog_jerk(e):
-            factor = e.args / 10.0
-            _jog_state['jerk_factor'] = factor
-            _jog_jerk_label.set_text(f"{factor:.1f}×")
-            _exec(lambda r: r.set_jog_jerk_factor(factor), "jog_jerk_factor")
+            _jog_jerk_label.set_text(jog_core.jerk_text(e.args))
+            jog_core.set_jerk_factor(_page, _jog, e.args)
         _jog_jerk_slider.on('update:model-value', _on_jog_jerk)
 
         ui.separator().props("vertical")
         ui.label("Control:").classes("text-sm text-gray-500")
 
         def _on_jog_control_mode(e):
-            if e.value == 'pd' and not (shared_data.rti["gravity_comp_enabled"][0] > 0.5):
-                # RTI refuses it too (robotics/jog.py); here so that the toggle does not stay on 'pd' (2026-12-15)
-                ui.notify("PD needs gravity compensation: switch Grav Comp on first", type="warning")
+            refusal = jog_core.set_control_mode(_page, _jog, shared_data, e.value)
+            if refusal:
+                # PD without gravity compensation: RTI refuses it too (robotics/jog.py); said here so that the toggle
+                # does not stay on 'pd' (2026-12-15)
+                ui.notify(refusal, type="warning")
                 e.sender.set_value('pid')
-                return
-            _jog_state['control_mode'] = e.value
-            _exec(lambda r: r.set_jog_control_mode(e.value), "jog_control_mode")
-        ui.toggle(['pid', 'pd'], value=_initial_control_mode, on_change=_on_jog_control_mode)
+        ui.toggle(['pid', 'pd'], value=_jog['control_mode'], on_change=_on_jog_control_mode)
 
     _jog_buttons = []  # list of {'neg': btn, 'pos': btn} — used by update_tables() for block indicators
 
-    # Tracks whether a jog button is currently held. Lets mouseleave act as a
-    # drag-off safety only when a button was actually pressed, instead of
+    # Whether a jog button is currently held is this page's jog state (_jog["pressed"], gui_jog_core). It lets
+    # mouseleave act as a drag-off safety only when a button was actually pressed, instead of
     # firing jog_stop every time the cursor passes over a button.
-    _jog_btn_pressed = {'active': False}
-
     def _jog_button_down(joint_idx, direction):
-        if _jog_start(joint_idx, direction):
-            _jog_btn_pressed['active'] = True
+        jog_core.button_down(_page, _jog, joint_idx, direction)
 
     def _jog_button_up():
-        if _jog_btn_pressed['active']:
-            _jog_btn_pressed['active'] = False
-            _jog_stop()
+        jog_core.button_up(_page, _jog)
 
     _jog_max_vel_rad   = [float(v) for v in _xml_cfg['joint_velocity_limit']]
-    _jog_ticks_per_rad = [
-        (2 ** int(_xml_cfg['motor_encoder'][i])) * float(_xml_cfg['gear_ratio'][i]) / (2.0 * math.pi)
-        for i in range(JOINTS)
-    ]
+    _jog_ticks_per_rad = jog_core.ticks_per_rad(_xml_cfg, JOINTS)
     _jog_speed_labels = []
 
     def _refresh_jog_speed_labels():
-        pct = _jog_state['speed_pct']
-        for i, lbl in enumerate(_jog_speed_labels):
-            rad_s  = pct * _jog_max_vel_rad[i]
-            tick_s = rad_s * _jog_ticks_per_rad[i]
-            lbl.set_text(f"{_ang(rad_s):.2f} {_ang_label('rad/s')} · {tick_s:.0f} t/s")
+        texts = jog_core.speed_texts(_jog, _jog_max_vel_rad, _jog_ticks_per_rad, _ang, _ang_label)
+        for lbl, text in zip(_jog_speed_labels, texts):
+            lbl.set_text(text)
 
     with ui.row().classes("gap-6 px-3 pb-3 flex-wrap"):
         for _ji in range(6):
@@ -870,28 +741,15 @@ with ui.card().classes("w-full mb-2") as _jog_card:
                 )
     _refresh_jog_speed_labels()
 
-    _JOYSTICK_DEADZONE = 0.04  # ignore x within this fraction of full range
-
-    # A joystick held at a FIXED deflection sends no move events but the joint keeps jogging, so
-    # "no recent command" is not "idle" for it: the idle release must see it as active.
-    _joystick_active = [False]
-
+    # The joysticks (gui_jog_core.joystick_move / joystick_end: the dead zone, the percent, the gate on who holds
+    # control — and the stop that is never gated). A joystick held at a FIXED deflection sends no move events but the
+    # joint keeps jogging, so "no recent command" is not "idle" for it: the idle release sees it as active
+    # (_jog["joystick"]).
     def _joystick_end(e):
-        _joystick_active[0] = False
-        _exec(lambda r: r.jog_stop(), "jog_stop")
+        jog_core.joystick_end(_page, _jog)
 
     def _on_joystick_move(e, joint_idx):
-        x = e.x  # nipplejs vector component: -1.0 (full left) … +1.0 (full right)
-        if abs(x) < _JOYSTICK_DEADZONE:
-            _joystick_active[0] = False
-            _exec(lambda r: r.jog_stop(), "jog_stop")
-            return
-        if _ctl_view["other"]:
-            return          # start/continue is gated; the stop above and on_end never are
-        _joystick_active[0] = True
-        direction = 1 if x > 0 else -1
-        speed_pct = min(abs(x), 1.0) * 100.0          # jog() takes percent (command protocol 2)
-        _exec(lambda r: r.jog(joint_idx + _JOINT_BASE, direction, speed_pct), "jog_set")
+        jog_core.joystick_move(_page, _jog, e.x, joint_idx)   # e.x: nipplejs vector component, -1.0 … +1.0
 
     ui.separator()
     with ui.row().classes("gap-5 px-3 pt-1 pb-3 flex-wrap"):
@@ -1016,72 +874,22 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
         # In firmware mode, RTI sends Send_gripper_data_pack every tick with
         # activate forced to 1. To take the firmware path offline, flip the
         # mode toggle to MOTOR. The action flag below toggles movement vs hold.
-        _gripper_cmd_state = {'position': 0, 'speed': 100, 'current': 200,
-                              'action': 0,
-                              'last_dir': 0}  # +1 closing, -1 opening (set on each move)
-
-        def _send_gripper_cmd(position, label="gripper_set"):
-            s = _gripper_cmd_state
-            # Snapshot the fields NOW — the worker runs the call later and the shared state
-            # dict is mutated by _gr_move/_gr_stop, so a captured dict could send stale values.
-            pos, spd, cur, act = int(position), s['speed'], s['current'], s['action']
-            _exec(lambda r: r.set_gripper(pos, spd, cur, act), label)
+        # This page's sliders, its last command and the Mode toggle's bookkeeping; what each control sends is
+        # gui_gripper_core's (Stop holds the jaws where they are, Idle releases them, a toggle set from code sends
+        # nothing: review G7).
+        _gripper = gripper_core.new_gripper()
 
         def _gr_move(pos):
-            # Open/Close pass 0/255 (the full stroke on gripper firmware 110, 2026-11-16); Goto passes the slider's tracked value.
-            # We do NOT write `position` into _gripper_cmd_state — that field is
-            # owned by the slider so Goto always reflects the slider, not the
-            # last hard-coded button target.
-            target = int(pos)
-            current = int(shared_data.gripper['gripper_position'][0])
-            _gripper_cmd_state['last_dir'] = 1 if target > current else (-1 if target < current else 0)
-            _gripper_cmd_state['action']   = 1
-            _send_gripper_cmd(target)
+            gripper_core.move(_page, _gripper, shared_data, pos)
 
         def _gr_idle():
-            # RELEASE. action=0 drops the firmware into its "Idle or disabled" branch:
-            # velocity setpoint 0, and on a Spectral BLDC board the output stage is
-            # switched off as well (SLEEP/RESET LOW), so the jaws go limp and can be
-            # moved by hand. A STEPFOC board has no such lines and settles into a
-            # velocity-0 hold instead — no active command either way, but only the
-            # Spectral one is genuinely draggable. RTI announces this to the firmware
-            # and then holds the bus quiet with empty polls.
-            _gripper_cmd_state['last_dir'] = 0
-            _gripper_cmd_state['action'] = 0
-            _send_gripper_cmd(_gripper_cmd_state['position'], "gripper_stop")
+            gripper_core.idle(_page, _gripper)
 
         def _gr_stop():
-            # HALT IN PLACE — hold the jaws exactly where they are.
-            #
-            # The firmware has no graceful stop primitive. Its only stop is the ESTOP
-            # bit, and that LATCHES A FAULT (motor_control.cpp sets estop_error = 1 and
-            # controller.Error = 1), which would then need clearing before the gripper
-            # worked again. Not what a Stop button should do.
-            #
-            # So stop is done host-side: re-target the position the jaws are at RIGHT
-            # NOW, keeping action=1. The firmware is already within tolerance of that
-            # target, so it holds there instead of continuing to the old one.
-            here = int(shared_data.gripper['gripper_position'][0])
-            if not 1 <= here <= 254:
-                # No trustworthy reading (an uncalibrated gripper reports 0). Releasing
-                # is the safe fallback — commanding 0 would be read as FULLY OPEN and
-                # drive the jaws instead of stopping them.
-                _gr_idle()
-                return
-            _gripper_cmd_state['last_dir'] = 0
-            _gripper_cmd_state['action'] = 1
-            _send_gripper_cmd(here, "gripper_stop")
+            gripper_core.stop(_page, _gripper, shared_data)
 
-        # Review G7 (2026-11-19): setting the toggle from code fires this same handler, so the 10 Hz display sync sent a
-        # command nobody clicked — a NO_GRIPPER error right after a gripper swap (the executor still had the old tool),
-        # control taken for 5 s on opening the tab, and a click undone before the robot confirmed it. Only a click
-        # sends now; after one the sync waits GRIPPER_MODE_CONFIRM_S for the robot to follow.
         def _on_gripper_ctrl_mode(e):
-            if _grp_mode_sync['syncing']:
-                return                                  # the display following the robot, not a click
-            _grp_mode_sync['clicked_at'] = time.monotonic()
-            mode = 2 if e.value == 'firmware' else 1
-            _exec(lambda r: r.set_gripper_ctrl_mode(mode), "gripper_ctrl_mode")
+            gripper_core.set_mode(_page, _gripper, e.value, time.monotonic())
 
         with ui.card().classes("w-full mb-3"):
             with ui.row().classes("items-center gap-3 flex-wrap px-3 py-2"):
@@ -1092,13 +900,13 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                 ui.separator().props("vertical")
                 ui.button("Open",  icon="open_in_full",  on_click=lambda: _gr_move(0)  ).props("color=primary outline size=sm")
                 ui.button("Close", icon="close_fullscreen",on_click=lambda: _gr_move(255)).props("color=primary outline size=sm")
-                ui.button("Goto",  icon="play_arrow",    on_click=lambda: _gr_move(_gripper_cmd_state['position'])).props("color=primary outline size=sm")
+                ui.button("Goto",  icon="play_arrow",    on_click=lambda: gripper_core.goto(_page, _gripper, shared_data)).props("color=primary outline size=sm")
                 ui.button("Stop",  icon="stop",          on_click=_gr_stop      ).props("color=warning outline size=sm") \
                     .tooltip("Halt in place — holds the jaws where they are (still gripping)")
                 ui.button("Idle",  icon="power_settings_new", on_click=_gr_idle ).props("color=warning outline size=sm") \
                     .tooltip("Release — no active command. Limp on SSG48, velocity-0 hold on MSG")
                 ui.separator().props("vertical")
-                ui.button("Calibrate", icon="straighten", on_click=lambda: _exec(lambda r: r.gripper_calibrate(), "gripper_calibrate")).props("color=secondary outline size=sm")
+                ui.button("Calibrate", icon="straighten", on_click=lambda: gripper_core.calibrate(_page)).props("color=secondary outline size=sm")
 
             with ui.row().classes("items-center gap-3 flex-wrap px-3 pb-1"):
                 ui.label("Status:").classes("text-sm text-gray-500")
@@ -1109,8 +917,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                 _gr_pos_slider = ui.slider(min=0, max=255, value=0).classes("w-40")
                 _gr_pos_label  = ui.label("0").classes("text-sm font-mono w-10")
                 def _on_gr_pos(e):
-                    _gripper_cmd_state['position'] = int(e.args)
-                    _gr_pos_label.set_text(str(int(e.args)))
+                    _gr_pos_label.set_text(gripper_core.set_slider(_gripper, "position", e.args))
                 _gr_pos_slider.on('update:model-value', _on_gr_pos)
 
                 ui.separator().props("vertical")
@@ -1118,8 +925,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                 _gr_spd_slider = ui.slider(min=0, max=255, value=100).classes("w-40")
                 _gr_spd_label  = ui.label("100").classes("text-sm font-mono w-10")
                 def _on_gr_spd(e):
-                    _gripper_cmd_state['speed'] = int(e.args)
-                    _gr_spd_label.set_text(str(int(e.args)))
+                    _gr_spd_label.set_text(gripper_core.set_slider(_gripper, "speed", e.args))
                 _gr_spd_slider.on('update:model-value', _on_gr_spd)
 
                 ui.separator().props("vertical")
@@ -1127,8 +933,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                 _gr_cur_slider = ui.slider(min=1, max=1500, value=200).classes("w-40")   # set_gripper: 1 mA up (2026-10-24)
                 _gr_cur_label  = ui.label("200").classes("text-sm font-mono w-12")
                 def _on_gr_cur(e):
-                    _gripper_cmd_state['current'] = int(e.args)
-                    _gr_cur_label.set_text(str(int(e.args)))
+                    _gr_cur_label.set_text(gripper_core.set_slider(_gripper, "current", e.args))
                 _gr_cur_slider.on('update:model-value', _on_gr_cur)
 
 
@@ -1338,34 +1143,14 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             # The control loop's delay per joint, ON REQUEST (2026-10-25): the button runs tools/loop_delay.py, which
             # records the bus with candump and RTI's read times from its trace — RTI does nothing for it. Until then RTI
             # measured it live (utility/loop_delay_meter.py) and its socket-filter switches stalled the tick now and then.
-            _LOOP_DELAY_TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "loop_delay.py")
-            _LOOP_DELAY_S = 3
-
-            def _loop_delay_text(res):
-                if not res.get("ok"):
-                    return f"cannot measure: {res.get('error', 'no answer')}"
-                parts = [f"{name} {s['med']:.1f}/{s['max']:.1f}" if s.get("n") else f"{name} —"
-                         for name, s in res["joints"].items()]
-                return ("   ".join(parts) + f"   (median / max, {res['ticks']} ticks, "
-                        f"{res['measured_utc'][11:19]} UTC, order: {res['order']})")
-
             async def _measure_loop_delay():
                 loop_delay_button.disable()
-                loop_delay_label.text = f"measuring for {_LOOP_DELAY_S} s ..."
+                loop_delay_label.text = f"measuring for {rt_diagnostics_core.LOOP_DELAY_S} s ..."
                 try:
-                    proc = await asyncio.create_subprocess_exec(
-                        sys.executable, _LOOP_DELAY_TOOL, "--seconds", str(_LOOP_DELAY_S), "--json",
-                        stdin=asyncio.subprocess.DEVNULL,
-                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-                    out, err = await asyncio.wait_for(proc.communicate(), timeout=_LOOP_DELAY_S + 20)
-                    text = out.decode(errors="replace").strip()
-                    res = json.loads(text.splitlines()[-1]) if text else {
-                        "ok": False, "error": err.decode(errors="replace").strip()[-200:] or "no output"}
-                except Exception as exc:
-                    res = {"ok": False, "error": str(exc)}
+                    res = await rt_diagnostics_core.measure_loop_delay()
                 finally:
                     loop_delay_button.enable()
-                loop_delay_label.text = _loop_delay_text(res)
+                loop_delay_label.text = rt_diagnostics_core.loop_delay_text(res)
 
             with ui.row().classes("items-center gap-1 no-wrap mt-2 font-mono text-sm"):
                 ui.label("Loop delay (ms)")
@@ -1376,7 +1161,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                         ui.label(
                             "Per joint: from the moment the joint's CAN reply (its position, speed, current) "
                             "arrives to the moment the CAN command RTI computed from that reply leaves. Measured "
-                            f"when you press Measure, never on its own: for {_LOOP_DELAY_S} s a separate process "
+                            f"when you press Measure, never on its own: for {rt_diagnostics_core.LOOP_DELAY_S} s a separate process "
                             "records the CAN bus (candump: the replies and our commands with the kernel's times) "
                             "and RTI's CAN read times from its trace; median / max over those ticks. RTI does "
                             "nothing for it (tools/loop_delay.py; the same from a terminal).")
@@ -1397,7 +1182,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                             "depend on it (measured: 66 / 68 unchanged with option B).").classes("italic")
                         ui.label("A max one tick (~4 ms) above the median = a reply that came after RTI's read "
                                  "now and then; often = load on the Pi.")
-                loop_delay_button = ui.button(f"Measure ({_LOOP_DELAY_S} s)", icon="timer",
+                loop_delay_button = ui.button(f"Measure ({rt_diagnostics_core.LOOP_DELAY_S} s)", icon="timer",
                                               on_click=_measure_loop_delay).props("color=grey outline size=sm")
                 loop_delay_order_label = ui.label("—").classes("text-gray-500 ml-2")
             loop_delay_label = ui.label("not measured — press Measure").classes("font-mono text-sm")
@@ -1798,39 +1583,11 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
         # ─── Interactive PID Tuner ────────────────────────────
         import types as _types
 
-        _GAIN_DEFS = [
-            # (key,       label,            shm_key,               min,       max,     step,    fmt)
-            ("KPP",    "KPP (Pos P)",     "cfg_KPP",             0.0,   1000.0,    1.0,   "%.1f"),
-            ("KPV",    "KPV (Vel P)",     "cfg_KPV",             0.0,      2.0,  0.001,   "%.4f"),
-            # 6 decimals: KIV is an integral gain and useful values sit well below the old
-            # 0.001 step, which quantised anything finer away (the bound slider shares this
-            # step). The Motor tab already displayed KIV to 6 dp, so this also makes the
-            # tuner and the table agree.
-            ("KIV",    "KIV (Vel I)",     "cfg_KIV",             0.0,      2.0, 0.000001, "%.6f"),
-            # Same treatment as KIV above, and for the same reason: the shipped values are
-            # 0.012, which step=1.0 could not reach at all and "%.1f" rendered as "0.0" —
-            # the field could neither show nor set what the driver was actually running.
-            ("KPIQ",   "KPIQ (Cur P)",    "cfg_KPIQ",            0.0,    500.0, 0.000001, "%.6f"),
-            ("KIIQ",   "KIIQ (Cur I)",    "cfg_KIIQ",            0.0,    500.0, 0.000001, "%.6f"),
-            ("KP",     "KP (Imp P)",      "cfg_KP",              0.0,    500.0,  0.001,   "%.4f"),
-            ("KD",     "KD (Imp D)",      "cfg_KD",              0.0,     10.0, 0.0001,   "%.6f"),
-            # The three limits' max is the selected joint's robot XML value (_set_limit_bounds, 2026-12-05): the XML
-            # is the ceiling nobody exceeds (CLAUDE.md "Limits live in the robot XML"). The fixed 2800 / 12000 here
-            # were older than the 18-22 V tunes: a field clamps on blur, so touching J2's 22000 mV made it 12000.
-            ("Ilim",   "Ilim (mA)",       "cfg_Ilim",            0.0,   2800.0,  100.0,   "%.0f"),
-            ("vel_lim","Vel Lim (t/s)",   "cfg_velocity_limit",  0.0, 120000.0, 1000.0,   "%.0f"),
-            # 0 = use VBUS (a mode, not a limit) — min must be 0 so a VBUS-configured joint
-            # displays honestly. Anything between 0 and 6000 is floored to 6000 on apply.
-            ("vlim",   "V Lim (mV, 0=VBUS)", "cfg_voltage_limit", 0.0, 24000.0,  100.0,   "%.0f"),
-        ]
-        _LIMIT_XML = {"Ilim": "Ilim", "vel_lim": "velocity_limit", "vlim": "voltage_limit"}
-
-        _pts = _types.SimpleNamespace(**{k: 0.0 for k, *_ in _GAIN_DEFS})
+        _pts = _types.SimpleNamespace(**{k: 0.0 for k, *_ in pid_config_core.GAINS})
         # The drive's speed estimate (parameters 50 / 51, joints only; 2026-12-05): sent by set_pid_gains only when
         # changed from what was loaded — the drive's value comes from RTI's parameter read, which can be older than the
         # gains' (what RTI last sent), so an untouched estimate is never re-sent.
-        _pts.speed_est_kind = 2
-        _pts.speed_est = 60.0
+        _pts.speed_est_kind, _pts.speed_est = pid_config_core.ESTIMATE_DEFAULT
 
         with ui.card().classes("w-full mt-3"):
             ui.label("Tune Joint").classes("text-sm font-semibold mb-1 text-gray-600 uppercase tracking-wide")
@@ -1848,7 +1605,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
 
             _pid_fields = {}
             with ui.grid(columns=4).classes("gap-x-6 gap-y-4 w-full"):
-                for _key, _lbl, _shm, _min, _max, _step, _fmt in _GAIN_DEFS:
+                for _key, _lbl, _shm, _min, _max, _step, _fmt in pid_config_core.GAINS:
                     with ui.column().classes("gap-1"):
                         ui.label(_lbl).classes("text-xs text-gray-500 font-mono")
                         _num = ui.number(
@@ -1868,57 +1625,27 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                     _est_hz_num = ui.number(min=SPEED_EST_MIN_HZ, max=SPEED_EST_MAX_HZ, step=1, format="%.0f") \
                         .classes("w-full font-mono text-sm").bind_value(_pts, "speed_est")
 
-            # 2026-11-18 (TODO/review_2026-11-18.md G1, SAFETY): the fields are loaded FOR a joint; Apply sends them only
-            # to that joint. They were loaded once, for J1, and a change of the selector did not reload them: Apply sent
-            # J1's gains and current limit to whichever joint was selected.
-            _pid_loaded = {"joint": None, "est": None}
+            # The fields are loaded FOR a joint; Apply sends them only to that joint (pid_config_core.new_tuner).
+            _pid_loaded = pid_config_core.new_tuner()
 
             def _set_limit_bounds(ji):
                 """Each limit field's max = the selected joint's robot XML value (2026-12-05)."""
-                for _key, _xml_key in _LIMIT_XML.items():
-                    try:
-                        _v = float(_xml_cfg[f"motor_{_xml_key}"][ji])
-                    except (KeyError, TypeError, ValueError, IndexError):
-                        continue
-                    if not math.isfinite(_v) or _v <= 0:
-                        continue
+                for _key, _v in pid_config_core.limit_bounds(_xml_cfg, ji).items():
                     _num, _sld = _pid_fields[_key]
                     _num.max = _v
                     _sld._props["max"] = _v
                     _sld.update()
 
-            def _xml_estimate(ji):
-                """(kind, Hz) of the joint's robot XML (None where it sets none)."""
-                out = []
-                for _k in ("speed_estimate_kind", "speed_estimate_hz"):
-                    try:
-                        _v = float(_xml_cfg[f"motor_{_k}"][ji])
-                        out.append(None if math.isnan(_v) else _v)
-                    except (KeyError, TypeError, ValueError, IndexError):
-                        out.append(None)
-                return tuple(out)
-
-            def _load_estimate(ji, from_drive):
-                """The speed estimate fields: the drive's (RTI's last parameter read) or the robot XML's."""
-                kind, hz = _xml_estimate(ji)
-                if from_drive:
-                    from utility.drive_params import READ as _READ
-                    _vals, _sts = shared_data.rti["drive_params"], shared_data.rti["drive_params_state"]
-                    if int(_sts[ji * 256 + 50]) == _READ:
-                        kind = float(_vals[ji * 256 + 50])
-                    if int(_sts[ji * 256 + 51]) == _READ:
-                        hz = float(_vals[ji * 256 + 51])
-                _pts.speed_est_kind = int(kind) if kind is not None else 2
-                _pts.speed_est = float(hz) if hz is not None else 60.0
-                _pid_loaded["est"] = (_pts.speed_est_kind, _pts.speed_est)
+            def _show_pid(loaded):
+                """Put loaded values in the tuner's fields."""
+                for _key, _value in loaded["gains"].items():
+                    setattr(_pts, _key, _value)
+                _pts.speed_est_kind, _pts.speed_est = loaded["estimate"]
 
             def _load_pid_from_robot():
                 ji = _pid_joint_sel.value
                 _set_limit_bounds(ji)
-                for _key, _lbl, _shm, *_ in _GAIN_DEFS:
-                    setattr(_pts, _key, float(shared_data.motor_config[_shm][ji]))
-                _load_estimate(ji, from_drive=True)
-                _pid_loaded["joint"] = ji
+                _show_pid(pid_config_core.load_from_robot(shared_data, _xml_cfg, _pid_loaded, ji))
 
             ui.timer(0, _load_pid_from_robot, once=True)
             _pid_joint_sel.on_value_change(lambda e: _load_pid_from_robot())
@@ -1926,38 +1653,22 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             def _load_default_pid():
                 ji = _pid_joint_sel.value
                 _set_limit_bounds(ji)
-                for _key, _lbl, _shm, *_ in _GAIN_DEFS:
-                    xml_key = _shm.replace('cfg_', 'motor_', 1)
-                    setattr(_pts, _key, float(_xml_cfg[xml_key][ji]))
-                # The estimate: the XML's, and remembered as "loaded" from the DRIVE — so Apply sends the XML's when the
-                # drive holds another.
-                _load_estimate(ji, from_drive=True)
-                _drive_est = _pid_loaded["est"]
-                _load_estimate(ji, from_drive=False)
-                _pid_loaded["est"] = _drive_est
-                _pid_loaded["joint"] = ji
+                _show_pid(pid_config_core.load_default(shared_data, _xml_cfg, _pid_loaded, ji))
 
             def _apply_pid_to_joint():
                 ji = _pid_joint_sel.value
-                gains = {_key: getattr(_pts, _key) for _key, *_ in _GAIN_DEFS}
-                _est_now = (int(_pts.speed_est_kind), float(_pts.speed_est))
-                if _pid_loaded["est"] is not None and _est_now != _pid_loaded["est"]:
-                    gains["speed_est_kind"], gains["speed_est"] = _est_now     # the two together (set_pid_gains)
-                if _pid_loaded["joint"] != ji:
+                gains = {_key: getattr(_pts, _key) for _key, *_ in pid_config_core.GAINS}
+                res = pid_config_core.apply(_page, _pid_loaded, ji, _JOINT_BASE, gains,
+                                            (int(_pts.speed_est_kind), float(_pts.speed_est)))
+                if res["result"] == "not_loaded":
                     _load_pid_from_robot()
-                    ui.notify("The fields were not this joint's: they are loaded from it now — check them, then Apply "
-                              "again.", type="warning", timeout=8000)
-                    return
-                if not any(float(v) for v in gains.values()) or float(gains.get("Ilim", 0.0)) <= 0.0:
-                    ui.notify("Not sent: the current limit is 0 (the drives had not reported their values when this "
-                              "page loaded?) — press Load from Robot.", type="negative", timeout=10000)
-                    return
-                _exec(lambda r: r.set_pid_gains(ji + _JOINT_BASE, **gains), "set_pid_gains")
-                if "speed_est" in gains:
+                    ui.notify(res["message"], type="warning", timeout=8000)
+                elif res["result"] == "no_limit":
+                    ui.notify(res["message"], type="negative", timeout=10000)
+                elif res["read_back"]:
                     # read the drive back, so the card below shows what it holds now
-                    _pid_loaded["est"] = _est_now
-                    ui.timer(0.5, lambda: _page_sender().submit(
-                        lambda r: r.read_drive_parameters(ji + _JOINT_BASE), label="read_drive_parameters"), once=True)
+                    ui.timer(pid_config_core.READ_BACK_S,
+                             lambda: pid_config_core.read_back(_page, ji, _JOINT_BASE), once=True)
 
             with ui.row().classes("gap-3 mt-4"):
                 ui.button("Load from Robot", icon="download", on_click=_load_pid_from_robot).props("color=primary outline size=sm")
@@ -1977,160 +1688,47 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
 
     # ─── Tune Filters ─────────────────────────────────────────
     with ui.tab_panel(tab_filters):
-        import xml.etree.ElementTree as _FET
-
         _FILT_PATH = CONFIG_DIR / 'filters.xml'
-
-        # What each signal feeds, and how many filter POLES it needs. The rule the whole
-        # design rests on: a signal needs as many poles as it has DIFFERENTIATIONS.
-        _SIG_INFO = {
-            'speed':         ('joint_speed_filtered',        'measured on CAN (0 diffs) — 1 pole is plenty'),
-            'accel':         ('joint_acceleration_filtered', '1 diff, but its filtered-speed input already supplies the pole — "none" is usually right'),
-            'jerk':          ('joint_jerk_filtered',         '2 diffs — NEEDS 2 poles (ema2/butter2/savgol). A single ema cannot fix jerk at any tau'),
-            'torque':        ('joint_torque_filtered',       'measured (0 diffs) — 1 pole. (torque_external has its own smoothing: the momentum observer)'),
-            'tcp_accel':     ('TCP_acceleration_filtered',   'Cartesian accel; its J̇·q̇ term is quadratic in velocity so it needs its own low-pass'),
-            'gripper_speed': ('gripper_joint_speed_filtered', 'measured (0 diffs) — 1 pole'),
-        }
-        _KIND_INFO = {
-            'none':    'passthrough (0 poles)',
-            'ema':     '1-pole low-pass. Cheapest. needs tau',
-            'ema2':    '2-pole (two ema stages). The jerk fix. needs tau',
-            'dema':    'lag-REDUCED ema — NOT 2-pole, will not clean jerk. needs tau',
-            'sma':     'moving average, linear phase. needs window',
-            'butter2': '2-pole Butterworth, flat passband. needs tau',
-            'savgol':  'polynomial fit — built for noisy derivatives. needs window + poly',
-            'median':  'non-linear: kills lone spikes instead of smearing. needs window',
-        }
-        _TAU_KINDS_UI = ('ema', 'ema2', 'dema', 'butter2')
-        _WIN_KINDS_UI = ('sma', 'savgol', 'median')
 
         _filt_ctl = {}          # signal -> dict of controls
         _filt_overrides = {}    # signal -> list of raw <joint> elements (preserved on save)
         _filt_status = None     # set after the UI is built
 
-        def _filt_read_file():
-            """Signal-level attrs from config/filters.xml, plus any <joint> overrides.
-            Falls back to the built-in defaults when the file is missing/unreadable."""
-            vals, overrides = {}, {}
-            defaults = default_filter_config()
-            root = None
-            try:
-                if _FILT_PATH.exists():
-                    root = _FET.parse(_FILT_PATH).getroot()
-            except Exception:
-                root = None
-            for sig in ALL_SIGNALS:
-                el = root.find(sig) if root is not None else None
-                if el is None:
-                    d = defaults.get(sig, {'kind': 'none'})
-                    vals[sig] = {'type': d.get('kind', 'none'), 'tau': d.get('tau'),
-                                 'window': d.get('window'), 'poly': d.get('poly')}
-                    overrides[sig] = []
-                else:
-                    vals[sig] = {'type': el.get('type') or 'none',
-                                 'tau': el.get('tau'), 'window': el.get('window'),
-                                 'poly': el.get('poly')}
-                    overrides[sig] = list(el.findall('joint'))
-            return vals, overrides
-
         def _filt_sync_visibility(sig):
             """Show only the params the chosen filter type actually uses."""
             c = _filt_ctl[sig]
-            kind = c['type'].value
-            c['tau'].set_visibility(kind in _TAU_KINDS_UI)
-            c['window'].set_visibility(kind in _WIN_KINDS_UI)
-            c['poly'].set_visibility(kind == 'savgol')
-            c['hint'].text = _KIND_INFO.get(kind, '')
+            used = filters_core.params_used(c['type'].value)
+            c['tau'].set_visibility(used["tau"])
+            c['window'].set_visibility(used["window"])
+            c['poly'].set_visibility(used["poly"])
+            c['hint'].text = used["hint"]
 
         def _filt_load_form():
-            vals, overrides = _filt_read_file()
+            vals, overrides = filters_core.read_file(_FILT_PATH)
             _filt_overrides.clear()
             _filt_overrides.update(overrides)
             for sig, v in vals.items():
                 if sig not in _filt_ctl:
                     continue
                 c = _filt_ctl[sig]
-                c['type'].value = v['type'] if v['type'] in FILTER_KINDS else 'none'
-                c['tau'].value = float(v['tau']) if v['tau'] not in (None, '') else 0.0246
-                c['window'].value = int(v['window']) if v['window'] not in (None, '') else 5
-                c['poly'].value = int(v['poly']) if v['poly'] not in (None, '') else 2
-                n = len(overrides.get(sig, []))
-                c['ovr'].text = f'{n} per-joint override(s) — preserved on save' if n else ''
+                shown = filters_core.form_values(v, len(overrides.get(sig, [])))
+                c['type'].value = shown["type"]
+                c['tau'].value = shown["tau"]
+                c['window'].value = shown["window"]
+                c['poly'].value = shown["poly"]
+                c['ovr'].text = shown["overrides"]
                 _filt_sync_visibility(sig)
             if _filt_status:
-                _filt_status.text = (f'Loaded {_FILT_PATH}' if _FILT_PATH.exists()
-                                     else 'No filters.xml — showing built-in defaults')
-
-        # Short reminder re-emitted next to each signal, so a GUI save does not leave the block
-        # bare. The block is REGENERATED on save (that is how per-signal edits are applied), so
-        # any hand-written inline comment inside <filters> is lost — these put the essential
-        # "how many poles does this need" note back. The long tutorial above <filters> is
-        # preserved untouched by the save, and remains the real documentation.
-        _SIG_XML_HINT = {
-            'speed':         'measured (0 diffs): 1 pole is plenty',
-            'accel':         'input already carries speed\'s pole; "none" measured BEST',
-            'jerk':          '2 diffs: needs 2 POLES (ema2/butter2/savgol) - 1-pole ema cannot fix it at any tau',
-            'torque':        'measured (0 diffs): 1 pole. torque_external is smoothed by its observer, not by this',
-            'tcp_accel':     'Cartesian accel; its Jdot*qdot term is quadratic in velocity',
-            'gripper_speed': 'measured (0 diffs): 1 pole',
-        }
-
-        def _filt_build_xml():
-            """Emit a new <filters> block from the form, re-emitting any <joint> overrides
-            verbatim so editing a signal default never silently drops them."""
-            lines = ['<filters>']
-            for sig in ALL_SIGNALS:
-                c = _filt_ctl[sig]
-                kind = c['type'].value
-                attrs = [f'type="{kind}"']
-                if kind in _TAU_KINDS_UI:
-                    attrs.append(f'tau="{float(c["tau"].value):g}"')
-                if kind in _WIN_KINDS_UI:
-                    attrs.append(f'window="{int(c["window"].value)}"')
-                if kind == 'savgol':
-                    attrs.append(f'poly="{int(c["poly"].value)}"')
-                # "--" is illegal inside an XML comment, so a hint containing it would produce a
-                # file that cannot be re-read. Guard rather than trust the table.
-                hint = _SIG_XML_HINT.get(sig, '').replace('--', '-')
-                kids = _filt_overrides.get(sig, [])
-                if kids:
-                    lines.append(f'    <{sig} {" ".join(attrs)}>')
-                    for k in kids:
-                        kattr = ' '.join(f'{a}="{b}"' for a, b in k.attrib.items())
-                        lines.append(f'        <joint {kattr}/>')
-                    lines.append(f'    </{sig}>' + (f'   <!-- {hint} -->' if hint else ''))
-                else:
-                    lines.append(f'    <{sig} {" ".join(attrs)}/>'
-                                 + (f'   <!-- {hint} -->' if hint else ''))
-            lines.append('</filters>')
-            return '\n'.join(lines)
+                _filt_status.text = filters_core.loaded_status(_FILT_PATH)
 
         def _filt_apply():
             """Write the <filters> block back (keeping the file's doc header) and ask RTI
             to hot-reload. No restart, no re-home."""
-            try:
-                new_block = _filt_build_xml()
-                old = _FILT_PATH.read_text(encoding='utf-8') if _FILT_PATH.exists() else ''
-                # Locate the REAL <filters> element. The file's doc comment quotes "<filters>"
-                # in its tutorial, so a plain find() would match inside the comment and shred
-                # it. Search backwards from the closing tag instead.
-                end = old.rfind('</filters>')
-                start = old.rfind('<filters>', 0, end) if end != -1 else -1
-                if start != -1 and end != -1:
-                    # Preserve everything around the block (XML decl + the big doc comment).
-                    text = old[:start] + new_block + old[end + len('</filters>'):]
-                else:
-                    text = '<?xml version="1.0" encoding="UTF-8"?>\n' + new_block + '\n'
-                # Never write something we cannot read back — a corrupt filters.xml would
-                # silently drop RTI to default filters on its next reload.
-                _FET.fromstring(text)
-                _FILT_PATH.write_text(text, encoding='utf-8')
-                _exec(lambda r: r.reload_filters(), "reload_filters")   # the executor parses it, RTI applies it
-                _filt_status.text = 'Saved and asked RTI to reload — no restart needed'
-                ui.notify('Filters saved & reload requested', type='positive')
-            except Exception as e:
-                _filt_status.text = f'Save FAILED: {e}'
-                ui.notify(f'Filter save failed: {e}', type='negative')
+            form = {sig: {name: c[name].value for name in ('type', 'tau', 'window', 'poly')}
+                    for sig, c in _filt_ctl.items()}
+            res = filters_core.apply(_page, _FILT_PATH, form, _filt_overrides)
+            _filt_status.text = res["status"]
+            ui.notify(res["message"], type='positive' if res["ok"] else 'negative')
 
         ui.label('Signal Filters').classes('text-lg font-semibold mb-1')
         ui.label('Edit and apply live — RTI rebuilds its filters on the next tick. '
@@ -2145,12 +1743,12 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                      '(2 differentiations) needs a 2-pole filter and a single ema can never '
                      'clean it.').classes('text-xs text-gray-500')
             with ui.grid(columns=2).classes('gap-x-6 gap-y-0 mt-2'):
-                for _k, _d in _KIND_INFO.items():
+                for _k, _d in filters_core.KIND_INFO.items():
                     ui.label(_k).classes('text-xs font-mono font-semibold')
                     ui.label(_d).classes('text-xs text-gray-500')
 
         for _sig in ALL_SIGNALS:
-            _field, _why = _SIG_INFO.get(_sig, ('', ''))
+            _field, _why = filters_core.SIGNAL_INFO.get(_sig, ('', ''))
             with ui.card().classes('w-full mb-2'):
                 with ui.row().classes('items-center gap-3 w-full flex-wrap'):
                     with ui.column().classes('gap-0'):
@@ -2320,218 +1918,20 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
 
     # ─── Plots ────────────────────────────────────────────────
     with ui.tab_panel(tab_plots):
-        from collections import deque as _deque
-
-        # Two independent rates are in play:
-        #   - RTI_loop_time (delta_t): how fast loop_tick advances -> the X-AXIS
-        #     scale (x is in ticks). seconds -> ticks = seconds / delta_t.
-        #   - GUI timer (10 Hz): how often update_tables() samples shared memory
-        #     into the buffer -> the BUFFER fill rate.
-        # Windows are defined in SECONDS so the labels are honest for any loop
-        # time; ticks are derived from the live delta_t read from the robot XML.
-        _GUI_FPS    = PLOT_REFRESH_HZ                      # plot timer rate (samples/s)
-        _DELTA_T    = _xml_cfg.get('delta_t') or 0.005     # RTI_loop_time (s); guard /0
-        _PLOT_WINDOWS_S = [5, 15, 30]                      # seconds
-        _PLOT_WINDOWS = {f'{s} s': max(1, round(s / _DELTA_T)) for s in _PLOT_WINDOWS_S}
-        # Buffer only needs window_seconds * plot fps samples (+50% margin).
-        _PLOT_BUF   = int(max(_PLOT_WINDOWS_S) * _GUI_FPS * 1.5)
-
-        _DEFAULT_WIN_S = 15
-        _plot_win     = [_PLOT_WINDOWS[f'{_DEFAULT_WIN_S} s']]  # current window (ticks)
-        _plot_paused  = [False]       # freeze on-screen plots (keeps buffering)
-        # jerk/etrq are joint-space extras; fext/ftool are the Cartesian external wrench
-        # (world and tool frame). etrq/fext/ftool have no commanded/target counterpart, and
-        # only jerk has a filtered twin — the push guards on None for the missing ones.
-        _PLOT_KEYS    = ('pos', 'spd', 'acc', 'cur', 'jerk', 'etrq', 'fext', 'ftool')
-        _plot_ylock   = {k: [False] for k in _PLOT_KEYS}
-
-        # Units: which shared-memory arrays feed the 3 charts. 'motor' = raw
-        # encoder/driver values, 'joint' = real joint-space (rad / rad·s / Nm).
-        # (segment attr on shared_data, field, y-axis label, chart title).
-        _UNIT_META = {
-            'motor': {
-                'pos': ('motor', 'motor_position', 'ticks',   'Motor Position'),
-                'spd': ('motor', 'motor_speed',    'ticks/s', 'Motor Speed'),
-                'cur': ('motor', 'motor_current',  'mA',      'Motor Current'),
-            },
-            'joint': {
-                'pos': ('joint', 'joint_position',     'rad',      'Joint Position'),
-                'spd': ('joint', 'joint_speed',        'rad/s',    'Joint Speed'),
-                'acc': ('joint', 'joint_acceleration', 'rad/s^2',  'Joint Acceleration'),
-                'cur': ('joint', 'joint_torque',       'Nm',       'Joint Torque'),
-                'jerk': ('joint', 'joint_jerk',        'rad/s^3',  'Joint Jerk'),
-                # External joint torque: per-joint (Nm) but stored in the tcp segment.
-                'etrq': ('tcp',  'torque_external',    'Nm',       'External Joint Torque (valid while moving)'),
-            },
-            'tcp': {
-                'pos': ('tcp', 'robot_pose', 'm / rad', 'TCP Pose'),
-                'spd': ('tcp', 'TCP_speed',  'm/s / rad/s', 'TCP Speed'),
-                # Actual acceleration is RTI-owned; commanded/target are GUI-derived.
-                'acc': (None, None, 'm/s^2 / rad/s^2', 'TCP Acceleration'),
-                # External wrench [Fx,Fy,Fz,Mx,My,Mz] in each frame.
-                'fext':  ('tcp', 'force_external',      'N / Nm', 'TCP External Wrench (World)'),
-                'ftool': ('tcp', 'force_external_tool', 'N / Nm', 'TCP External Wrench (Tool)'),
-            },
-        }
-        # Fallback (ylabel, title) for a key that is not part of the CURRENT unit — its chart
-        # is hidden then, but it still needs sane labels for when the unit switches back.
-        _KEY_HOME_LABEL = {
-            'pos':   ('rad', 'Joint Position'),
-            'spd':   ('rad/s', 'Joint Speed'),
-            'acc':   ('rad/s^2', 'Joint Acceleration'),
-            'cur':   ('mA', 'Motor Current'),
-            'jerk':  ('rad/s^3', 'Joint Jerk'),
-            'etrq':  ('Nm', 'External Joint Torque'),
-            'fext':  ('N / Nm', 'TCP External Wrench (World)'),
-            'ftool': ('N / Nm', 'TCP External Wrench (Tool)'),
-        }
-        _plot_unit = ['motor']        # current units ('motor' | 'joint')
-
-        # Per-chart, per-joint SELECTION. This gates what gets PUSHED to the
-        # browser each frame (load), not just what's visible: unselected joints
-        # send an empty series (~0 bytes). Sampling still fills every buffer
-        # (cheap), so re-selecting a joint instantly shows its history.
-        _plot_sel = {k: [True] * JOINTS for k in _PLOT_KEYS}
-
-        _plot_buf_tick  = _deque(maxlen=_PLOT_BUF)
-        _plot_pos     = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_spd     = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_acc     = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_cur     = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_jerk    = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_etrq    = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_fext    = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_ftool   = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_prev_visible  = [False]  # tracks tab visibility (kept for symmetry)
-
-        # Commanded/target buffers - joint-space only. These overlays only make
-        # sense in JOINT units (measured is then joint too, same units); in motor
-        # units there is no stored commanded/target equivalent.
-        _CMD_FIELD = {
-            # In MOTOR units the "commanded" overlay is what RTI actually put on the CAN wire
-            # (motor_*_sent), which is in the same ticks/ticks-per-s/mA as the measured traces.
-            # NaN there means the channel was not commanded that tick — dropped from the plot.
-            'motor': {'pos': 'motor_position_sent',
-                      'spd': 'motor_speed_sent',
-                      'cur': 'motor_current_sent'},
-            'joint': {'pos': 'joint_position_commanded',
-                      'spd': 'joint_speed_commanded',
-                      'acc': 'joint_acceleration_commanded',
-                      'cur': 'joint_torque_commanded'},
-            'tcp':   {'pos': 'TCP_pose_commanded',
-                      'spd': 'TCP_speed_commanded'},
-        }
-        _TGT_FIELD = {
-            'joint': {'pos': 'joint_position_target',
-                      'spd': 'joint_speed_target',
-                      'acc': 'joint_acceleration_target',
-                      'cur': 'joint_torque_target'},
-            'tcp':   {'pos': 'TCP_pose_target',
-                      'spd': 'TCP_speed_target'},
-        }
-        # Filtered overlay (dash-dot). Only where a _filtered twin exists — position is
-        # never filtered, and motor units have no filtered arrays, so no 'pos'/'motor' here.
-        # 'cur' maps to torque (the plot's current/torque chart) since current is not filtered.
-        _FILT_FIELD = {
-            'joint': {'spd': 'joint_speed_filtered',
-                      'acc': 'joint_acceleration_filtered',
-                      'cur': 'joint_torque_filtered',
-                      'jerk': 'joint_jerk_filtered'},
-            'tcp':   {'spd': 'TCP_speed_filtered',
-                      'acc': 'TCP_acceleration_filtered'},
-        }
-        _plot_pos_cmd = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_spd_cmd = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_acc_cmd = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_cur_cmd = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_pos_tgt = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_spd_tgt = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_acc_tgt = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_cur_tgt = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        # Filtered buffers (spd/acc/cur only — no filtered position).
-        _plot_spd_filt = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_acc_filt = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_cur_filt = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_jerk_filt = [_deque(maxlen=_PLOT_BUF) for _ in range(JOINTS)]
-        _plot_show_actual = [True]     # measured/actual solid traces
-        _plot_show_cmd    = [False]    # overlay commanded (dashed) - joint units only
-        _plot_show_tgt    = [False]    # overlay target (dotted) - joint units only
-        _plot_show_filt   = [False]    # overlay filtered (dash-dot) - joint/tcp only
-        _plot_show_events = [True]     # vertical markers for mode/error/E-stop
-
-        _tcp_prev_tick = [None]
-        _tcp_prev_valid = [False]
-        _tcp_prev_speed = {
-            'actual': [0.0] * JOINTS,
-            'cmd': [0.0] * JOINTS,
-            'tgt': [0.0] * JOINTS,
-        }
-        _path_mode = ['xy']
-
-        # Event log for vertical markers: (tick, short_label, color). Bounded.
-        _plot_events  = _deque(maxlen=200)
-        _evt_prev     = {'mode': None, 'err': None, 'estop': None}
-
-        _KEY_DATA = {'pos': _plot_pos, 'spd': _plot_spd, 'acc': _plot_acc, 'cur': _plot_cur,
-                     'jerk': _plot_jerk, 'etrq': _plot_etrq,
-                     'fext': _plot_fext, 'ftool': _plot_ftool}
-        _CMD_DATA = {'pos': _plot_pos_cmd, 'spd': _plot_spd_cmd, 'acc': _plot_acc_cmd, 'cur': _plot_cur_cmd}
-        _TGT_DATA = {'pos': _plot_pos_tgt, 'spd': _plot_spd_tgt, 'acc': _plot_acc_tgt, 'cur': _plot_cur_tgt}
-        _FILT_DATA = {'spd': _plot_spd_filt, 'acc': _plot_acc_filt, 'cur': _plot_cur_filt,
-                      'jerk': _plot_jerk_filt}
+        # What the tab samples, keeps and works out — the history, the toolbar's choices, the window, each chart's
+        # traces and y range, the TCP path, the CSV — is gui_plots_core.py, in one dict per page (_plot). Two rates
+        # are in play: RTI's loop time (delta_t, from the robot XML) scales the x axis, which is in ticks, and turns
+        # the windows' seconds into ticks; this page's plot timer (PLOT_REFRESH_HZ) is how often a sample is taken.
+        # What stays here is the look: the chart options, the themes, the colours, the sizes.
+        _plot = plots_core.new_state(_xml_cfg.get('delta_t'), PLOT_REFRESH_HZ, JOINTS)
         _plot_ylock_btns = {}          # key -> the 'Y: Auto/Lock' button (label updates)
-
-        # The angular charts per unit, for the Angles toggle: in Joint units position / speed / acceleration / jerk
-        # of every joint, in TCP units the rotation components (rx, ry, rz) of pose / speed / acceleration. Torque,
-        # current, the external wrench, metres and motor ticks never convert.
-        _ANGULAR_KEYS = {'joint': ('pos', 'spd', 'acc', 'jerk'), 'tcp': ('pos', 'spd', 'acc')}
-
-        def _plot_ang(key, i, v):
-            """Sample v of chart `key`, joint/axis `i`, in the display angle unit (unchanged if not an angle)."""
-            unit = _plot_unit[0]
-            if key not in _ANGULAR_KEYS.get(unit, ()):
-                return v
-            return _ang_tcp(v, i) if unit == 'tcp' else _ang(v)
-
-        def _plot_read(key, i):
-            """Read one sample for chart `key`, joint `i`, in the current units."""
-            seg, field, _, _ = _UNIT_META[_plot_unit[0]][key]
-            return round(_plot_ang(key, i, float(getattr(shared_data, seg)[field][i])), 4)
-
-        def _plot_read_cmd(key, i):
-            """Read the commanded sample for chart `key`, axis/joint `i`.
-
-            In motor units this is the value actually sent over CAN; NaN (channel not
-            commanded that tick) comes back as None so the push drops the point rather
-            than feeding NaN to the chart.
-            """
-            unit = _plot_unit[0]
-            if unit == 'motor':
-                v = float(shared_data.motor[_CMD_FIELD['motor'][key]][i])
-                return None if v != v else round(v, 4)      # v != v is the NaN test
-            if unit == 'tcp':
-                return round(_plot_ang(key, i, float(shared_data.tcp[_CMD_FIELD['tcp'][key]][i])), 4)
-            return round(_plot_ang(key, i, float(shared_data.joint[_CMD_FIELD['joint'][key]][i])), 4)
-
-        def _plot_read_tgt(key, i):
-            """Read the target sample for chart `key`, axis/joint `i`."""
-            unit = _plot_unit[0]
-            if unit == 'tcp':
-                return round(_plot_ang(key, i, float(shared_data.tcp[_TGT_FIELD['tcp'][key]][i])), 4)
-            return round(_plot_ang(key, i, float(shared_data.joint[_TGT_FIELD['joint'][key]][i])), 4)
-
-        def _plot_read_filt(key, i):
-            """Read the filtered sample for chart `key`, axis/joint `i`, or None if the
-            current unit/key has no filtered twin (position, or motor units)."""
-            field = _FILT_FIELD.get(_plot_unit[0], {}).get(key)
-            if field is None:
-                return None
-            seg = shared_data.tcp if _plot_unit[0] == 'tcp' else shared_data.joint
-            return round(_plot_ang(key, i, float(seg[field][i])), 4)
 
         # Modern, colourblind-friendlier joint palette (tuned to read well on
         # both dark and light backgrounds).
         _JCOLORS = ['#4f9dff', '#39d98a', '#ffd166', '#ff6b6b', '#21d4d4', '#c77dff']
+        # The event markers' colours, by kind: a mode change blue, an error red, an E-stop amber.
+        _EVENT_COLOUR = {plots_core.EVENT_MODE: '#5470c6', plots_core.EVENT_ERROR: '#ee6666',
+                         plots_core.EVENT_ESTOP: '#d48806'}
 
         def _shade(hex_color, amount, lighten):
             """Blend a #rrggbb toward white (lighten) or black by `amount` (0..1).
@@ -2546,23 +1946,11 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             t = 255 if lighten else 0
             r, g, b = (round(c + (t - c) * amount) for c in (r, g, b))
             return f'#{r:02x}{g:02x}{b:02x}'
-        _TCP_LABELS = ('X', 'Y', 'Z', 'RX', 'RY', 'RZ')
-
-        def _keys_for_unit(unit=None):
-            unit = unit or _plot_unit[0]
-            if unit == 'motor':
-                return ('pos', 'spd', 'cur')
-            if unit == 'tcp':
-                return ('pos', 'spd', 'acc', 'fext', 'ftool')
-            return ('pos', 'spd', 'acc', 'cur', 'jerk', 'etrq')   # joint units
-
-        def _trace_label(i):
-            return _TCP_LABELS[i] if _plot_unit[0] == 'tcp' else f'J{i+1}'
 
         def _refresh_chip_labels():
             for _chips in _plot_cbs.values():
                 for _i, _chip in enumerate(_chips):
-                    _chip.text = _trace_label(_i)
+                    _chip.text = plots_core.trace_label(_plot, _i)
 
         # Two chart themes. The toolbar toggles between them; everything visual
         # is data here (no hardcoded dark) so adding/tweaking a theme is trivial.
@@ -2575,10 +1963,9 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
         _plot_theme = ['light']       # current theme key
         _plot_cards = []              # chart card wrappers (tinted on theme switch)
 
-        # Collapse/expand per chart. Collapsing hides a chart's body (chart +
+        # Collapse/expand per chart (gui_plots_core.toggle_collapse). Collapsing hides a chart's body (chart +
         # chips) down to just its header bar; the still-open charts grow to use
         # the freed vertical space.
-        _plot_collapsed = {k: [False] for k in _PLOT_KEYS}
         _chart_cards    = {}          # key -> card wrapper (hidden for joint-only charts in motor mode)
         _chart_bodies   = {}          # key -> body column (hidden when collapsed)
         _chart_els      = {}          # key -> the ui.echart element
@@ -2604,7 +1991,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                 # Title lives in the card header now; legend top-centre so it
                 # doesn't collide with the toolbox icons in the top-right.
                 'legend': {
-                    'data': [_trace_label(i) for i in range(JOINTS)],
+                    'data': [plots_core.trace_label(_plot, i) for i in range(JOINTS)],
                     'top': 6, 'left': 'center',
                     'textStyle': {'color': _th['text']},
                     'inactiveColor': _th['axis'],
@@ -2642,7 +2029,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                     'axisLine': {'lineStyle': {'color': _th['axis']}},
                     'splitLine': {'lineStyle': {'color': _th['grid']}},
                     'splitNumber': 10,
-                    'min': 0, 'max': _plot_win[0],
+                    'min': 0, 'max': _plot["window"],
                 },
                 'yAxis': {'type': 'value', 'name': ylabel, 'nameLocation': 'end',
                           'nameGap': 12,   # lift the unit label above the axis top
@@ -2658,7 +2045,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                 #   [4*JOINTS]               invisible carrier that holds event markLines
                 'series': [
                     {
-                        'name': _trace_label(i),
+                        'name': plots_core.trace_label(_plot, i),
                         'type': 'line', 'data': [],
                         # symbol hidden normally, but shown as a dot at the hovered
                         # point (synced across all 3 charts via connect()).
@@ -2670,7 +2057,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                     for i in range(JOINTS)
                 ] + [
                     {
-                        'name': f'{_trace_label(i)} cmd',
+                        'name': f'{plots_core.trace_label(_plot, i)} cmd',
                         'type': 'line', 'data': [],
                         'smooth': False, 'symbol': 'circle', 'symbolSize': 6,
                         'showSymbol': False,
@@ -2680,7 +2067,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                     for i in range(JOINTS)
                 ] + [
                     {
-                        'name': f'{_trace_label(i)} target',
+                        'name': f'{plots_core.trace_label(_plot, i)} target',
                         'type': 'line', 'data': [],
                         'smooth': False, 'symbol': 'circle', 'symbolSize': 6,
                         'showSymbol': False,
@@ -2690,7 +2077,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                     for i in range(JOINTS)
                 ] + [
                     {
-                        'name': f'{_trace_label(i)} filt',
+                        'name': f'{plots_core.trace_label(_plot, i)} filt',
                         'type': 'line', 'data': [],
                         'smooth': False, 'symbol': 'circle', 'symbolSize': 6,
                         'showSymbol': False,
@@ -2711,31 +2098,9 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                 ],
             }
 
-        _PATH_PROJECTIONS = {
-            'xy':  ('X', 'Y', 0, 1),
-            'xz':  ('X', 'Z', 0, 2),
-            'yz':  ('Y', 'Z', 1, 2),
-            'iso': ('X-Y', 'Z + 0.5(X+Y)', None, None),
-        }
-
-        def _path_project(x, y, z):
-            mode = _path_mode[0]
-            if mode == 'xy':
-                return x, y
-            if mode == 'xz':
-                return x, z
-            if mode == 'yz':
-                return y, z
-            # Simple isometric-style projection for a compact XYZ view.
-            return x - y, z + 0.5 * (x + y)
-
-        def _path_axis_labels():
-            xlbl, ylbl, _, _ = _PATH_PROJECTIONS[_path_mode[0]]
-            return xlbl, ylbl
-
         def _path_echart_opts():
             _th = _PLOT_THEMES[_plot_theme[0]]
-            _xlbl, _ylbl = _path_axis_labels()
+            _xlbl, _ylbl = plots_core.path_axis_labels(_plot["path_mode"])
             return {
                 'animation': False,
                 'backgroundColor': _th['bg'],
@@ -2794,49 +2159,19 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                 ],
             }
 
-        def _path_data(pos_buffers, win_min):
-            x_vals, y_vals, z_vals = [list(pos_buffers[i]) for i in range(3)]
-            n = min(len(x_vals), len(y_vals), len(z_vals), len(_plot_buf_tick))
-            if n <= 0:
-                return []
-            ticks = list(_plot_buf_tick)[-n:]
-            x_vals, y_vals, z_vals = x_vals[-n:], y_vals[-n:], z_vals[-n:]
-            out = []
-            for tick, x, y, z in zip(ticks, x_vals, y_vals, z_vals):
-                if tick < win_min:
-                    continue
-                px, py = _path_project(float(x), float(y), float(z))
-                out.append([round(px, 5), round(py, 5)])
-            return out
-
-        def _path_axis_bounds(series_list):
-            xs, ys = [], []
-            for series in series_list:
-                for point in series:
-                    xs.append(point[0]); ys.append(point[1])
-            if not xs or not ys:
-                return None, None, None, None
-            xmin, xmax = min(xs), max(xs)
-            ymin, ymax = min(ys), max(ys)
-            cx, cy = (xmin + xmax) / 2.0, (ymin + ymax) / 2.0
-            span = max(xmax - xmin, ymax - ymin, 0.001)
-            pad = span * 0.08
-            half = span / 2.0 + pad
-            return cx - half, cx + half, cy - half, cy + half
-
         def _set_path_mode(mode):
-            _path_mode[0] = mode
+            plots_core.set_path_mode(_plot, mode)
             _path_chart.options.clear()
             _path_chart.options.update(_path_echart_opts())
             _path_chart.update()
 
-        _plot_cbs = {k: [] for k in _PLOT_KEYS}
+        _plot_cbs = {k: [] for k in plots_core.KEYS}
 
         def _pause_toggle():
-            _plot_paused[0] = not _plot_paused[0]
-            _pause_btn.text = 'Resume' if _plot_paused[0] else 'Pause'
-            _pause_btn.props(f"color={'positive' if _plot_paused[0] else 'orange'} outline size=sm")
-            if _plot_paused[0]:
+            _paused = plots_core.toggle_pause(_plot)
+            _pause_btn.text = 'Resume' if _paused else 'Pause'
+            _pause_btn.props(f"color={'positive' if _paused else 'orange'} outline size=sm")
+            if _paused:
                 # Freeze: hint that the charts are now zoomable/pannable.
                 _pause_hint.set_visibility(True)
             else:
@@ -2847,35 +2182,22 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                                         {'type': 'dataZoom', 'start': 0, 'end': 100})
 
         def _set_window(label):
-            _plot_win[0] = _PLOT_WINDOWS[label]
+            plots_core.set_window(_plot, label)
             # Next frame already redraws the whole window at the new span.
 
         def _relabel_charts(relayout=True):
-            """Re-title charts + Y axes for the current units, and clear buffers
-            so old-unit samples don't mix with new-unit ones.
+            """Re-title charts + Y axes for the current units, and start the history
+            afresh so old-unit samples don't mix with new-unit ones.
 
             relayout=False (the Angles toggle, clicked on any tab): the chart sizes stay as they are —
             resizing a chart the browser has not mounted yet wedges the Plots tab (the NOTE under the
             chart cards), and an angle switch changes no chart's visibility."""
-            _plot_buf_tick.clear()
-            for _d in (_plot_pos, _plot_spd, _plot_acc, _plot_cur,
-                       _plot_jerk, _plot_etrq, _plot_fext, _plot_ftool,
-                       _plot_pos_cmd, _plot_spd_cmd, _plot_acc_cmd, _plot_cur_cmd,
-                       _plot_pos_tgt, _plot_spd_tgt, _plot_acc_tgt, _plot_cur_tgt,
-                       _plot_spd_filt, _plot_acc_filt, _plot_cur_filt, _plot_jerk_filt):
-                for _q in _d:
-                    _q.clear()
-            _tcp_prev_valid[0] = False
+            plots_core.clear_history(_plot)
             _refresh_chip_labels()
             for _key, _chart in _charts.items():
-                _meta = _UNIT_META.get(_plot_unit[0], {})
-                if _key in _meta:
-                    _, _, _ylabel, _title = _meta[_key]
-                else:
-                    # Not part of the current unit (chart hidden) — use its home labels so it
-                    # re-appears correctly titled when the unit switches back.
-                    _ylabel, _title = _KEY_HOME_LABEL[_key]
-                _ylabel = _ang_label(_ylabel)                 # the Angles toggle
+                # A chart not part of the current units (hidden) keeps its home labels, so it
+                # re-appears correctly titled when the units switch back; angles in the Angles toggle's unit.
+                _title, _ylabel = plots_core.chart_labels(_plot, _page, _key)
                 _card_title_lbls[_key].text = _title
                 _chart.options.clear()
                 _chart.options.update(_echart_opts(_title, _ylabel))
@@ -2890,14 +2212,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             _plot_theme[0] = theme
             _th = _PLOT_THEMES[theme]
             for _key, _chart in _charts.items():
-                _meta = _UNIT_META.get(_plot_unit[0], {})
-                if _key in _meta:
-                    _, _, _ylabel, _title = _meta[_key]
-                else:
-                    # Not part of the current unit (chart hidden) — use its home labels so it
-                    # re-appears correctly titled when the unit switches back.
-                    _ylabel, _title = _KEY_HOME_LABEL[_key]
-                _ylabel = _ang_label(_ylabel)                 # the Angles toggle
+                _title, _ylabel = plots_core.chart_labels(_plot, _page, _key)
                 # EChart.options is read-only - mutate the existing dict in place
                 # (clear + repopulate) rather than reassigning it.
                 _chart.options.clear()
@@ -2911,22 +2226,16 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             _path_chart.update()
 
         def _set_units(unit):
-            _plot_unit[0] = unit
-            # Commanded overlay only exists in joint space — disable the switch
-            # (and the overlay) in motor units so it can't show stale joint data.
-            if unit == 'motor':
-                # Target/filtered have no motor-space equivalent, but Commanded does now:
-                # it shows what RTI actually sent over CAN (motor_*_sent).
-                _plot_show_tgt[0] = False
-                _plot_show_filt[0] = False
+            # Target / filtered have no motor-units trace (gui_plots_core.set_unit switches them off there);
+            # Commanded exists in every unit and says which it is: in motor units the literal CAN payload.
+            _switches = plots_core.set_unit(_plot, unit)
+            if _switches["overlays_off"]:
                 _tgt_switch.value = False
                 _filt_switch.value = False
-            # The overlay means different things per unit, so say which: in motor units it is
-            # the literal CAN payload, everywhere else it is the joint/TCP commanded value.
-            _cmd_switch.text = 'CAN Sent' if unit == 'motor' else 'Commanded'
+            _cmd_switch.text = _switches["cmd_text"]
             _cmd_switch.set_enabled(True)
-            _tgt_switch.set_enabled(unit in ('joint', 'tcp'))
-            _filt_switch.set_enabled(unit in ('joint', 'tcp'))
+            _tgt_switch.set_enabled(_switches["tgt_enabled"])
+            _filt_switch.set_enabled(_switches["filt_enabled"])
             _relabel_charts()
 
         with ui.row().classes("items-center gap-4 mb-2"):
@@ -2938,7 +2247,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                       on_change=lambda e: _set_units(e.value)).props('dense')
             ui.separator().props('vertical')
             ui.label('Window:').classes('text-sm text-gray-500')
-            ui.toggle(list(_PLOT_WINDOWS), value=f'{_DEFAULT_WIN_S} s',
+            ui.toggle(list(_plot["windows"]), value=f'{plots_core.DEFAULT_WINDOW_S} s',
                       on_change=lambda e: _set_window(e.value)).props('dense')
             ui.separator().props('vertical')
             ui.label('Theme:').classes('text-sm text-gray-500')
@@ -2946,7 +2255,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                       on_change=lambda e: _set_theme(e.value)).props('dense')
             ui.separator().props('vertical')
             ui.switch('Actual', value=True,
-                      on_change=lambda e: _plot_show_actual.__setitem__(0, bool(e.value))) \
+                      on_change=lambda e: plots_core.show(_plot, 'actual', e.value)) \
                 .props('dense').tooltip('Show actual/measured solid traces')
             # Commanded/target overlays - only meaningful in Joint/TCP units, so
             # they start disabled (default unit is motor) and _set_units enables them.
@@ -2954,21 +2263,21 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             # unit CHANGE, so anything set up wrong at build time stays wrong until the user
             # toggles units and back. This overlay is valid in every unit (motor = the CAN
             # payload, joint/TCP = the commanded value), so it starts enabled.
-            _cmd_switch = ui.switch('CAN Sent' if _plot_unit[0] == 'motor' else 'Commanded',
+            _cmd_switch = ui.switch(plots_core.cmd_label(_plot["unit"]),
                                     value=False,
-                                    on_change=lambda e: _plot_show_cmd.__setitem__(0, bool(e.value))) \
+                                    on_change=lambda e: plots_core.show(_plot, 'cmd', e.value)) \
                 .props('dense').tooltip('Overlay commanded (dashed). In Motor units this is '
                                         'what was actually sent over CAN (motor_*_sent)')
             _tgt_switch = ui.switch('Target', value=False,
-                                    on_change=lambda e: _plot_show_tgt.__setitem__(0, bool(e.value))) \
+                                    on_change=lambda e: plots_core.show(_plot, 'tgt', e.value)) \
                 .props('dense').tooltip('Overlay target (dotted) - Joint/TCP only')
             _tgt_switch.set_enabled(False)
             _filt_switch = ui.switch('Filtered', value=False,
-                                     on_change=lambda e: _plot_show_filt.__setitem__(0, bool(e.value))) \
+                                     on_change=lambda e: plots_core.show(_plot, 'filt', e.value)) \
                 .props('dense').tooltip('Overlay filtered signals (dash-dot) - Joint/TCP only')
             _filt_switch.set_enabled(False)
             ui.switch('Events', value=True,
-                      on_change=lambda e: _plot_show_events.__setitem__(0, bool(e.value))) \
+                      on_change=lambda e: plots_core.show(_plot, 'events', e.value)) \
                 .props('dense').tooltip('Vertical markers on mode / error / E-stop changes')
             ui.separator().props('vertical')
             ui.button('Snapshot', icon='photo_camera', on_click=lambda: ui.timer(0, _take_snapshot, once=True)).props('color=primary outline size=sm')
@@ -2980,15 +2289,13 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             _pause_hint.set_visibility(False)
 
         def _set_all_joints(key, on):
+            plots_core.set_all_joints(_plot, key, on)
             for _i, _chip in enumerate(_plot_cbs[key]):
-                _plot_sel[key][_i] = on
                 _chip.style(replace=_chip_style(_JCOLORS[_i], on))
 
         def _toggle_ylock(key, chart):
             """Lock the Y axis to the current view (stops autoscale jitter)."""
-            locked = not _plot_ylock[key][0]
-            _plot_ylock[key][0] = locked
-            _plot_ylock_btns[key].text = 'Y: Lock' if locked else 'Y: Auto'
+            _plot_ylock_btns[key].text = plots_core.toggle_ylock(_plot, key)
 
         def _chip_style(color, on):
             """Inline style for a joint chip: filled in the joint's colour when
@@ -3005,8 +2312,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
 
         def _mk_chip_toggle(key, i, chip):
             def _h():
-                _plot_sel[key][i] = not _plot_sel[key][i]
-                chip.style(replace=_chip_style(_JCOLORS[i], _plot_sel[key][i]))
+                chip.style(replace=_chip_style(_JCOLORS[i], plots_core.toggle_joint(_plot, key, i)))
             return _h
 
         def _checkbox_row(label_text, chart, key):
@@ -3024,10 +2330,9 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
         def _relayout_charts():
             """Resize open charts to share the vertical space: fewer open ->
             taller each. Collapsed charts show only their header bar."""
-            _visible_keys = _keys_for_unit()
-            _open = [k for k in _visible_keys if not _plot_collapsed[k][0]]
+            _visible_keys, _open = plots_core.layout(_plot)
             _h = _CHART_H.get(len(_open), '256px')
-            for _k in _PLOT_KEYS:
+            for _k in plots_core.KEYS:
                 if _k not in _visible_keys:
                     _chart_cards[_k].set_visibility(False)
                     _chart_bodies[_k].set_visibility(False)
@@ -3035,12 +2340,12 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                     continue
                 _chart_cards[_k].set_visibility(True)
                 _collapse_btns[_k].set_visibility(True)
-                _collapsed = _plot_collapsed[_k][0]
+                _collapsed = _plot["collapsed"][_k]
                 _chart_bodies[_k].set_visibility(not _collapsed)
                 _collapse_btns[_k].props(f"icon={'add' if _collapsed else 'remove'}")
                 if not _collapsed:
                     _chart_els[_k].style(replace=f'width:100%;height:{_h};')
-            _path_card.set_visibility(_plot_unit[0] == 'tcp')
+            _path_card.set_visibility(_plot["unit"] == 'tcp')
             # ECharts must be told to re-fit after its container resizes.
             for _k in _open:
                 try:
@@ -3049,7 +2354,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                     pass   # chart not mounted yet — harmless, it sizes on render
 
         def _toggle_collapse(key):
-            _plot_collapsed[key][0] = not _plot_collapsed[key][0]
+            plots_core.toggle_collapse(_plot, key)
             _relayout_charts()
 
         def _chart_card(title, ylabel, key):
@@ -3099,7 +2404,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                    'jerk': jerk_chart, 'etrq': etrq_chart,
                    'fext': fext_chart, 'ftool': ftool_chart}
         # Charts that don't exist in the default (motor) unit start hidden; _relayout_charts
-        # shows/hides them per _keys_for_unit on every unit switch.
+        # shows/hides them per gui_plots_core.keys_for_unit on every unit switch.
         for _k0 in ('acc', 'jerk', 'etrq', 'fext', 'ftool'):
             _chart_cards[_k0].set_visibility(False)
             _chart_bodies[_k0].set_visibility(False)
@@ -3129,7 +2434,7 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                      'backgroundColor': _PLOT_THEMES[_plot_theme[0]]['bg']}
             _snapshot_titles = {'pos': 'Position', 'spd': 'Speed', 'acc': 'Acceleration', 'cur': 'Torque/Current'}
             _shots = []
-            for _key in _keys_for_unit():
+            for _key in plots_core.keys_for_unit(_plot["unit"]):
                 _url = await _charts[_key].run_chart_method('getDataURL', _opts)
                 _shots.append((_snapshot_titles[_key], _url))
             with ui.dialog().props('maximized') as _dlg, ui.card().classes('w-full h-full overflow-auto'):
@@ -3144,108 +2449,20 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             _dlg.open()
 
         def _export_csv():
-            """Dump the current plot buffer to a CSV the browser downloads.
-            One row per sample: tick + all visible metrics for all joints, in the
-            currently-selected units. Commanded/target columns included when the
-            overlay buffers hold data."""
-            import io
-            _u = _plot_unit[0]
-            _keys = list(_keys_for_unit(_u))
-            # Header and rows are driven by the SAME key lists, so they can never drift out of
-            # alignment when a chart is added (they used to be hardcoded per-unit tuples).
-            # A key only gets cmd/target/filtered columns if that channel exists for it.
-            _cmd_has = any(len(q) for q in _plot_pos_cmd)     # overlay was active
-            _tgt_has = any(len(q) for q in _plot_pos_tgt)     # overlay was active
-            _cmd_keys = [k for k in _keys if k in _CMD_DATA] if _cmd_has else []
-            _tgt_keys = [k for k in _keys if k in _TGT_DATA] if _tgt_has else []
-            _filt_keys = [k for k in _keys if k in _FILT_DATA
-                          and any(len(q) for q in _FILT_DATA[k])]
-
-            _hdr = ['tick']
-            for _k in _keys:
-                _lbl = _ang_label(_UNIT_META[_u][_k][2])      # unit label (rad or deg/Nm/…)
-                for i in range(JOINTS):
-                    _hdr.append(f'J{i+1}_{_k}[{_lbl}]')
-            for _k in _cmd_keys:
-                for i in range(JOINTS):
-                    _hdr.append(f'J{i+1}_{_k}_cmd')
-            for _k in _tgt_keys:
-                for i in range(JOINTS):
-                    _hdr.append(f'J{i+1}_{_k}_target')
-            for _k in _filt_keys:
-                for i in range(JOINTS):
-                    _hdr.append(f'J{i+1}_{_k}_filtered')
-
-            _ticks = list(_plot_buf_tick)
-            _snap      = {k: [list(q) for q in _KEY_DATA[k]] for k in _keys}
-            _snap_cmd  = {k: [list(q) for q in _CMD_DATA[k]] for k in _cmd_keys}
-            _snap_tgt  = {k: [list(q) for q in _TGT_DATA[k]] for k in _tgt_keys}
-            _snap_filt = {k: [list(q) for q in _FILT_DATA[k]] for k in _filt_keys}
-
-            buf = io.StringIO()
-            buf.write(','.join(_hdr) + '\n')
-            for r in range(len(_ticks)):
-                row = [str(_ticks[r])]
-                for _k in _keys:
-                    _d = _snap[_k]
-                    row += [str(_d[i][r]) if r < len(_d[i]) else '' for i in range(JOINTS)]
-                # overlay buffers align to the TAIL of the tick axis, not the head.
-                for _grp, _ks in ((_snap_cmd, _cmd_keys), (_snap_tgt, _tgt_keys),
-                                  (_snap_filt, _filt_keys)):
-                    for _k in _ks:
-                        _d = _grp[_k]
-                        _off = len(_ticks) - len(_d[0]) if _d and _d[0] else len(_ticks)
-                        for i in range(JOINTS):
-                            _ri = r - _off
-                            row.append(str(_d[i][_ri]) if 0 <= _ri < len(_d[i]) else '')
-                buf.write(','.join(row) + '\n')
-
-            ui.download(buf.getvalue().encode('utf-8'),
-                        f'plot_{_u}_{int(time.time())}.csv')
+            """Dump the plot history to a CSV the browser downloads: one row per sample, every chart of the current
+            units for every joint (gui_plots_core.csv_text)."""
+            ui.download(plots_core.csv_text(_plot, _page).encode('utf-8'),
+                        plots_core.csv_name(_plot, time.time()))
 
     # ─── Firmware ───────────────────────────────────────────
     # Motor-driver firmware updates over CAN. See docs/firmware_flashing.md.
     #
-    # This tab NEVER opens a CAN socket. It drives tools/flash_motor_firmware.py
-    # as a subprocess with --progress-json and renders the stream, which keeps
+    # This tab NEVER opens a CAN socket. gui_firmware_core.py runs the flasher
+    # (tools/flash_motor_firmware.py) as a child process and the tab shows what it reports, which keeps
     # "only RTI transmits during normal operation" intact and keeps ONE flashing
     # implementation — the thing this tab runs is the thing you test from a
     # terminal. The handover itself is RTI's FLASHING mode: RTI stays alive and
     # keeps ticking (E-stop, IO, telemetry) but stops transmitting.
-    # These two run while the tab is being BUILT (this file executes top-to-bottom
-    # at import), so unlike the rest of the firmware helpers they cannot live
-    # further down next to the handlers.
-    _FW_LATEST = "__latest__"       # sentinel option: "whatever GitHub calls latest"
-    _fw_gh_module = None
-
-    def _fw_github_module():
-        """tools/firmware_github.py, imported lazily and cached.
-
-        Lazy and never imported at module scope on purpose: the dashboard has to
-        keep starting on a box where tools/ is missing or broken. A firmware
-        convenience is not worth a dead GUI.
-        """
-        global _fw_gh_module
-        if _fw_gh_module is None:
-            tools_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools")
-            if tools_dir not in sys.path:
-                sys.path.insert(0, tools_dir)
-            import firmware_github
-            _fw_gh_module = firmware_github
-        return _fw_gh_module
-
-    def _fw_product_options():
-        """{product_id: label} from tools/firmware_github.py, or {} if unreadable.
-
-        Not hardcoded: the registry there is the single source of truth for which
-        repo a product maps to. Empty on failure rather than a guess — an empty
-        picker is honest, a stale one flashes the wrong image.
-        """
-        try:
-            return {pid: spec["label"]
-                    for pid, spec in _fw_github_module().FIRMWARE_PRODUCTS.items()}
-        except Exception:
-            return {}
 
     with ui.tab_panel(tab_firmware):
         with ui.row().classes("gap-4 items-start flex-wrap w-full"):
@@ -3337,13 +2554,13 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                         .classes("text-xs text-gray-500")
 
                 with ui.column().classes("w-full gap-1") as fw_github_box:
-                    _fw_products = _fw_product_options()
+                    _fw_products = firmware_core.product_options()
                     fw_product = ui.select(_fw_products, label="Driver",
                                            value=next(iter(_fw_products), None)) \
                         .props("dense").classes("w-full")
                     with ui.row().classes("gap-2 items-end w-full"):
-                        fw_version = ui.select({_FW_LATEST: "Latest release"},
-                                               value=_FW_LATEST, label="Version") \
+                        fw_version = ui.select({firmware_core.LATEST: "Latest release"},
+                                               value=firmware_core.LATEST, label="Version") \
                             .props("dense").classes("flex-1")
                         fw_fetch_btn = ui.button(
                             "Fetch", on_click=lambda: handle_fw_fetch_releases()) \
@@ -3410,8 +2627,8 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
                                       on_change=lambda: _fwr_sync_source()) \
                     .props("inline dense").classes("text-sm")
                 with ui.row().classes("gap-2 items-end") as fwr_github_box:
-                    fwr_version = ui.select({_FW_LATEST: "Latest release"},
-                                            value=_FW_LATEST, label="Target version") \
+                    fwr_version = ui.select({firmware_core.LATEST: "Latest release"},
+                                            value=firmware_core.LATEST, label="Target version") \
                         .props("dense").classes("w-56")
                     ui.button("Fetch versions",
                               on_click=lambda: handle_fwr_fetch()).props("outline dense")
@@ -3481,20 +2698,19 @@ except Exception:
 
 
 # ─────────────────────────────────────────────────────────────
-# FIRMWARE TAB — subprocess driver
+# FIRMWARE TAB — the widgets' side of gui_firmware_core.py
 # ─────────────────────────────────────────────────────────────
-# The tab owns no CAN socket and no flashing logic; it spawns the CLI and
-# renders its JSON lines. Deliberately NOT start_new_session: if this GUI is
-# restarted mid-flash the child must die with it. An orphaned flasher still
-# transmitting after RTI has left FLASHING mode is the two-transmitter failure
-# the whole design exists to prevent, whereas a killed one merely leaves the
-# board in its bootloader, which is recoverable.
-_FLASHER_CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "tools", "flash_motor_firmware.py")
+# The tab owns no CAN socket and no flashing logic: gui_firmware_core.py runs the flasher as a child process and says
+# what it reports and what each button may do; here that goes onto the widgets, the dialogs and the tab's log.
 # The flasher session (the running subprocess, and `starting` — claimed synchronously, covering the gap before the
-# subprocess exists; see _fw_run_cli) lives in a MODULE since review G5 (2026-11-20): this script runs again at every
-# page load, and its globals made each page think no flash was running (gui_firmware_session.py).
+# subprocess exists; see firmware_core.claim) lives in a MODULE since review G5 (2026-11-20): this script runs again
+# at every page load, and its globals made each page think no flash was running (gui_firmware_session.py).
 from gui_firmware_session import SESSION as _fw_session   # noqa: E402
+
+_fw_state = firmware_core.new_state()      # this page's memory of RTI's tick (is RTI alive?)
+_FW_TEXT_CLASS = {"ok": "text-green-700", "warning": "text-orange-600 font-bold", "fault": "text-red-600 font-bold",
+                  "off": "text-gray-500", None: "text-gray-700"}        # what a readout or a preflight line MEANS
+_FW_QUESTION_COLOUR = {None: "primary", "warning": "orange", "fault": "red"}    # a question's confirming button
 
 
 def _fw_busy():
@@ -3507,37 +2723,9 @@ def _fw_log(line):
     fw_log.push(f"{display_time.fmt(time.time(), '%H:%M:%S')}  {line}")
 
 
-def _fw_park_state():
-    """(max_gravity_nm, advisory_limit_nm, under_advisory) — DISPLAY ONLY.
-
-    RTI no longer gates on this. Gravity torque says how hard the motors are
-    working, not whether the arm is resting on something, and PAR6's own standby
-    pose reads 1.80 Nm against the shipped 1.0 Nm limit — the gate refused the
-    correct answer. Entry now needs an explicit human claim instead. The number
-    is still worth showing: it is a useful sanity check, just not a verdict.
-    """
-    g = shared_data.joint['joint_gravity_torque'][:JOINTS]
-    worst = float(max(abs(float(v)) for v in g)) if len(g) else 0.0
-    limit = float(_sys_cfg.get('maintenance_defaults', {})
-                  .get('flash_park_max_gravity_nm', 1.0))
-    return worst, limit, worst <= limit
-
-
 def _fw_bus_ours():
-    """(ok, reason) — mirrors flash_motor_firmware.bus_available().
-
-    The bus is ours in exactly two cases: RTI granted FLASHING, or RTI is not
-    running at all (the recovery path). Checking only the mode string would
-    disable every button on a box where the runtime is down — which is when the
-    flasher matters most.
-    """
-    if not _fw_alive_cached:
-        return True, ""
-    mode = shared_data.robot_mode.get() or "---"
-    if mode == "FLASHING":
-        return True, ""
-    return False, (f"RTI is in {mode} mode and still owns the bus. "
-                   "Hand it over first (step 1).")
+    """(ok, reason): may the flasher transmit now? RTI granted FLASHING, or RTI is not running at all."""
+    return firmware_core.bus_ours(shared_data, _fw_state)
 
 
 def _fw_sync_source():
@@ -3546,9 +2734,7 @@ def _fw_sync_source():
     fw_file_box.set_visibility(source == "file")
     fw_upload_box.set_visibility(source == "upload")
     fw_github_box.set_visibility(source == "github")
-    # `validate` takes a path, so it cannot check a release that has not been
-    # downloaded yet. The flash itself still validates before erasing anything.
-    fw_validate_btn.set_enabled(source != "github")
+    fw_validate_btn.set_enabled(firmware_core.can_validate(source))
 
 
 async def handle_fw_upload(event):
@@ -3560,76 +2746,41 @@ async def handle_fw_upload(event):
             name, data = f.name, await f.read()
         else:                                            # an older NiceGUI
             name, data = event.name, event.content.read()
-        path = _fw_github_module().save_uploaded_firmware(name, data)
     except Exception as exc:
-        _fw_log(f"ERROR: could not save the upload: {exc}")
-        ui.notify(f"Could not save the upload: {exc}", type="negative", timeout=10000)
+        saved = firmware_core.upload_failed(exc)
+    else:
+        saved = firmware_core.save_upload(name, data)
+    if not saved["ok"]:
+        _fw_log(saved["log"])
+        ui.notify(saved["message"], type="negative", timeout=10000)
         return
-    fw_file.value = str(path)
-    fw_upload_label.set_text(f"{path}  ({len(data)} bytes)")
-    _fw_log(f"Uploaded {name} -> {path} ({len(data)} bytes)")
-    ui.notify("Uploaded. Validate it before flashing.", type="positive")
+    fw_file.value = saved["path"]
+    fw_upload_label.set_text(saved["label"])
+    _fw_log(saved["log"])
+    ui.notify(saved["message"], type="positive")
 
 
 async def handle_fw_fetch_releases():
     """Populate the version picker from GitHub, falling back to the local cache."""
     product = fw_product.value
     if not product:
-        ui.notify("No driver selected", type="warning")
+        ui.notify(firmware_core.NO_DRIVER_TEXT, type="warning")
         return
     fw_fetch_btn.disable()
-    fw_github_note.set_text("Fetching release list ...")
+    fw_github_note.set_text(firmware_core.FETCHING_TEXT)
     try:
-        github = _fw_github_module()
-        try:
-            releases = await asyncio.to_thread(github.list_releases, product)
-            options = {_FW_LATEST: "Latest release"}
-            for release in releases:
-                label = release["tag"]
-                if release.get("prerelease"):
-                    label += "  (pre-release)"
-                if not (release.get("has_manifest") and release.get("has_bin")):
-                    label += "  — no firmware asset"
-                options[release["tag"]] = label
-            fw_version.set_options(options, value=_FW_LATEST)
-            fw_github_note.set_text(f"{len(releases)} release(s) on GitHub.")
-            _fw_log(f"GitHub: {len(releases)} release(s) for {product}")
-        except github.FirmwareFetchError as exc:
-            # Egress is firewalled on some boxes (see block_internet.md), so an
-            # offline Pi is expected rather than exceptional — show what has
-            # already been downloaded instead of just failing.
-            cached = [entry for entry in github.list_cached_firmware()
-                      if entry["product_id"] == product]
-            options = {entry["tag"]: f"{entry['tag']}  (cached)" for entry in cached}
-            fw_version.set_options(options, value=next(iter(options), None))
-            fw_github_note.set_text(
-                f"GitHub unreachable. {len(cached)} cached release(s) available."
-                if cached else "GitHub unreachable and nothing is cached.")
-            _fw_log(f"GitHub fetch failed: {exc}")
-    except Exception as exc:
-        fw_github_note.set_text(f"Could not list releases: {exc}")
-        _fw_log(f"ERROR: {exc}")
+        found = await firmware_core.release_options(product)
+        if found["options"] is not None:
+            fw_version.set_options(found["options"], value=found["value"])
+        fw_github_note.set_text(found["note"])
+        _fw_log(found["log"])
     finally:
         fw_fetch_btn.enable()
 
 
 def _fw_source_args():
     """(cli_args, description) for the selected source, or (None, why-not)."""
-    source = fw_source.value
-    if source == "github":
-        if not fw_product.value:
-            return None, "Pick a driver first."
-        tag = fw_version.value
-        if tag and tag != _FW_LATEST:
-            return (["--product", str(fw_product.value), "--version", str(tag)],
-                    f"{fw_product.value} {tag}")
-        return (["--product", str(fw_product.value), "--latest"],
-                f"{fw_product.value} latest")
-    path = str(fw_file.value or "").strip()
-    if not path:
-        return None, ("Upload a .bin first." if source == "upload"
-                      else "Enter the path to a .bin first.")
-    return ["--file", path], os.path.basename(path)
+    return firmware_core.source_args(fw_source.value, fw_product.value, fw_version.value, fw_file.value)
 
 
 async def _fw_confirm(title, body, ok_text="Continue", color="orange"):
@@ -3643,16 +2794,20 @@ async def _fw_confirm(title, body, ok_text="Continue", color="orange"):
     return bool(await dialog)
 
 
+async def _fw_ask(question):
+    """Ask one of firmware_core's questions; True when the person confirms."""
+    return await _fw_confirm(question["title"], question["body"], ok_text=question["ok_text"],
+                             color=_FW_QUESTION_COLOUR[question["level"]])
+
+
 def _fw_show_boards(boards):
     fw_scan_chips.clear()
-    role = {0: "J1", 1: "J2", 2: "J3", 3: "J4", 4: "J5", 5: "J6", 6: "gripper"}
     with fw_scan_chips:
         if not boards:
-            ui.label("none in a bootloader").classes("text-xs text-gray-500")
+            ui.label(firmware_core.NO_BOARDS_TEXT).classes("text-xs text-gray-500")
             return
         for board in boards:
-            label = f"{board} · {role[board]}" if board in role else str(board)
-            ui.chip(label).props("dense color=orange text-color=white")
+            ui.chip(firmware_core.board_label(board)).props("dense color=orange text-color=white")
 
 
 async def handle_fw_scan(active):
@@ -3660,161 +2815,91 @@ async def handle_fw_scan(active):
     if not ok:
         ui.notify(reason, type="negative", timeout=10000)
         return
-    if active and not await _fw_confirm(
-            "Active scan reboots every motor",
-            "Every driver on the bus is commanded into its bootloader to answer, "
-            "so all of them LOSE TORQUE and reboot. They return to their "
-            "application ~3 s after the bus goes quiet.\n\n"
-            "Takes about 20 s. Use the passive scan if you only want to find a "
-            "board left behind by an interrupted flash."):
+    scan = firmware_core.scan_request(active)
+    if scan["question"] and not await _fw_ask(scan["question"]):
         return
-    await _fw_run_cli(["scan"] + ([] if active else ["--no-reset"]),
-                      "active scan" if active else "passive scan")
-
-
-def _fw_park_pose_deg():
-    """Park pose from the robot XML, in degrees, or None if the robot has none."""
-    pose = (_xml_cfg or {}).get('park_pose')
-    if not pose:
-        return None
-    return [math.degrees(v) for v in pose]
+    await _fw_run_cli(scan["args"], scan["label"])
 
 
 async def handle_fw_move_to_park():
-    """Send the arm to its park pose so it can safely lose torque.
-
-    Goes through move_joints (EXEC), which means the robot must be ENABLED and
-    HOMED. That is not a limitation to work around — an unhomed robot has no
-    trustworthy idea where it is, so commanding it to an absolute pose is exactly
-    what you must not do. When it cannot be used, the override is the answer.
-    """
-    pose = _fw_park_pose_deg()
-    if pose is None:
-        ui.notify("This robot declares no <park_pose> in its XML — park it by "
-                  "hand, then confirm.", type="warning", timeout=10000)
+    """Send the arm to its park pose so it can safely lose torque. firmware_core.park_request says when it may:
+    the move needs the robot ENABLED and HOMED; when it cannot be used, the override is the answer."""
+    park = firmware_core.park_request(shared_data, _xml_cfg)
+    if park["result"] == "no_pose":
+        ui.notify(park["message"], type="warning", timeout=10000)
         return
-    if shared_data.homed_state.get() != "HOMED":
-        ui.notify("Robot is NOT HOMED, so it cannot be moved to an absolute pose. "
-                  "Home it first, or park by hand and use the override.",
-                  type="negative", timeout=12000)
+    if park["result"] == "not_homed":
+        ui.notify(park["message"], type="negative", timeout=12000)
         return
-    pretty = ", ".join(f"{v:.0f}" for v in pose)
-    if not await _fw_confirm(
-            "Move the arm to its park pose?",
-            f"Target (degrees): {pretty}\n\n"
-            "The arm will move. Make sure its path is clear.",
-            ok_text="MOVE", color="primary"):
+    if not await _fw_ask(park["question"]):
         return
-    _fw_log(f"Moving to park pose [{pretty}] deg")
-    _exec(lambda r: r.move_joints(*pose), "move_joints(park)")
-    ui.notify("Park move commanded — wait for it to finish, then confirm it is "
-              "parked.", type="info", timeout=8000)
+    _fw_log(park["log"])
+    firmware_core.move_to_park(_page, park["pose"])
+    ui.notify(firmware_core.PARK_SENT_TEXT, type="info", timeout=8000)
 
 
 async def handle_fw_enter():
-    """Enter FLASHING. Requires an explicit claim about the arm — see
-    RobotClient.enter_flashing_mode(); there is no automatic park test."""
-    worst, _limit, _ok = _fw_park_state()
+    """Enter FLASHING. Requires an explicit claim about the arm (firmware_core.enter_request): there is no automatic
+    park test, and the override asks first."""
+    worst, _limit, _ok = firmware_core.park_state(shared_data, _sys_cfg, JOINTS)
     force = bool(fw_force.value)
     parked = bool(fw_parked_confirm.value)
-    if not (parked or force):
-        ui.notify("Confirm the arm is parked, or tick the override if it is "
-                  "supported some other way. Motors go limp in FLASHING.",
-                  type="negative", timeout=10000)
+    enter = firmware_core.enter_request(parked, force, worst, _sys_cfg)
+    if enter["result"] == "refused":
+        ui.notify(enter["message"], type="negative", timeout=10000)
         return
-    # The override is the one path with no machine-checkable safety net, so it
-    # gets a dialog naming the consequence rather than a quiet checkbox.
-    if force and not await _fw_confirm(
-            "Override the park requirement?",
-            # The drives' watchdog from system.xml (<drive_watchdog_ms>, 100 ms since 2026-10-13; the text said ~5 s, the
-            # old bring-up value, until 2026-10-24).
-            f"Every motor will LOSE TORQUE {_sys_cfg.get('drive_watchdog_ms', 100) / 1000:g} s after the robot falls "
-            "silent on the bus: each drive's watchdog lets go, the joints brake into a slow sag (shorted-phase "
-            "brake), the gripper brakes or coasts as its drive is set (the Gripper tab's \"When idle\"). They stay "
-            "that way for the whole session — about 25 s per joint.\n\n"
-            "If the arm is not parked or physically supported, IT WILL FALL. "
-            "Anything it lands on, including a person, is in the way.\n\n"
-            "Only continue if you have supported it by other means.",
-            ok_text="I HAVE SUPPORTED THE ARM", color="red"):
+    if enter["result"] == "ask" and not await _fw_ask(enter["question"]):
         return
-    _fw_log(f"Handing bus to the flasher — "
-            + ("OVERRIDE, arm NOT parked" if force else "operator confirmed PARKED")
-            + f" (gravity {worst:.2f} Nm)")
-    _exec(lambda r: r.enter_flashing_mode(parked_confirmed=parked, force=force),
-          "enter_flashing_mode")
+    _fw_log(enter["log"])
+    firmware_core.enter_flashing(_page, parked, force)
 
 
 def handle_fw_exit():
-    _fw_log("Taking the bus back — RTI resumes normal traffic")
-    _exec(lambda r: r.exit_flashing_mode(), "exit_flashing_mode")
+    _fw_log(firmware_core.EXIT_LOG)
+    firmware_core.exit_flashing(_page)
+
+
+def _fw_show_event(event):
+    """One thing the flasher reported (firmware_core.line_event), onto the widgets."""
+    kind = event["kind"]
+    if kind == "log":
+        _fw_log(event["text"])
+    elif kind == "boards":
+        _fw_show_boards(event["boards"])
+    elif kind == "progress":
+        fw_progress.set_value(event["fraction"])
+        fw_stage_label.set_text(event["text"])
+    elif kind == "result":
+        _fw_log(event["log"])
+        fw_stage_label.set_text(event["stage"])
+        ui.notify(event["message"], type="positive" if event["ok"] else "negative", timeout=10000)
+    elif kind == "error":
+        _fw_log(event["log"])
+        ui.notify(event["message"], type="negative", timeout=10000)
 
 
 async def _fw_run_cli(args, label):
-    """Spawn the flasher CLI and pump its JSON lines into the UI."""
-    # the process alone is NOT a sufficient guard: it is only assigned after the
-    # `await` below, so two click events queued close together both saw None and
-    # both spawned a flasher. Disabling the buttons does not help — an event
-    # already in flight is still delivered. This dashboard is a single shared UI
-    # (no @ui.page), so the two clicks can even come from different browsers.
-    # `_fw_session.starting` is set SYNCHRONOUSLY, before any await, closing the window.
-    if _fw_busy():
-        ui.notify("A firmware operation is already running", type="warning")
+    """Run the flasher and show what it reports. One at a time for the whole dashboard (every page, every browser):
+    firmware_core.claim takes the slot before any await, firmware_core.run_cli gives it back."""
+    if not firmware_core.claim(_fw_session):
+        ui.notify(firmware_core.BUSY_TEXT, type="warning")
         return
-    _fw_session.starting = True
     _fw_set_busy(True)
     fw_progress.set_value(0.0)
-    fw_stage_label.set_text(f"{label}: starting")
-    _fw_log(f"$ {os.path.basename(_FLASHER_CLI)} {' '.join(args)}")
+    fw_stage_label.set_text(firmware_core.starting_text(label))
+    _fw_log(firmware_core.command_line(args))
     try:
-        proc = _fw_session.proc = await asyncio.create_subprocess_exec(
-            sys.executable, _FLASHER_CLI, *args, "--progress-json",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        async for raw in proc.stdout:
-            line = raw.decode(errors="replace").strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                _fw_log(line)          # not JSON: show it rather than swallow it
-                continue
-            kind = msg.get("type")
-            if kind == "log":
-                _fw_log(msg.get("message", ""))
-            elif kind == "boards":
-                _fw_show_boards(sorted(msg.get("boards") or []))
-            elif kind == "progress":
-                fw_progress.set_value(float(msg.get("fraction") or 0.0))
-                page, total = msg.get("page"), msg.get("total_pages")
-                detail = f"  page {page + 1}/{total}" if page is not None and total else ""
-                fw_stage_label.set_text(
-                    f"{msg.get('stage', '')}: {msg.get('message', '')}{detail}")
-            elif kind == "result":
-                ok = bool(msg.get("ok"))
-                _fw_log(("OK: " if ok else "FAILED: ") + str(msg.get("message", "")))
-                fw_stage_label.set_text("done" if ok else "failed")
-                ui.notify(str(msg.get("message", "")),
-                          type="positive" if ok else "negative", timeout=10000)
-        await proc.wait()
-        _stderr = (await proc.stderr.read()).decode(errors="replace").strip()
-        if proc.returncode not in (0, None) and _stderr:
-            # Plain-text output is redirected to stderr in JSON mode, so this is
-            # where a crash (as opposed to a clean refusal) shows up.
-            _fw_log(_stderr.splitlines()[-1])
-    except Exception as exc:
-        _fw_log(f"ERROR: could not run the flasher: {exc}")
-        ui.notify(f"Could not run the flasher: {exc}", type="negative", timeout=10000)
+        await firmware_core.run_cli(_fw_session, args, _fw_show_event)
     finally:
-        _fw_session.proc = None
-        _fw_session.starting = False
         _fw_set_busy(False)
 
 
 async def handle_fw_validate():
-    if not fw_file.value:
-        ui.notify("Enter the path to a .bin first", type="warning")
+    validate = firmware_core.validate_request(fw_file.value)
+    if validate is None:
+        ui.notify(firmware_core.NO_FILE_TEXT, type="warning")
         return
-    await _fw_run_cli(["validate", "--file", str(fw_file.value)], "validate")
+    await _fw_run_cli(validate["args"], validate["label"])
 
 
 async def handle_fw_flash():
@@ -3822,30 +2907,14 @@ async def handle_fw_flash():
     if not ok:
         ui.notify(reason, type="negative", timeout=10000)
         return
-    source_args, described = _fw_source_args()
-    if source_args is None:
+    image_args, described = _fw_source_args()
+    if image_args is None:
         ui.notify(described, type="warning")
         return
-
-    node = int(fw_node.value or 0)
-    args = ["flash", "--node", str(node)] + source_args
-    app_node = fw_app_node.value
-    if app_node is not None and str(app_node) != "" and int(app_node) != node:
-        args += ["--app-node", str(int(app_node))]
-    if not fw_erase.value:
-        args.append("--no-erase")
-
-    role = {0: "J1", 1: "J2", 2: "J3", 3: "J4", 4: "J5", 5: "J6", 6: "gripper"}
-    if not await _fw_confirm(
-            f"Flash node {node} ({role.get(node, 'unexpected node')})?",
-            f"Image: {described}\n"
-            f"{'Erases the application first. ' if fw_erase.value else ''}"
-            "The driver reboots and is limp for ~25 s.\n\n"
-            "An interrupted flash is NOT a brick — the board waits in its "
-            "bootloader and can be flashed again.",
-            ok_text="FLASH", color="red"):
+    flash = firmware_core.flash_request(fw_node.value, fw_app_node.value, fw_erase.value, image_args, described)
+    if not await _fw_ask(flash["question"]):
         return
-    await _fw_run_cli(args, f"flash node {node}")
+    await _fw_run_cli(flash["args"], flash["label"])
 
 
 def _fwr_sync_source():
@@ -3854,111 +2923,55 @@ def _fwr_sync_source():
 
 
 def _fwr_source_args():
-    """CLI source flags for update-robot, or (None, why-not)."""
-    if fwr_source.value == "dir":
-        path = str(fwr_dir.value or "").strip()
-        if not path:
-            return None, "Enter the folder holding the .bin files."
-        return ["--dir", path], f"folder {path}"
-    tag = fwr_version.value
-    if tag and tag != _FW_LATEST:
-        return ["--version", str(tag)], str(tag)
-    return ["--latest"], "latest release"
+    """The flasher's source flags for a whole-robot update, or (None, why-not)."""
+    return firmware_core.robot_source_args(fwr_source.value, fwr_dir.value, fwr_version.value)
 
 
 async def handle_fwr_fetch():
-    """Version list for a whole-robot update: only tags EVERY product has.
-
-    A robot cannot be updated to a version one of its drivers never shipped, so
-    offering such a tag would just produce a preflight failure later.
-    """
-    try:
-        github = _fw_github_module()
-        per_product = {}
-        for product in github.FIRMWARE_PRODUCTS:
-            try:
-                releases = await asyncio.to_thread(github.list_releases, product)
-                per_product[product] = {
-                    r["tag"] for r in releases
-                    if r.get("has_manifest") and r.get("has_bin")}
-            except github.FirmwareFetchError:
-                per_product[product] = {
-                    e["tag"] for e in github.list_cached_firmware()
-                    if e["product_id"] == product}
-        common = set.intersection(*per_product.values()) if per_product else set()
-        options = {_FW_LATEST: "Latest release"}
-        for tag in sorted(common, reverse=True):
-            options[tag] = tag
-        fwr_version.set_options(options, value=_FW_LATEST)
-        _fw_log(f"Whole-robot versions available for ALL drivers: "
-                f"{sorted(common, reverse=True) or 'none'}")
-        if not common:
-            ui.notify("No single version exists for every driver — update them "
-                      "individually, or use a local folder.",
-                      type="warning", timeout=12000)
-    except Exception as exc:
-        _fw_log(f"ERROR listing versions: {exc}")
-        ui.notify(f"Could not list versions: {exc}", type="negative", timeout=10000)
+    """Version list for a whole-robot update: only tags EVERY product has (firmware_core.robot_version_options)."""
+    found = await firmware_core.robot_version_options()
+    if found["options"] is not None:
+        fwr_version.set_options(found["options"], value=firmware_core.LATEST)
+    _fw_log(found["log"])
+    if found["result"] == "none_common":
+        ui.notify(found["message"], type="warning", timeout=12000)
+    elif found["result"] == "failed":
+        ui.notify(found["message"], type="negative", timeout=10000)
 
 
-def _fwr_render(rows, preflight_lines, ok):
+def _fwr_render(preflight):
+    """Draw a preflight (firmware_core.preflight): the inventory, its verdict lines, and whether Update may be
+    pressed."""
     fwr_table.clear()
     with fwr_table:
-        ui.label(f"{'node':<6}{'role':<10}{'driver':<16}{'current':<10}target") \
+        ui.label(firmware_core.INVENTORY_HEADER) \
             .classes("text-gray-500")
-        for line in rows:
+        for line in preflight["rows"]:
             ui.label(line)
     fwr_preflight.clear()
     with fwr_preflight:
-        for line in preflight_lines:
-            ui.label(line).classes(
-                "text-green-700" if line.startswith("OK") else "text-red-600 font-bold")
-    fwr_go_btn.set_enabled(bool(ok) and not _fw_busy())
+        for line, status in preflight["lines"]:
+            ui.label(line).classes(_FW_TEXT_CLASS[status])
+    fwr_go_btn.set_enabled(bool(preflight["ok"]) and not _fw_busy())
 
 
 async def handle_fwr_preflight():
-    """Resolve images and read the inventory WITHOUT flashing.
-
-    Runs the same CLI with an empty stdin so its confirmation prompt aborts:
-    the preflight the operator sees is literally the preflight the update runs,
-    rather than a second implementation that could disagree with it.
-    """
-    source_args, described = _fwr_source_args()
-    if source_args is None:
+    """Resolve images and read the inventory WITHOUT flashing (firmware_core.preflight)."""
+    image_args, described = _fwr_source_args()
+    if image_args is None:
         ui.notify(described, type="warning")
         return
     ok, reason = _fw_bus_ours()
     if not ok:
-        _fwr_render([], [f"BLOCKED: {reason}"], False)
+        _fwr_render(firmware_core.blocked_preflight(reason))
         return
-    _fw_log(f"Preflight for a whole-robot update -> {described}")
-    rows, preflight, resolved_ok = [], [], False
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, _FLASHER_CLI, "update-robot", *source_args,
-            "--from-node", str(int(fwr_from.value or 0)),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        out, err = await proc.communicate()
-        text = out.decode(errors="replace") + err.decode(errors="replace")
-        for line in text.splitlines():
-            stripped = line.strip()
-            if stripped[:1].isdigit() and len(stripped.split()) >= 4:
-                rows.append(line.rstrip())
-            elif "page(s), validation" in line:
-                preflight.append("OK  " + stripped)
-            elif stripped.startswith("ERROR"):
-                preflight.append(stripped)
-        resolved_ok = bool(rows) and not any(
-            p.startswith("ERROR") for p in preflight)
-        if resolved_ok:
-            preflight.append(f"OK  {len(rows)} node(s) resolved — "
-                             f"est. {len(rows) * 28 // 60 + 1} min limp")
-            fwr_est.set_text(f"~{len(rows) * 28 // 60 + 1} min, arm limp throughout")
-        _fw_log(text.strip().splitlines()[-1] if text.strip() else "(no output)")
-    except Exception as exc:
-        preflight.append(f"ERROR {exc}")
-    _fwr_render(rows, preflight or ["ERROR could not resolve anything"], resolved_ok)
+    _fw_log(firmware_core.preflight_log(described))
+    preflight = await firmware_core.preflight(image_args, fwr_from.value)
+    if preflight["estimate"]:
+        fwr_est.set_text(preflight["estimate"])
+    if preflight["log"] is not None:
+        _fw_log(preflight["log"])
+    _fwr_render(preflight)
 
 
 async def handle_fwr_update():
@@ -3966,36 +2979,20 @@ async def handle_fwr_update():
     if not ok:
         ui.notify(reason, type="negative", timeout=10000)
         return
-    source_args, described = _fwr_source_args()
-    if source_args is None:
+    image_args, described = _fwr_source_args()
+    if image_args is None:
         ui.notify(described, type="warning")
         return
-    start = int(fwr_from.value or 0)
-    if not await _fw_confirm(
-            "Update every declared node?",
-            f"Target: {described}\n"
-            + (f"Resuming from node {start}.\n" if start else "")
-            + "\nEach driver reboots in turn and the arm is LIMP for the whole "
-              "run — several minutes, not seconds.\n\n"
-              "A failure part-way leaves MIXED firmware; the log names the node "
-              "to resume from. Homing is invalidated either way.",
-            ok_text="UPDATE ALL", color="red"):
+    update = firmware_core.update_request(image_args, described, fwr_from.value)
+    if not await _fw_ask(update["question"]):
         return
-    args = ["update-robot"] + source_args + ["--from-node", str(start)]
-    await _fw_run_cli(args, f"update robot -> {described}")
+    await _fw_run_cli(update["args"], update["label"])
 
 
 def handle_fw_cancel():
-    """SIGINT the child — the CLI handles it and explains the recoverable state. Any page can cancel it (review G5)."""
-    proc = _fw_session.proc
-    if proc is None:
-        ui.notify("Nothing is running", type="info")
-        return
-    _fw_log("Cancelling — sending SIGINT to the flasher")
-    try:
-        proc.send_signal(signal.SIGINT)
-    except Exception as exc:
-        _fw_log(f"Could not signal the flasher: {exc}")
+    """Interrupt the running flasher — it explains the recoverable state. Any page can cancel it (review G5)."""
+    if not firmware_core.cancel(_fw_session, _fw_log):
+        ui.notify(firmware_core.NOTHING_RUNNING_TEXT, type="info")
 
 
 def _fw_set_busy(busy):
@@ -4011,92 +3008,30 @@ def _fw_set_busy(busy):
     if not busy:
         # refresh_firmware_tab re-applies the real gating (mode, bus ownership)
         # on its next pass; this only lifts the blanket lock.
-        fw_validate_btn.set_enabled(fw_source.value != "github")
-
-
-_fw_prev_tick = -1
-_fw_stale_cnt = 0
-_fw_alive_cached = True   # assume RTI is up until a refresh proves otherwise:
-                          # the safe default demands an explicit FLASHING grant
-
-
-def _fw_rti_alive():
-    """Own liveness check — update_tables keeps `_rti_alive` as a local, and
-    reaching into it would couple two refreshers running at different rates.
-    Two stale reads at 0.5 s = 1 s without loop_tick advancing."""
-    global _fw_prev_tick, _fw_stale_cnt
-    tick = int(shared_data.rti["loop_tick"][0])
-    if tick != _fw_prev_tick:
-        _fw_prev_tick, _fw_stale_cnt = tick, 0
-        return True
-    _fw_stale_cnt += 1
-    return _fw_stale_cnt < 2
+        fw_validate_btn.set_enabled(firmware_core.can_validate(fw_source.value))
 
 
 def refresh_firmware_tab():
     """Live park verdict + mode badge. Cheap, but only while the tab is open."""
-    global _fw_alive_cached
     if _active_tab_name(tabs.value) != 'Firmware':
         return
-    _alive = _fw_rti_alive()
-    _fw_alive_cached = _alive       # _fw_bus_ours reads this; _fw_rti_alive is
-                                    # stateful and must be called once per pass
-    mode = shared_data.robot_mode.get() or "---"
-    fw_mode_label.set_text(mode)
-    fw_mode_label.classes(replace="font-mono " + (
-        "text-orange-600 font-bold" if mode == "FLASHING" else "text-gray-700"))
-
-    worst, _limit, _ok = _fw_park_state()
-    _homed = shared_data.homed_state.get() or "---"
-    _pose = _fw_park_pose_deg()
-    fw_parkpose_label.set_text(
-        ", ".join(f"{v:.0f}" for v in _pose) + " deg" if _pose else "not declared")
-
-    # Shared memory OUTLIVES the RTI process, so with RTI stopped these are
-    # whatever the last run left behind. Saying so is the difference between a
-    # readout and a lie; this project has already been bitten once by stale shm
-    # looking live (see currently_doing.md).
-    if not _alive:
-        fw_gravity_label.set_text("stale (RTI stopped)")
-        fw_homed_label.set_text("stale (RTI stopped)")
-        fw_homed_label.classes(replace="font-mono text-gray-500")
-    else:
-        fw_gravity_label.set_text(f"{worst:.2f} Nm")
-        fw_homed_label.set_text(_homed)
-        fw_homed_label.classes(replace="font-mono " + (
-            "text-green-700" if _homed == "HOMED" else "text-orange-600 font-bold"))
-
-    # "Move to park" goes through EXEC, which requires ENABLED + HOMED. Say WHY
-    # it is unavailable rather than just greying it out — the reason determines
-    # what the operator should do instead (home it, or use the override).
-    _can_park = bool(_pose) and _alive and _homed == "HOMED" and mode != "FLASHING"
-    fw_park_btn.set_enabled(_can_park and not _fw_busy())
-    if not _pose:
-        fw_park_hint.set_text("no <park_pose> in the robot XML")
-    elif not _alive:
-        fw_park_hint.set_text("RTI is stopped")
-    elif mode == "FLASHING":
-        fw_park_hint.set_text("already in FLASHING")
-    elif _homed != "HOMED":
-        fw_park_hint.set_text("robot is not homed — park by hand, then override")
-    else:
-        fw_park_hint.set_text("")
-
-    # The bus is ours on a FLASHING grant OR with RTI stopped — same rule the
-    # CLI enforces in bus_available(), so the buttons cannot promise something
-    # the flasher would then refuse.
-    bus_ours, _ = _fw_bus_ours()
-    idle = not _fw_busy()
-    fw_flash_btn.set_enabled(bus_ours and idle)
-    fw_scan_passive_btn.set_enabled(bus_ours and idle)
-    fw_scan_active_btn.set_enabled(bus_ours and idle)
-    fw_validate_btn.set_enabled(idle and fw_source.value != "github")
-    fw_enter_btn.set_enabled(_alive and mode != "FLASHING" and idle)
-    fw_exit_btn.set_enabled(_alive and mode == "FLASHING" and idle)
-    fw_cancel_btn.set_visibility(not idle)
-
-    role = {0: "J1", 1: "J2", 2: "J3", 3: "J4", 4: "J5", 5: "J6", 6: "gripper"}
-    fw_node_role.set_text(role.get(int(fw_node.value or 0), "unexpected node"))
+    v = firmware_core.values(shared_data, _fw_state, _sys_cfg, _xml_cfg, JOINTS, _fw_busy(), fw_source.value)
+    fw_mode_label.set_text(v["mode"])
+    fw_mode_label.classes(replace="font-mono " + _FW_TEXT_CLASS[v["mode_status"]])
+    fw_parkpose_label.set_text(v["park_pose"])
+    fw_gravity_label.set_text(v["gravity"])
+    fw_homed_label.set_text(v["homed"])
+    fw_homed_label.classes(replace="font-mono " + _FW_TEXT_CLASS[v["homed_status"]])
+    fw_park_btn.set_enabled(v["can_park"])
+    fw_park_hint.set_text(v["park_hint"])
+    fw_flash_btn.set_enabled(v["can_flash"])
+    fw_scan_passive_btn.set_enabled(v["can_scan"])
+    fw_scan_active_btn.set_enabled(v["can_scan"])
+    fw_validate_btn.set_enabled(v["can_validate"])
+    fw_enter_btn.set_enabled(v["can_enter"])
+    fw_exit_btn.set_enabled(v["can_exit"])
+    fw_cancel_btn.set_visibility(v["cancel_shown"])
+    fw_node_role.set_text(firmware_core.node_role(fw_node.value))
 
 
 # Leaving the page must not leave a flasher transmitting on the bus.
@@ -4150,95 +3085,62 @@ def _set_angle_unit(unit):
     _preview_set_units()
 
 
-def update_tables():
-    global _prev_rti_tick, _rti_stale_cnt
-    global _gui_last_t, _gui_exec_last, _gui_period_ema, _gui_exec_ema, _gui_period_peak, _gui_exec_peak
+def _status_props(status, tail=" outline"):
+    """A badge's props for what its readout MEANS (ok / warning / fault / off): this dashboard's colours."""
+    return f"color={_STATUS_COLOUR[status]}{tail}"
 
-    _t_start = time.monotonic()
-    _gui_period = (_t_start - _gui_last_t) * 1e3 if _gui_last_t else 0.0
-    _gui_last_t = _t_start
-    if _gui_period > 0:
-        _gui_period_ema  = _GUI_EMA_ALPHA * _gui_period  + (1 - _GUI_EMA_ALPHA) * _gui_period_ema
-        _gui_period_peak = max(_gui_period_peak, _gui_period)
 
-    # ── RTI process liveness ──────────────────────────────────
-    # If loop_tick has not advanced for 3 consecutive 100 ms refreshes (~300 ms),
-    # RTI is considered stopped or frozen.
-    _cur_tick = int(shared_data.rti["loop_tick"][0])
-    if _cur_tick != _prev_rti_tick:
-        _rti_stale_cnt = 0
-        _rti_alive = True
-    else:
-        _rti_stale_cnt += 1
-        _rti_alive = _rti_stale_cnt < 3
-    _prev_rti_tick = _cur_tick
-
-    rti_process_badge.text = "RTI: RUNNING" if _rti_alive else "RTI: STOPPED"
-    rti_process_badge.props(f"color={'positive' if _rti_alive else 'negative'} outline")
+def _refresh_status_bar():
+    """The status bar's readouts. What each shows and means is gui_status_bar_core.values; the widgets and the colours
+    are here. Returns the values: the tabs' refreshes need the mode, the error count and the safety violation."""
+    sb = status_bar_core.values(shared_data, _status_liveness)
+    # RTI process liveness: stopped or frozen once loop_tick has not advanced for 3 consecutive refreshes (~300 ms).
+    rti_process_badge.text = sb["rti"]["text"]
+    rti_process_badge.props(_status_props(sb["rti"]["status"]))
 
     # MOTORS OFF is a toggle, so it has to say which way it will go. Reading the
     # mode (rather than tracking a local flag) keeps it honest when something
     # else — an error, another browser — changes the mode underneath us.
-    _limped = shared_data.robot_mode.get() == "SAFETY_STOP"
-    _limp_btn.text = "RESTORE MOTORS" if _limped else "MOTORS OFF"
-    _limp_btn.props(f"color={'positive' if _limped else 'deep-orange'} size=sm")
+    _limp_btn.text = sb["motors_off"]["text"]
+    _limp_btn.props(f"color={'positive' if sb['motors_off']['on'] else 'deep-orange'} size=sm")
     # SW E-STOP and Grav Comp (2026-11-18, review G4): the robot's state on every page. The E-stop's label was per page
     # and never synced: page A asserted it, page B (or A after a reload) still read "SW E-STOP", and pressing it there
     # RELEASED the E-stop. The toggle reads shared memory, so the label now says what a press does.
-    _es_on = bool(shared_data.rti["software_estop"][0])
-    _es_text = "Release E-Stop" if _es_on else "SW E-STOP"
-    if _sw_estop_btn is not None and _sw_estop_btn.text != _es_text:
-        _sw_estop_btn.text = _es_text
-        _sw_estop_btn.props("color=orange" if _es_on else "color=red size=sm")
-    _gc_on = shared_data.rti["gravity_comp_enabled"][0] > 0.5
-    _gc_text = "Grav Comp ON" if _gc_on else "Grav Comp OFF"
-    if _grav_comp_btn.text != _gc_text:
-        _grav_comp_btn.set_text(_gc_text)
-        _grav_comp_btn.props(f"color={'positive' if _gc_on else 'grey'} outline size=sm")
-    # Inertia / Coriolis feedforward buttons: the robot's real state (RTI starts both OFF; a script may toggle them).
-    for _dbtn, _dkey, _dname in ((_inertia_btn, "inertia_comp_enabled", "Inertia"),
-                                 (_coriolis_btn, "coriolis_comp_enabled", "Coriolis")):
-        _don = shared_data.rti[_dkey][0] > 0.5
-        _dtext = f"{_dname} {'ON' if _don else 'OFF'}"
-        if _dbtn.text != _dtext:
-            _dbtn.set_text(_dtext)
-            _dbtn.props(f"color={'positive' if _don else 'grey'} outline size=sm")
+    if _sw_estop_btn is not None and _sw_estop_btn.text != sb["sw_estop"]["text"]:
+        _sw_estop_btn.text = sb["sw_estop"]["text"]
+        _sw_estop_btn.props("color=orange" if sb["sw_estop"]["on"] else "color=red size=sm")
+    # Grav Comp and the inertia / Coriolis feedforward buttons: the robot's real state (a script may toggle them).
+    for _btn, _key in ((_grav_comp_btn, "gravity_comp"), (_inertia_btn, "inertia_comp"),
+                       (_coriolis_btn, "coriolis_comp")):
+        if _btn.text != sb[_key]["text"]:
+            _btn.set_text(sb[_key]["text"])
+            _btn.props(f"color={'positive' if sb[_key]['on'] else 'grey'} outline size=sm")
 
     # ── Robot CAN connection ──────────────────────────────────
-    _robot_can_ok = bool(shared_data.rti["robot_can_connected"][0])
-    robot_can_badge.text = "ROBOT: CONNECTED" if _robot_can_ok else "ROBOT: NO CAN"
-    robot_can_badge.props(f"color={'positive' if _robot_can_ok else 'negative'} outline")
+    robot_can_badge.text = sb["can"]["text"]
+    robot_can_badge.props(_status_props(sb["can"]["status"]))
 
-    # ── Status bar ───────────────────────────────────────────
-    mode = shared_data.robot_mode.get()
-    robot_mode_badge.text = f"MODE: {mode}"
-    _pl_live.text = (f"RTI: {shared_data.rti['payload_mass'][0]:.3f} kg @ ({shared_data.rti['payload_com_x'][0]*1000:.0f}, "
-                     f"{shared_data.rti['payload_com_y'][0]*1000:.0f}, {shared_data.rti['payload_com_z'][0]*1000:.0f}) mm")
-    robot_mode_badge.props(
-        f"color={'positive' if mode in ('running', 'rti', 'active') else 'negative' if 'error' in mode.lower() else 'grey'}"
-    )
-    robot_state_badge.text = f"STATE: {shared_data.robot_state.get()}"
-    homed = shared_data.homed_state.get()
-    homed_badge.text = homed
-    homed_badge.props(f"color={'positive' if homed == 'HOMED' else 'orange'} outline")
-    sim_badge.visible = shared_data.sim_mode.get() == "ON"
-    err_val = int(shared_data.rti['error_active'][0])
-    error_badge.text = f"ERR: {err_val}"
-    error_badge.props(f"color={'negative' if err_val else 'positive'} outline")
-    safety_violation = int(shared_data.rti['safety_violation'][0])
-    safety_badge.text = "SAFETY: STOP" if safety_violation else "SAFETY: OK"
-    safety_badge.props(f"color={'negative' if safety_violation else 'positive'} outline")
-    robot_cmd_label.text = f"CMD: {shared_data.robot_command.get()}"
-    recipe_label.text    = f"Recipe: {shared_data.active_recipe.get()}"
+    robot_mode_badge.text = sb["mode"]["text"]
+    _pl_live.text = sb["payload"]["text"]
+    robot_mode_badge.props(_status_props(sb["mode"]["status"], tail=""))
+    robot_state_badge.text = sb["state"]["text"]
+    homed_badge.text = sb["homed"]["text"]
+    homed_badge.props(_status_props(sb["homed"]["status"]))
+    sim_badge.visible = sb["simulation"]
+    error_badge.text = sb["errors"]["text"]
+    error_badge.props(_status_props(sb["errors"]["status"]))
+    safety_badge.text = sb["safety"]["text"]
+    safety_badge.props(_status_props(sb["safety"]["status"]))
+    robot_cmd_label.text = sb["command"]["text"]
+    recipe_label.text = sb["recipe"]["text"]
+    return sb
 
-    # ── Jog button blocked-direction indicators ───────────────────────────────
-    # Turn a direction button yellow when the JogHandler has blocked it at a soft limit.
-    # Only meaningful in JOG mode — reset to default in all other modes.
-    # props(remove="color") is required to actually clear a previously set color=warning;
-    # omitting color from the props string leaves the old value in place in NiceGUI.
-    _in_jog = (mode == "JOG")
-    for _ji in range(6):
-        _blocked = int(shared_data.joint['jog_blocked'][_ji]) if _in_jog else 0
+
+def _refresh_jog_blocked(mode):
+    """Turn a jog direction button yellow when the JogHandler has blocked it at a soft limit (gui_jog_core.blocked:
+    only meaningful in JOG mode, reset to default in all other modes). props(remove="color") is required to actually
+    clear a previously set color=warning; omitting color from the props string leaves the old value in place in NiceGUI."""
+    for _ji, _blocked in enumerate(jog_core.blocked(shared_data, mode)):
         if _blocked == -1:
             _jog_buttons[_ji]['neg'].props("color=warning")
             _jog_buttons[_ji]['pos'].props(remove="color")
@@ -4248,6 +3150,310 @@ def update_tables():
         else:
             _jog_buttons[_ji]['neg'].props(remove="color")
             _jog_buttons[_ji]['pos'].props(remove="color")
+
+
+def _error_props(status):
+    """An error badge's props: filled when it is a fault, outlined otherwise."""
+    return _status_props(status, tail="" if status == "fault" else " outline")
+
+
+_PACK_COLOUR = {"pd": "purple", "pid": "primary", None: "grey"}      # which command pack RTI sent (Motor tab)
+
+
+def _refresh_motor():
+    """The Motor tab's readouts. What each shows and means is gui_motor_core.values; the widgets and the colours are
+    here."""
+    m = motor_core.values(shared_data, JOINTS)
+    motor_table.rows = m["telemetry"]
+    motor_table.update()
+
+    # What was actually sent this tick. NaN = channel not commanded -> shown as '—'.
+    sent_table.rows = m["sent"]
+    sent_table.update()
+    sent_mode_badge.text = m["pack"]["text"]
+    sent_mode_badge.props(f"color={_PACK_COLOUR[m['pack']['kind']]} outline")
+
+    info_table.rows = m["info"]
+    info_table.update()
+
+    error_table.rows = m["errors"]
+    error_table.update()
+
+    for _i, _drive in enumerate(m["drives"]):
+        motor_conn_badges[_i].text = _drive["text"]
+        motor_conn_badges[_i].props(_status_props(_drive["status"], tail=""))
+        if _drive["errors"]["visible"]:
+            motor_err_badges[_i].text = _drive["errors"]["text"]
+            motor_err_badges[_i].props(_error_props(_drive["errors"]["status"]))
+            motor_err_badges[_i].set_visibility(True)
+        else:
+            motor_err_badges[_i].set_visibility(False)
+
+
+_GRIPPER_MODE_COLOUR = {"motor": "blue", "firmware": "purple", None: "grey"}
+_GRIPPER_STATE_CLASS = {"off": "text-gray-500", "object": "text-orange-600", "at_position": "text-green-600",
+                        "moving": "text-blue-600", "idle": "text-gray-700"}
+
+
+def _refresh_gripper():
+    """The Gripper tab's readouts. What each shows and means is gui_gripper_core.values; the widgets and the colours
+    are here."""
+    g = gripper_core.values(shared_data, _gripper, fmt)
+    gripper_table.rows = [g["status_row"]]
+    gripper_table.update()
+
+    _drive = g["motor"]
+    grp_motor_pos_lbl.text  = _drive["position"]
+    grp_motor_spd_lbl.text  = _drive["speed"]
+    grp_motor_cur_lbl.text  = _drive["current"]
+    grp_motor_temp_lbl.text = _drive["temperature"]
+    grp_motor_volt_lbl.text = _drive["voltage"]
+    grp_motor_kt_lbl.text   = _drive["kt"]
+    grp_motor_hw_lbl.text   = _drive["hw_version"]
+    grp_motor_sw_lbl.text   = _drive["sw_version"]
+    grp_motor_sn_lbl.text   = _drive["serial"]
+    grp_motor_idle_lbl.text = _drive["idle"]
+    grp_motor_board_lbl.text = _drive["board"]
+    if grp_tool_cell is not None:
+        grp_tool_cell["update"](g["tool"])
+
+    grp_motor_err_table.rows = [g["motor_errors_row"]]
+    grp_motor_err_table.update()
+    _jaws = g["joint"]
+    grp_pos_actual_lbl.text = _jaws["position"]
+    grp_spd_actual_lbl.text = _jaws["speed"]
+    grp_frc_actual_lbl.text = _jaws["force"]
+    grp_pos_target_lbl.text = _jaws["position_target"]
+    grp_spd_target_lbl.text = _jaws["speed_target"]
+    grp_frc_target_lbl.text = _jaws["force_target"]
+    grp_pos_cmd_lbl.text    = _jaws["position_commanded"]
+    grp_spd_cmd_lbl.text    = _jaws["speed_commanded"]
+    grp_frc_cmd_lbl.text    = _jaws["force_commanded"]
+
+    gripper_conn_badge.text = g["connection"]["text"]
+    gripper_conn_badge.props(_status_props(g["connection"]["status"], tail=""))
+
+    gripper_mode_badge.text = g["mode"]["text"]
+    gripper_mode_badge.props(f"color={_GRIPPER_MODE_COLOUR[g['mode']['mode']]} outline")
+
+    # Reflect the robot's mode in the toggle without sending anything (review G7, 2026-11-19: set_value fires the
+    # change handler — the flag tells it apart); not within the confirmation time of a click (the robot's answer may
+    # not be in shared memory yet: the click would be undone) — gui_gripper_core.mode_sync_due.
+    if gripper_core.mode_sync_due(_gripper, gripper_ctrl_mode_toggle.value, g["mode"]["toggle"], time.monotonic()):
+        _gripper["syncing"] = True
+        try:
+            gripper_ctrl_mode_toggle.set_value(g["mode"]["toggle"])
+        finally:
+            _gripper["syncing"] = False
+
+    # The command status line: motion / object detection, from the gripper's own report and this page's last command.
+    gripper_status_label.text = g["command"]["text"]
+    gripper_status_label.classes(replace=f"text-sm font-mono font-bold {_GRIPPER_STATE_CLASS[g['command']['state']]}")
+
+    if g["errors"]["visible"]:
+        gripper_err_badge.text = g["errors"]["text"]
+        gripper_err_badge.props(_error_props(g["errors"]["status"]))
+        gripper_err_badge.set_visibility(True)
+    else:
+        gripper_err_badge.set_visibility(False)
+
+
+_RTI_SUBSTATE_COLOUR = {"unpaired": "grey", "connected": "blue", "control_active": "positive", "stopping": "warning",
+                        "stopped_error": "negative", "unknown": "grey"}      # the link to a streaming PC
+_TEXT_STATUS_CLASS = {"ok": "text-green-500", "warning": "text-orange-500", "fault": "text-red-500",
+                      "off": "text-gray-400"}
+_LED_COLOUR = {"ok": "warning", "off": "grey"}      # a lit LED is drawn amber (I/O tab)
+
+
+def _text_class(status, plain="text-gray-600"):
+    """A readout text's colour class for what it MEANS; `plain` for a number without a level."""
+    return _TEXT_STATUS_CLASS.get(status, plain)
+
+
+def _refresh_rt_diagnostics(safety_violation, error_count):
+    """The RT Diagnostics tab's readouts. What each shows and means is gui_rt_diagnostics_core.values; the widgets
+    and the colours are here. The two arguments are the status bar's."""
+    d = rt_diagnostics_core.values(shared_data, _gui_timing, safety_violation, error_count, _xml_cfg.get('delta_t'))
+    health, loop, link, gui = d["health"], d["loop"], d["rti_mode"], d["gui"]
+    ts_label.text                = health["timestamp"]
+    tick_label.text              = health["tick"]
+    gripper_connected_label.text = health["gripper"]
+    hall_index_label.text        = health["hall"]
+    additional_pin2_label.text   = health["pin2"]
+    edge_detect_label.text       = health["edge"]
+    safety_violation_label.text  = health["safety_violation"]
+    error_active_label.text      = health["error_active"]
+    can_error_nodes_label.text   = health["can_error_nodes"]
+    can_old_data_label.text      = health["can_old_data"]
+
+    period_cur_label.text   = loop["period"]["current"]
+    period_avg_label.text   = loop["period"]["average"]
+    period_p95_label.text   = loop["period"]["p95"]
+    period_p99_label.text   = loop["period"]["p99"]
+    period_peak_label.text  = loop["period"]["peak"]
+    rate_cur_label.text     = loop["rate"]["current"]
+    rate_avg_label.text     = loop["rate"]["average"]
+    exec_cur_label.text     = loop["exec"]["current"]
+    exec_avg_label.text     = loop["exec"]["average"]
+    exec_p95_label.text     = loop["exec"]["p95"]
+    exec_p99_label.text     = loop["exec"]["p99"]
+    exec_peak_label.text    = loop["exec"]["peak"]
+    jitter_cur_label.text   = loop["jitter"]["current"]
+    jitter_avg_label.text   = loop["jitter"]["average"]
+    jitter_peak_label.text  = loop["jitter"]["peak"]
+    overrun_label.text      = loop["overruns"]
+    can_age_label.text      = loop["can_age"]["current"]
+    # The "EMA avg" column holds this tick's MINIMUM for the CAN age: minimum near current means every frame is
+    # stale (a real backlog); a small minimum with a large current means one frame class is old.
+    can_age_min_label.text  = loop["can_age"]["minimum"]
+    can_age_peak_label.text = loop["can_age"]["peak"]
+    loop_delay_order_label.text = loop["order"]
+    # Colour the live value: green = current, amber = drifting, red = acting on the past.
+    can_age_label.classes(replace='font-mono ' + _text_class(loop["can_age"]["status"]))
+
+    # ── RTI mode panel ────────────────────────────────────
+    rti_substate_badge.text = link["substate"]["text"]
+    rti_substate_badge.props(f"color={_RTI_SUBSTATE_COLOUR[link['substate']['state']]} outline")
+    rti_bw_tx_label.text    = link["bandwidth"]["tx"]
+    rti_bw_rx_label.text    = link["bandwidth"]["rx"]
+    rti_bw_total_label.text = link["bandwidth"]["total"]
+    rti_discard_label.text  = link["discarded"]["text"]
+    for _l in (rti_bw_tx_label, rti_bw_rx_label, rti_bw_total_label):
+        _l.classes(replace='font-mono text-sm ' + _text_class(link["bandwidth"]["status"]))
+    rti_discard_label.classes(replace='font-mono text-sm ' + _text_class(link["discarded"]["status"]))
+
+    if not link["paired"]:
+        # Nothing paired: the numbers are blanked rather than showing a stale last session.
+        rti_success_label.text      = link["success"]["text"]
+        rti_misses_label.text       = link["misses"]["text"]
+        rti_worst_misses_label.text = link["worst"]["text"]
+        for _l in (rti_success_label, rti_misses_label, rti_worst_misses_label):
+            _l.classes(replace='font-mono text-sm ' + _text_class(link["success"]["status"]))
+    else:
+        rti_success_label.text = link["success"]["text"]
+        rti_success_label.classes(replace='font-mono text-sm ' + _text_class(link["success"]["status"]))
+        rti_misses_label.text = link["misses"]["text"]
+        rti_misses_label.classes(replace='font-mono text-sm ' + _text_class(link["misses"]["status"]))
+        rti_worst_misses_label.text = link["worst"]["text"]
+        rti_worst_misses_label.classes(replace='font-mono text-sm '
+                                       + _text_class(link["worst"]["status"], plain="text-gray-500"))
+
+    rti_table.rows = d["nodes"]
+    rti_table.update()
+    received_ids_label.text       = d["received_ids"]
+    latest_commands_id_label.text = d["latest_commands"]
+
+    gui_period_cur_label.text  = gui["period"]["current"]
+    gui_period_avg_label.text  = gui["period"]["average"]
+    gui_period_peak_label.text = gui["period"]["peak"]
+    gui_exec_cur_label.text    = gui["exec"]["current"]
+    gui_exec_avg_label.text    = gui["exec"]["average"]
+    gui_exec_peak_label.text   = gui["exec"]["peak"]
+    gui_fps_cur_label.text     = gui["rate"]["current"]
+    gui_fps_avg_label.text     = gui["rate"]["average"]
+
+
+def _refresh_power():
+    """The Power & CB tab's readouts: gui_power_core.values; the widgets are here."""
+    p = power_core.values(shared_data)
+    cb_vbus1_label.text     = p["vbus1"]
+    cb_vbus2_label.text     = p["vbus2"]
+    cb_current_label.text   = p["current"]
+    cb_power_label.text     = p["power"]
+    cb_relay_label.text     = p["relay"]
+    cb_precharge_label.text = p["precharge"]
+    cb_brake_label.text     = p["brake_resistor"]
+    cb_error_label.text     = p["error"]
+    cb_hw_label.text        = p["hardware_version"]
+    cb_sw_label.text        = p["software_version"]
+    cb_batch_label.text     = p["batch_date"]
+    cb_sn_label.text        = p["serial_number"]
+
+
+def _refresh_io():
+    """The I/O tab's readouts. What each signal shows and means is gui_io_core.values; the widgets and the colours
+    are here (a lit LED is amber). The Hall sensor check card refreshes itself (gui_hall_check.py)."""
+    io = io_core.values(shared_data)
+    for name, badge in (("in1", io_in1_badge), ("in2", io_in2_badge), ("in3", io_in3_badge),
+                        ("estop1", io_estop1_badge), ("estop2", io_estop2_badge),
+                        ("out1", io_out1_badge), ("out2", io_out2_badge), ("out3", io_out3_badge),
+                        ("gpio1", io_gpio1_badge), ("gpio2", io_gpio2_badge), ("gpio3", io_gpio3_badge),
+                        ("gpio4", io_gpio4_badge), ("button1", io_btn1_badge), ("button2", io_btn2_badge)):
+        badge.text = io[name]["text"]
+        badge.props(_status_props(io[name]["status"]))
+
+    if refresh_hall_card is not None:
+        refresh_hall_card()
+
+    for name, badge in (("led1", io_led1_badge), ("led2", io_led2_badge)):
+        badge.text = io[name]["text"]
+        badge.props(f"color={_LED_COLOUR[io[name]['status']]} outline")
+
+
+def _refresh_system_info():
+    """The System Info tab's own texts: gui_system_info_core.values; the widgets are here. (Its cards refresh
+    themselves.)"""
+    s = system_info_core.values(shared_data)
+    for name, lbl in (
+        ("pi_model",         sysinfo_pi_model_lbl),
+        ("platform_release", sysinfo_release_lbl),
+        ("kernel_version",   sysinfo_kernel_lbl),
+        ("distro_name",      sysinfo_distro_lbl),
+        ("distro_version",   sysinfo_distro_ver_lbl),
+        ("cpu_processor",    sysinfo_cpu_proc_lbl),
+        ("cpu_architecture", sysinfo_cpu_arch_lbl),
+        ("cpu_count",        sysinfo_cpu_cnt_lbl),
+        ("memory_size",      sysinfo_mem_size_lbl),
+        ("memory_used",      sysinfo_mem_used_lbl),
+        ("memory_usage",     sysinfo_mem_usage_lbl),
+        ("disk_device",      sysinfo_disk_device_lbl),
+        ("disk_size",        sysinfo_disk_size_lbl),
+        ("disk_used",        sysinfo_disk_used_lbl),
+        ("disk_usage",       sysinfo_disk_usage_lbl),
+        ("cb_command",       sysinfo_cb_cmd_lbl),
+        ("cb_status",        sysinfo_cb_stat_lbl),
+        ("cb_current_error", sysinfo_cb_err_lbl),
+    ):
+        lbl.text = s[name]
+
+
+def _refresh_errors():
+    """The Errors tab: one block per latched key (2026-10-15, the message standard): number, code and title; where;
+    when; then the catalog's cause / effect / fix. The lines are gui_errors_core.values; the widgets and the colours
+    are here."""
+    e = errors_core.values(shared_data, display_time.fmt_precise)
+    errors_container.clear()
+    with errors_container:
+        if e["none"]:
+            ui.label(e["text"]).classes("text-positive")
+        else:
+            for err in e["errors"]:
+                color = "text-warning" if err["status"] == "warning" else "text-negative"
+                with ui.column().classes("gap-0 mb-2"):
+                    ui.label(err["headline"]).classes(f"{color} font-semibold")
+                    ui.label(err["detail"]).classes("text-xs text-gray-500")
+                    for note in err["notes"]:
+                        ui.label(note).classes("text-xs whitespace-normal")
+
+
+def _refresh_pid_config():
+    """The PID Config tab's two tables: the gains every drive runs (gui_pid_config_core.values)."""
+    v = pid_config_core.values(shared_data, JOINTS)
+    pid_table.rows = v["joints"]
+    pid_table.update()
+    gripper_pid_table.rows = v["gripper"]
+    gripper_pid_table.update()
+
+
+def update_tables():
+    rt_diagnostics_core.tick_start(_gui_timing, time.monotonic())
+
+    # ── RTI process liveness, the status bar and the jog buttons' blocked directions: their own refreshes ──
+    _status = _refresh_status_bar()
+    mode = _status["mode"]["name"]
+    err_val = _status["errors"]["count"]
+    safety_violation = _status["safety"]["violation"]
+    _refresh_jog_blocked(mode)
 
     # Only refresh elements for the tab the user is actually viewing.
     # tabs.value may be None, a string, or a ui.tab object (when initialised via
@@ -4270,664 +3476,61 @@ def update_tables():
 
     # ── Motor tab ─────────────────────────────────────────────
     if _tab == 'Motor':
-        motor_table.rows = [{
-            'joint': f'J{i+1}',
-            'pos':   int(shared_data.motor['motor_position'][i]),
-            'spd':   int(shared_data.motor['motor_speed'][i]),
-            'cur':   int(shared_data.motor['motor_current'][i]),
-            'err':   int(shared_data.motor['global_motor_error'][i]),
-            'HW':    int(shared_data.motor['HARDWARE_VERSION'][i]),
-            'SW':    int(shared_data.motor['SOFTWARE_VERSION'][i]),
-            'SN':    int(shared_data.motor['SERIAL_NUMBER'][i]),
-            'idle':  _fmt_idle(shared_data.motor.get('motor_idle_brake'), i),
-            'board': _fmt_board(shared_data.motor.get('motor_board_id'), i),
-        } for i in range(JOINTS)]
-        motor_table.update()
-
-        # What was actually sent this tick. NaN = channel not commanded -> render as '—'.
-        def _sent_fmt(v):
-            return '—' if v != v else str(int(v))       # v != v is the NaN test
-        sent_table.rows = [{
-            'joint': f'J{i+1}',
-            'spos':  _sent_fmt(shared_data.motor['motor_position_sent'][i]),
-            'sspd':  _sent_fmt(shared_data.motor['motor_speed_sent'][i]),
-            'scur':  _sent_fmt(shared_data.motor['motor_current_sent'][i]),
-        } for i in range(JOINTS)]
-        sent_table.update()
-        _pack = shared_data.rti['motor_pack_mode_sent'][0]
-        if _pack != _pack:      # NaN -> dispatch sent nothing (homing owns its sends)
-            sent_mode_badge.text = 'not dispatched'
-            sent_mode_badge.props('color=grey outline')
-        elif _pack >= 0.5:
-            sent_mode_badge.text = 'data_pack_PD (firmware KP/KD impedance)'
-            sent_mode_badge.props('color=purple outline')
-        else:
-            sent_mode_badge.text = 'data_pack_1 (cascade PID, Current = feedforward)'
-            sent_mode_badge.props('color=primary outline')
-
-        info_table.rows = [{
-            'joint': f'J{i+1}',
-            'temp':  int(shared_data.motor['motor_temperature'][i]),
-            'volt':  int(shared_data.motor['motor_voltage'][i]),
-            'kt':    f"{shared_data.motor['motor_Kt'][i]:.4f}",
-            'kt_src': _fmt_kt_src(shared_data.motor['motor_Kt_source'][i]),
-        } for i in range(JOINTS)]
-        info_table.update()
-
-        error_table.rows = [{
-            'joint': f'J{i+1}',
-            'temp':  int(shared_data.motor['motor_temperature_error'][i]),
-            'enc':   int(shared_data.motor['motor_encoder_error'][i]),
-            'vbus':  int(shared_data.motor['motor_vbus_error'][i]),
-            'drv':   int(shared_data.motor['motor_driver_error'][i]),
-            'vel':   int(shared_data.motor['motor_velocity_error'][i]),
-            'cur':   int(shared_data.motor['motor_current_error'][i]),
-            'estop': int(shared_data.motor['motor_estop_error'][i]),
-            'wd':    int(shared_data.motor['motor_watchdog_error'][i]),
-            'cal':   int(shared_data.motor['motor_calibrated'][i]),
-        } for i in range(JOINTS)]
-        error_table.update()
-
-        for _i in range(JOINTS):
-            _m_connected = int(shared_data.rti['CAN_node_connection_error'][_i]) == 0
-            motor_conn_badges[_i].text = "CONNECTED" if _m_connected else "DISCONNECTED"
-            motor_conn_badges[_i].props(f"color={'positive' if _m_connected else 'negative'}")
-            if _m_connected:
-                _errs = []
-                if shared_data.motor['motor_temperature_error'][_i]: _errs.append("TEMP")
-                if shared_data.motor['motor_encoder_error'][_i]:     _errs.append("ENC")
-                if shared_data.motor['motor_vbus_error'][_i]:        _errs.append("VBUS")
-                if shared_data.motor['motor_driver_error'][_i]:      _errs.append("DRV")
-                if shared_data.motor['motor_velocity_error'][_i]:    _errs.append("VEL")
-                if shared_data.motor['motor_current_error'][_i]:     _errs.append("CUR")
-                if shared_data.motor['motor_estop_error'][_i]:       _errs.append("ESTOP")
-                if shared_data.motor['motor_watchdog_error'][_i]:    _errs.append("WD")
-                if _errs:
-                    motor_err_badges[_i].text = "ERR: " + ", ".join(_errs)
-                    motor_err_badges[_i].props("color=negative")
-                else:
-                    motor_err_badges[_i].text = "NO ERRORS"
-                    motor_err_badges[_i].props("color=positive outline")
-                motor_err_badges[_i].set_visibility(True)
-            else:
-                motor_err_badges[_i].set_visibility(False)
+        _refresh_motor()
 
     # ── Gripper tab ───────────────────────────────────────────
     if _tab == 'Gripper':
-        gripper_table.rows = [{
-            'pos':      int(shared_data.gripper['gripper_position'][0]),
-            'cur':      int(shared_data.gripper['gripper_current'][0]),
-            'act':      int(shared_data.gripper['gripper_activated'][0]),
-            'action':   int(shared_data.gripper['gripper_action'][0]),
-            'obj':      int(shared_data.gripper['gripper_object_detection'][0]),
-            'cal':      int(shared_data.gripper['gripper_calibrated'][0]),
-            'temp_err': int(shared_data.gripper['gripper_temperature_error'][0]),
-            'timeout':  int(shared_data.gripper['gripper_timeout_error'][0]),
-            'err':      int(shared_data.gripper['gripper_error'][0]),
-            'estop':    int(shared_data.gripper['gripper_estop_error'][0]),
-        }]
-        gripper_table.update()
-
-        grp_motor_pos_lbl.text  = str(int(shared_data.gripper['gripper_motor_position'][0]))
-        grp_motor_spd_lbl.text  = str(int(shared_data.gripper['gripper_motor_speed'][0]))
-        grp_motor_cur_lbl.text  = str(int(shared_data.gripper['gripper_motor_current'][0]))
-        grp_motor_temp_lbl.text = str(int(shared_data.gripper['gripper_motor_temperature'][0]))
-        grp_motor_volt_lbl.text = str(int(shared_data.gripper['gripper_motor_voltage'][0]))
-        grp_motor_kt_lbl.text   = (f"{shared_data.gripper['gripper_motor_kt'][0]:.4f} "
-                                   f"({_fmt_kt_src(shared_data.gripper['gripper_motor_kt_source'][0])})")
-        grp_motor_hw_lbl.text   = str(int(shared_data.gripper['gripper_motor_hw_version'][0]))
-        grp_motor_sw_lbl.text   = str(int(shared_data.gripper['gripper_motor_sw_version'][0]))
-        grp_motor_sn_lbl.text   = str(int(shared_data.gripper['gripper_motor_serial'][0]))
-        grp_motor_idle_lbl.text = _fmt_idle(shared_data.gripper.get('gripper_motor_idle_brake'))
-        grp_motor_board_lbl.text = _fmt_board(shared_data.gripper.get('gripper_motor_board_id'))
-        if grp_tool_cell is not None:
-            grp_tool_cell["update"](shared_data.rti.get('gripper_tool'))
-
-        grp_motor_err_table.rows = [{
-            'temp':  int(shared_data.gripper['gripper_motor_temp_error'][0]),
-            'enc':   int(shared_data.gripper['gripper_motor_enc_error'][0]),
-            'vbus':  int(shared_data.gripper['gripper_motor_vbus_error'][0]),
-            'drv':   int(shared_data.gripper['gripper_motor_driver_error'][0]),
-            'vel':   int(shared_data.gripper['gripper_motor_velocity_error'][0]),
-            'cur':   int(shared_data.gripper['gripper_motor_current_error'][0]),
-            'estop': int(shared_data.gripper['gripper_motor_estop_error'][0]),
-            'wd':    int(shared_data.gripper['gripper_motor_watchdog_error'][0]),
-            'cal':   int(shared_data.gripper['gripper_motor_calibrated'][0]),
-        }]
-        grp_motor_err_table.update()
-        grp_pos_actual_lbl.text = fmt(shared_data.gripper['gripper_joint_position'][0], 4)
-        grp_spd_actual_lbl.text = fmt(shared_data.gripper['gripper_joint_speed'][0], 4)
-        grp_frc_actual_lbl.text = fmt(shared_data.gripper['gripper_joint_force'][0])
-        grp_pos_target_lbl.text = fmt(shared_data.gripper['gripper_joint_position_target'][0], 4)
-        grp_spd_target_lbl.text = fmt(shared_data.gripper['gripper_joint_speed_target'][0], 4)
-        grp_frc_target_lbl.text = fmt(shared_data.gripper['gripper_joint_force_target'][0])
-        grp_pos_cmd_lbl.text    = fmt(shared_data.gripper['gripper_joint_position_commanded'][0], 4)
-        grp_spd_cmd_lbl.text    = fmt(shared_data.gripper['gripper_joint_speed_commanded'][0], 4)
-        grp_frc_cmd_lbl.text    = fmt(shared_data.gripper['gripper_joint_force_commanded'][0])
-
-        grp_connected = bool(shared_data.rti['CAN_gripper_connected'][0])
-        gripper_conn_badge.text = f"GRIPPER: {'CONNECTED' if grp_connected else 'DISCONNECTED'}"
-        gripper_conn_badge.props(f"color={'positive' if grp_connected else 'negative'}")
-
-        _grp_ctrl = int(shared_data.rti['gripper_ctrl_mode'][0])
-        if _grp_ctrl == 1:
-            gripper_mode_badge.text = "MOTOR MODE"
-            gripper_mode_badge.props("color=blue outline")
-        elif _grp_ctrl == 2:
-            gripper_mode_badge.text = "FIRMWARE MODE"
-            gripper_mode_badge.props("color=purple outline")
-        else:
-            gripper_mode_badge.text = "MODE: ---"
-            gripper_mode_badge.props("color=grey outline")
-
-        # Reflect current ctrl_mode in the toggle without sending anything (review G7, 2026-11-19: set_value fires
-        # the click handler — the flag tells it apart); not within GRIPPER_MODE_CONFIRM_S of a click (the robot's
-        # answer may not be in shared memory yet: the click would be undone)
-        _expected_toggle = 'firmware' if _grp_ctrl == 2 else 'motor'
-        if (gripper_ctrl_mode_toggle.value != _expected_toggle
-                and time.monotonic() - _grp_mode_sync['clicked_at'] > GRIPPER_MODE_CONFIRM_S):
-            _grp_mode_sync['syncing'] = True
-            try:
-                gripper_ctrl_mode_toggle.set_value(_expected_toggle)
-            finally:
-                _grp_mode_sync['syncing'] = False
-
-        # Gripper command status text — derives motion / object detection from
-        # gripper_object_detection (the gripper's codes 0–3), gripper_action, and the
-        # last commanded direction. ctrl_mode != 2 means firmware path is off.
-        _obj    = int(shared_data.gripper['gripper_object_detection'][0])
-        _action = int(shared_data.gripper['gripper_action'][0])
-        _last_dir = _gripper_cmd_state['last_dir']  # +1 closing, -1 opening
-        if _grp_ctrl != 2:
-            gripper_status_label.text = "FIRMWARE PATH OFF"
-            gripper_status_label.classes(replace="text-sm font-mono font-bold text-gray-500")
-        elif _obj == 1:     # the firmware's codes since Spectral_BLDC 1.21 (2026-11-15): 1 closing, 2 opening
-            gripper_status_label.text = "OBJECT DETECTED (closing)"
-            gripper_status_label.classes(replace="text-sm font-mono font-bold text-orange-600")
-        elif _obj == 2:
-            gripper_status_label.text = "OBJECT DETECTED (opening)"
-            gripper_status_label.classes(replace="text-sm font-mono font-bold text-orange-600")
-        elif _obj == 3:
-            gripper_status_label.text = "AT POSITION"
-            gripper_status_label.classes(replace="text-sm font-mono font-bold text-green-600")
-        elif _action:
-            if _last_dir > 0:
-                gripper_status_label.text = "GRIPPER CLOSING"
-            elif _last_dir < 0:
-                gripper_status_label.text = "GRIPPER OPENING"
-            else:
-                gripper_status_label.text = "GRIPPER MOVING"
-            gripper_status_label.classes(replace="text-sm font-mono font-bold text-blue-600")
-        else:
-            gripper_status_label.text = "IDLE"
-            gripper_status_label.classes(replace="text-sm font-mono font-bold text-gray-700")
-
-        if grp_connected:
-            grp_err_list = []
-            if shared_data.gripper['gripper_timeout_error'][0]:  grp_err_list.append("TIMEOUT")
-            if shared_data.gripper['gripper_estop_error'][0]:    grp_err_list.append("ESTOP")
-            if shared_data.gripper['gripper_error'][0]:          grp_err_list.append("FAULT")
-            if grp_err_list:
-                gripper_err_badge.text = "ERR: " + ", ".join(grp_err_list)
-                gripper_err_badge.props("color=negative")
-            else:
-                gripper_err_badge.text = "NO ERRORS"
-                gripper_err_badge.props("color=positive outline")
-            gripper_err_badge.set_visibility(True)
-        else:
-            gripper_err_badge.set_visibility(False)
+        _refresh_gripper()
 
     # ── RT Diagnostics tab ────────────────────────────────────
     if _tab == 'RT Diagnostics':
-        ts_label.text                = f"Timestamp: {shared_data.rti['timestamp'][0]:12.6f}"
-        tick_label.text              = f"Tick: {int(shared_data.rti['loop_tick'][0])}"
-        gripper_connected_label.text = f"Gripper: {'YES' if shared_data.rti['CAN_gripper_connected'][0] else 'NO'}"
-        hall_index_label.text        = f"Hall: {int(shared_data.motor['HALL_INDEX'][0])}"
-        additional_pin2_label.text   = f"Pin2: {int(shared_data.motor['ADDITIONAL_PIN2'][0])}"
-        edge_detect_label.text       = f"Edge: {int(shared_data.motor['HALL_EDGE_DETECT'][0])}"
-        safety_violation_label.text  = f"Safety violation: {'YES' if safety_violation else 'NO'}"
-        error_active_label.text      = f"Error active: {err_val}"
-
-        can_error_nodes = int((shared_data.rti['CAN_node_connection_error'][:] > 0).sum())
-        can_old_data_flags = int((shared_data.rti['old_data_warning'][:] > 0).sum())
-        can_error_nodes_label.text = f"CAN nodes in error: {can_error_nodes}"
-        can_old_data_label.text    = f"CAN old-data flags: {can_old_data_flags}"
-
-        period_cur_label.text   = f"{shared_data.rti['loop_period'][0]*1e3:.3f}"
-        period_avg_label.text   = f"{shared_data.rti['avg_loop_duration'][0]*1e3:.3f}"
-        period_p95_label.text   = f"{shared_data.rti['p95_loop_period'][0]*1e3:.3f}"
-        period_p99_label.text   = f"{shared_data.rti['p99_loop_period'][0]*1e3:.3f}"
-        period_peak_label.text  = f"{shared_data.rti['max_loop_period'][0]*1e3:.3f}"
-        _rti_period     = shared_data.rti['loop_period'][0]
-        _rti_period_ema = shared_data.rti['avg_loop_duration'][0]
-        rate_cur_label.text     = f"{1.0 / _rti_period:.1f}" if _rti_period > 0 else "—"
-        rate_avg_label.text     = f"{1.0 / _rti_period_ema:.1f}" if _rti_period_ema > 0 else "—"
-        exec_cur_label.text     = f"{shared_data.rti['loop_execution_time'][0]*1e3:.3f}"
-        exec_avg_label.text     = f"{shared_data.rti['avg_loop_execution_time'][0]*1e3:.3f}"
-        exec_p95_label.text     = f"{shared_data.rti['p95_loop_execution_time'][0]*1e3:.3f}"
-        exec_p99_label.text     = f"{shared_data.rti['p99_loop_execution_time'][0]*1e3:.3f}"
-        exec_peak_label.text    = f"{shared_data.rti['max_loop_execution_time'][0]*1e3:.3f}"
-        jitter_cur_label.text   = f"{shared_data.rti['jitter'][0]*1e6:.1f}"
-        jitter_avg_label.text   = f"{shared_data.rti['avg_jitter'][0]*1e6:.1f}"
-        jitter_peak_label.text  = f"{shared_data.rti['max_jitter'][0]*1e6:.1f}"
-        overrun_label.text      = f"{int(shared_data.rti['overrun_count'][0])}"
-        _cage = shared_data.rti['can_frame_age'][0] * 1e3
-        _cage_min = shared_data.rti['can_frame_age_min'][0] * 1e3
-        can_age_label.text      = f"{_cage:.2f}"
-        # "EMA avg" column is reused as the per-tick MINIMUM here: min ~= max means every
-        # frame is stale (a real backlog); min small with max large means one frame class
-        # is old and the bus view is otherwise current.
-        can_age_min_label.text  = f"min {_cage_min:.2f}"
-        can_age_peak_label.text = f"{shared_data.rti['can_frame_age_peak'][0]*1e3:.2f}"
-        loop_delay_order_label.text = ("order: option B (read first)" if shared_data.rti['can_read_first'][0] > 0.5
-                                       else "order: normal")
-        # Colour the live value: green = current, amber = drifting, red = acting on the past.
-        can_age_label.classes(replace='font-mono ' + (
-            'text-red-500' if _cage > 50 else 'text-orange-500' if _cage > 15 else 'text-green-500'))
-
-        # ── RTI mode panel ────────────────────────────────────
-        # substate: 0 unpaired · 1 connected · 2 control_active · 3 stopping_clean
-        #           4 stopping_error   (motion/rti_handler.py SUBSTATE_CODE)
-        _rti_sub = int(shared_data.rti['rti_substate'][0])
-        _sub_text, _sub_colour = _RTI_SUBSTATE_UI.get(_rti_sub, ("UNKNOWN", "grey"))
-        rti_substate_badge.text = _sub_text
-        rti_substate_badge.props(f"color={_sub_colour} outline")
-
-        # Show the miss counters whenever they can mean something: while control is claimed
-        # (live) and after an error stop (which is exactly when you want to see how the link
-        # died). They are meaningless only before the first claim.
-        _claimed = _rti_sub == 2
-        _show_misses = _rti_sub in (2, 3, 4)
-        _misses  = int(shared_data.rti['rti_consecutive_misses'][0])
-        _worst   = int(shared_data.rti['rti_worst_consecutive_misses'][0])
-        # Budget in ticks. Prefer the MEASURED loop period so it stays honest if the robot
-        # is running off-nominal; fall back to the configured delta_t when RTI is stopped
-        # (measured period is 0 then, and "5/0 ticks" would read as a zero budget).
-        # COMMAND_TIMEOUT_S is imported, never copied — see the import comment.
-        _tick_s = _rti_period if _rti_period > 0 else (_xml_cfg.get('delta_t') or 0.0)
-        _budget_ticks = max(1, int(round(COMMAND_TIMEOUT_S / _tick_s))) if _tick_s > 0 else 0
-
-        # Bandwidth. Meaningful from pairing onward — state streams before control is
-        # claimed — so it is gated on "paired", not on "claimed".
-        _tx = shared_data.rti['rti_tx_bytes_per_s'][0]
-        _rx = shared_data.rti['rti_rx_bytes_per_s'][0]
-        _disc = shared_data.rti['rti_discard_pct'][0]
-        if _rti_sub == 0:
-            rti_bw_tx_label.text    = "TX: —"
-            rti_bw_rx_label.text    = "RX: —"
-            rti_bw_total_label.text = "Total: —"
-            rti_discard_label.text  = "Discarded: —"
-        else:
-            rti_bw_tx_label.text    = f"TX: {_tx/1024:.1f} kB/s"
-            rti_bw_rx_label.text    = f"RX: {_rx/1024:.1f} kB/s"
-            # Mbit/s alongside kB/s because link capacity is quoted in bits, and that is
-            # the comparison that matters the moment WiFi is involved.
-            rti_bw_total_label.text = (f"Total: {(_tx+_rx)/1024:.1f} kB/s "
-                                       f"({(_tx+_rx)*8/1e6:.2f} Mbit/s)")
-            rti_discard_label.text  = f"Discarded: {_disc:.1f}% of commands"
-        for _l in (rti_bw_tx_label, rti_bw_rx_label, rti_bw_total_label):
-            _l.classes(replace='font-mono text-sm '
-                       + ('text-gray-400' if _rti_sub == 0 else 'text-gray-600'))
-        # Any discard at all is worth seeing — it is silent in every other metric.
-        rti_discard_label.classes(replace='font-mono text-sm ' + (
-            'text-gray-400' if _rti_sub == 0 else
-            'text-red-500' if _disc > 25 else
-            'text-orange-500' if _disc > 1 else 'text-gray-600'))
-
-        if _rti_sub == 0:
-            # Nothing paired: blank the numbers rather than showing a stale last session.
-            rti_success_label.text      = "Success: —"
-            rti_misses_label.text       = "Misses: —"
-            rti_worst_misses_label.text = "Worst run: —"
-            for _l in (rti_success_label, rti_misses_label, rti_worst_misses_label):
-                _l.classes(replace='font-mono text-sm text-gray-400')
-        else:
-            _sr = shared_data.rti['control_success_rate'][0]
-            rti_success_label.text = f"Success: {_sr*100:.1f}% (last {SUCCESS_WINDOW_TICKS} ticks)"
-            # Only colour the success rate while control is actually claimed — it is
-            # meaningless before the first command, and it is a duty cycle rather than a
-            # loss rate in PC-clocked mode.
-            rti_success_label.classes(replace='font-mono text-sm ' + (
-                ('text-red-500' if _sr < SUCCESS_BAD else
-                 'text-orange-500' if _sr < SUCCESS_WARN else 'text-green-500')
-                if _claimed else 'text-gray-400'))
-
-            # Misses is the signal with teeth: show it against the budget that stops control.
-            # Omit the "/budget" rather than print a fake 0 when the tick rate is unknown.
-            if not _show_misses:
-                rti_misses_label.text = "Misses: — (control not claimed)"
-            elif _budget_ticks:
-                rti_misses_label.text = f"Misses: {_misses}/{_budget_ticks} ticks"
-            else:
-                rti_misses_label.text = f"Misses: {_misses} ticks"
-            rti_misses_label.classes(replace='font-mono text-sm ' + (
-                ('text-red-500' if _budget_ticks and _misses >= _budget_ticks else
-                 'text-orange-500' if _budget_ticks and _misses >= _budget_ticks // 2 else
-                 'text-green-500')
-                if _show_misses else 'text-gray-400'))
-
-            # Peak of this claim — how close the link came to stopping. Amber once it has
-            # been past half the budget even if it is fine now, because that is the thing
-            # a live reading hides.
-            rti_worst_misses_label.text = f"Worst run: {_worst} ticks"
-            rti_worst_misses_label.classes(replace='font-mono text-sm ' + (
-                'text-orange-500' if _budget_ticks and _worst >= _budget_ticks // 2
-                else 'text-gray-500'))
-
-        rti_table.rows = [{
-            'node':     f'N{i+1}',
-            'scan':     int(shared_data.rti["scan_received_ids"][i]),
-            'err_cnt':  int(shared_data.rti["Error_counter"][i]),
-            'old_data': int(shared_data.rti["old_data_warning"][i]),
-            'conn_err': int(shared_data.rti["CAN_node_connection_error"][i]),
-        } for i in range(16)]
-        rti_table.update()
-        received_ids_label.text       = f"Received IDs:    {shared_data.rti['received_ids'][:].tolist()}"
-        latest_commands_id_label.text = f"Latest Commands: {shared_data.rti['latest_commands_id'][:].tolist()}"
-
-        gui_period_cur_label.text  = f"{_gui_period:.2f}"
-        gui_period_avg_label.text  = f"{_gui_period_ema:.2f}"
-        gui_period_peak_label.text = f"{_gui_period_peak:.2f}"
-        gui_exec_cur_label.text    = f"{_gui_exec_last:.2f}"
-        gui_exec_avg_label.text    = f"{_gui_exec_ema:.2f}"
-        gui_exec_peak_label.text   = f"{_gui_exec_peak:.2f}"
-        gui_fps_cur_label.text     = f"{1000.0 / _gui_period:.1f}" if _gui_period > 0 else "—"
-        gui_fps_avg_label.text     = f"{1000.0 / _gui_period_ema:.1f}" if _gui_period_ema > 0 else "—"
+        _refresh_rt_diagnostics(safety_violation, err_val)
 
     # ── Power & CB tab ────────────────────────────────────────
     if _tab == 'Power & CB':
-        cb_vbus1_label.text     = f"{int(shared_data.control_board['cb_filtered_VBUS1_mV'][0])} mV"
-        cb_vbus2_label.text     = f"{int(shared_data.control_board['cb_filtered_VBUS2_mV'][0])} mV"
-        cb_current_label.text   = f"{int(shared_data.control_board['cb_filtered_Current_mA'][0])} mA"
-        cb_power_label.text     = f"{shared_data.control_board['cb_power_usage'][0]:.1f} W"
-        cb_relay_label.text     = str(int(shared_data.control_board['cb_relayState'][0]))
-        cb_precharge_label.text = str(int(shared_data.control_board['cb_PrechargeState'][0]))
-        cb_brake_label.text     = str(int(shared_data.control_board['cb_BrakeResistorState'][0]))
-        cb_error_label.text     = str(int(shared_data.control_board['cb_error_state'][0]))
-        cb_hw_label.text        = str(int(shared_data.control_board['cb_HARDWARE_VERSION'][0]))
-        cb_sw_label.text        = str(int(shared_data.control_board['cb_SOFTWARE_VERSION'][0]))
-        cb_batch_label.text     = str(int(shared_data.control_board['cb_BATCH_DATE'][0]))
-        cb_sn_label.text        = str(int(shared_data.control_board['cb_SERIAL_NUMBER'][0]))
+        _refresh_power()
 
     # ── I/O tab ───────────────────────────────────────────────
     if _tab == 'I/O':
-        from data.shared_memory_index import (
-            ISOLATED_INPUT_1, ISOLATED_INPUT_2, ISOLATED_INPUT_3,
-            ISOLATED_OUTPUT_1, ISOLATED_OUTPUT_2, ISOLATED_OUTPUT_3,
-            ESTOP_1, ESTOP_2, GPIO_1, GPIO_2, GPIO_3, GPIO_4,
-            LED1, LED2, BUTTON1, BUTTON2,
-        )
-
-        def _io_badge(badge, value, high_label="HIGH", low_label="LOW",
-                      high_color="positive", low_color="grey"):
-            badge.text = high_label if value else low_label
-            badge.props(f"color={high_color if value else low_color} outline")
-
-        _io_badge(io_in1_badge,   shared_data.gpio_states[ISOLATED_INPUT_1])
-        _io_badge(io_in2_badge,   shared_data.gpio_states[ISOLATED_INPUT_2])
-        _io_badge(io_in3_badge,   shared_data.gpio_states[ISOLATED_INPUT_3])
-
-        # E-stops: active LOW — value=0 means TRIGGERED
-        _io_badge(io_estop1_badge, shared_data.gpio_states[ESTOP_1],
-                  high_label="OK", low_label="TRIGGERED",
-                  high_color="positive", low_color="negative")
-        _io_badge(io_estop2_badge, shared_data.gpio_states[ESTOP_2],
-                  high_label="OK", low_label="TRIGGERED",
-                  high_color="positive", low_color="negative")
-
-        _io_badge(io_out1_badge,  shared_data.gpio_states[ISOLATED_OUTPUT_1])
-        _io_badge(io_out2_badge,  shared_data.gpio_states[ISOLATED_OUTPUT_2])
-        _io_badge(io_out3_badge,  shared_data.gpio_states[ISOLATED_OUTPUT_3])
-
-        _io_badge(io_gpio1_badge, shared_data.gpio_states[GPIO_1])
-        _io_badge(io_gpio2_badge, shared_data.gpio_states[GPIO_2])
-        _io_badge(io_gpio3_badge, shared_data.gpio_states[GPIO_3])
-        _io_badge(io_gpio4_badge, shared_data.gpio_states[GPIO_4])
-
-        # Buttons: active LOW (pull-up), value=0 means PRESSED
-        _io_badge(io_btn1_badge, not shared_data.gpio_states[BUTTON1],
-                  high_label="PRESSED", low_label="OFF",
-                  high_color="positive", low_color="grey")
-        _io_badge(io_btn2_badge, not shared_data.gpio_states[BUTTON2],
-                  high_label="PRESSED", low_label="OFF",
-                  high_color="positive", low_color="grey")
-
-        if refresh_hall_card is not None:
-            refresh_hall_card()
-
-        _io_badge(io_led1_badge, shared_data.gpio_states[LED1],
-                  high_label="ON", low_label="OFF",
-                  high_color="warning", low_color="grey")
-        _io_badge(io_led2_badge, shared_data.gpio_states[LED2],
-                  high_label="ON", low_label="OFF",
-                  high_color="warning", low_color="grey")
+        _refresh_io()
 
     # ── System Info tab ───────────────────────────────────────
     if _tab == 'System Info':
-        for name, lbl in [
-            ("pi_model",         sysinfo_pi_model_lbl),
-            ("platform_release", sysinfo_release_lbl),
-            ("kernel_version",   sysinfo_kernel_lbl),
-            ("distro_name",      sysinfo_distro_lbl),
-            ("distro_version",   sysinfo_distro_ver_lbl),
-            ("cpu_processor",    sysinfo_cpu_proc_lbl),
-            ("cpu_architecture", sysinfo_cpu_arch_lbl),
-            ("cpu_count",        sysinfo_cpu_cnt_lbl),
-            ("memory_size",      sysinfo_mem_size_lbl),
-            ("memory_used",      sysinfo_mem_used_lbl),
-            ("memory_usage",     sysinfo_mem_usage_lbl),
-            ("disk_device",      sysinfo_disk_device_lbl),
-            ("disk_size",        sysinfo_disk_size_lbl),
-            ("disk_used",        sysinfo_disk_used_lbl),
-            ("disk_usage",       sysinfo_disk_usage_lbl),
-        ]:
-            lbl.text = shared_data.system_info_shms[name].get() or "---"
-
-        sysinfo_cb_cmd_lbl.text  = shared_data.cb_command_.get() or "---"
-        sysinfo_cb_stat_lbl.text = shared_data.cb_status.get() or "---"
-        sysinfo_cb_err_lbl.text  = shared_data.cb_current_error.get() or "---"
+        _refresh_system_info()
 
     # ── PID Config tab ────────────────────────────────────────
     if _tab == 'PID Config':
-        pid_table.rows = [{
-            'joint':   f'J{i+1}',
-            'KPP':     f"{shared_data.motor_config['cfg_KPP'][i]:.4f}",
-            'KPV':     f"{shared_data.motor_config['cfg_KPV'][i]:.6f}",
-            'KIV':     f"{shared_data.motor_config['cfg_KIV'][i]:.6f}",
-            'KPIQ':    f"{shared_data.motor_config['cfg_KPIQ'][i]:.6f}",
-            'KIIQ':    f"{shared_data.motor_config['cfg_KIIQ'][i]:.6f}",
-            'KP':      f"{shared_data.motor_config['cfg_KP'][i]:.4f}",
-            'KD':      f"{shared_data.motor_config['cfg_KD'][i]:.6f}",
-            'Ilim':    f"{shared_data.motor_config['cfg_Ilim'][i]:.0f}",
-            'vel_lim': f"{shared_data.motor_config['cfg_velocity_limit'][i]:.0f}",
-            'vlim':    _fmt_vlim(shared_data.motor_config['cfg_voltage_limit'][i]),
-        } for i in range(JOINTS)]
-        pid_table.update()
-
-        gripper_pid_table.rows = [{
-            'joint':   'Gripper',
-            'KPP':     f"{shared_data.motor_config['cfg_gripper_KPP'][0]:.4f}",
-            'KPV':     f"{shared_data.motor_config['cfg_gripper_KPV'][0]:.6f}",
-            'KIV':     f"{shared_data.motor_config['cfg_gripper_KIV'][0]:.6f}",
-            'KPIQ':    f"{shared_data.motor_config['cfg_gripper_KPIQ'][0]:.6f}",
-            'KIIQ':    f"{shared_data.motor_config['cfg_gripper_KIIQ'][0]:.6f}",
-            'KP':      f"{shared_data.motor_config['cfg_gripper_KP'][0]:.4f}",
-            'KD':      f"{shared_data.motor_config['cfg_gripper_KD'][0]:.6f}",
-            'Ilim':    f"{shared_data.motor_config['cfg_gripper_Ilim'][0]:.0f}",
-            'vel_lim': f"{shared_data.motor_config['cfg_gripper_velocity_limit'][0]:.0f}",
-            'vlim':    _fmt_vlim(shared_data.motor_config['cfg_gripper_voltage_limit'][0]),
-        }]
-        gripper_pid_table.update()
+        _refresh_pid_config()
 
     # ── Errors tab ────────────────────────────────────────────
     if _tab == 'Errors':
-        error_data = shared_data.error_state.get_json()
-        errors_container.clear()
-        with errors_container:
-            if error_data in (None, "NONE", []):
-                ui.label("No active errors.").classes("text-positive")
-            else:
-                # One block per latched key (2026-10-15, the message standard): number, code and title; where; when;
-                # then the catalog's cause / effect / fix (gui_activity_tab.error_view; utility/error_catalog.py).
-                from gui_activity_tab import error_view
-                for err in error_data:
-                    v = error_view(err, display_time.fmt_precise)
-                    color = "text-warning" if v["level"] == "warning" else "text-negative"
-                    with ui.column().classes("gap-0 mb-2"):
-                        ui.label(f"{v['level'].upper()}  {v['code']}  {v['title']}"
-                                 + (f"  ({v['where']})" if v['where'] else "")).classes(f"{color} font-semibold")
-                        ui.label(f"{v['time']}  tick {v['tick']}  {v['description']}").classes("text-xs text-gray-500")
-                        for name in ("cause", "effect", "fix"):
-                            if v[name]:
-                                ui.label(f"{name.capitalize()}: {v[name]}").classes("text-xs whitespace-normal")
+        _refresh_errors()
 
     # ── GUI exec time (measured after all tab updates) ────────
-    _gui_exec      = (time.monotonic() - _t_start) * 1e3
-    _gui_exec_last = _gui_exec
-    _gui_exec_ema  = _GUI_EMA_ALPHA * _gui_exec  + (1 - _GUI_EMA_ALPHA) * _gui_exec_ema
-    _gui_exec_peak = max(_gui_exec_peak, _gui_exec)
+    rt_diagnostics_core.tick_end(_gui_timing, time.monotonic())
 
 
 # ─────────────────────────────────────────────────────────────
 # LIVE PLOTS  (own timer, PLOT_REFRESH_HZ — independent of the tables)
 # ─────────────────────────────────────────────────────────────
-def _plot_yaxis(key, datasets, win_min):
-    """Y-lock: scale to visible selected traces in the current window.
-    Auto: return (None, None) so ECharts autoscales."""
-    if not _plot_ylock[key][0] or not datasets:
-        return None, None
-    _sel = _plot_sel[key]
-    _ticks = list(_plot_buf_tick)
-    lo, hi = None, None
-    for data in datasets:
-        for i in range(JOINTS):
-            if not _sel[i]:
-                continue
-            _series_len = len(data[i])
-            _off = len(_ticks) - _series_len
-            for j, v in enumerate(data[i]):
-                _tick_idx = _off + j
-                if _tick_idx < 0 or _tick_idx >= len(_ticks) or _ticks[_tick_idx] < win_min:
-                    continue
-                lo = v if lo is None else min(lo, v)
-                hi = v if hi is None else max(hi, v)
-    if lo is None:
-        return None, None
-    pad = max(1, (hi - lo) * 0.05)
-    return lo - pad, hi + pad
-
-
 def refresh_plots():
-    """Sample data into rolling buffers and update the live charts.
-    Runs on its own PLOT_REFRESH_HZ timer so plot smoothness is decoupled from
-    the (slower) table refresh."""
-    global _plot_last_t, _plot_period_ema
+    """Sample into the Plots tab's history and update the live charts (gui_plots_core.py: the sampling, the window,
+    the traces, the y range, the TCP path). Runs on its own PLOT_REFRESH_HZ timer so plot smoothness is decoupled
+    from the (slower) table refresh."""
+    # The real plot-loop period, for the FPS readout.
+    plots_core.frame_period(_plot, time.monotonic(), _GUI_EMA_ALPHA)
 
-    # Measure the real plot-loop period for the FPS readout.
-    _t_now = time.monotonic()
-    if _plot_last_t:
-        _per = (_t_now - _plot_last_t) * 1e3
-        _plot_period_ema = _GUI_EMA_ALPHA * _per + (1 - _GUI_EMA_ALPHA) * _plot_period_ema
-    _plot_last_t = _t_now
-
-    # Always buffer — even when the tab is hidden — so history stays continuous.
-    # Sampled in the currently-selected units (motor ticks/mA or joint rad/Nm).
-    _cur_plot_tick = int(shared_data.rti["loop_tick"][0])
-    _plot_buf_tick.append(_cur_plot_tick)
-    _unit = _plot_unit[0]
-    if _unit == 'motor':
-        for i in range(JOINTS):
-            _plot_pos[i].append(_plot_read('pos', i))
-            _plot_spd[i].append(_plot_read('spd', i))
-            _plot_cur[i].append(_plot_read('cur', i))
-            # "commanded" in motor units = what actually went on the CAN wire.
-            _plot_pos_cmd[i].append(_plot_read_cmd('pos', i))
-            _plot_spd_cmd[i].append(_plot_read_cmd('spd', i))
-            _plot_cur_cmd[i].append(_plot_read_cmd('cur', i))
-    elif _unit == 'joint':
-        for i in range(JOINTS):
-            _plot_pos[i].append(_plot_read('pos', i))
-            _plot_spd[i].append(_plot_read('spd', i))
-            _plot_acc[i].append(_plot_read('acc', i))
-            _plot_cur[i].append(_plot_read('cur', i))
-            _plot_pos_cmd[i].append(_plot_read_cmd('pos', i))
-            _plot_spd_cmd[i].append(_plot_read_cmd('spd', i))
-            _plot_acc_cmd[i].append(_plot_read_cmd('acc', i))
-            _plot_cur_cmd[i].append(_plot_read_cmd('cur', i))
-            _plot_pos_tgt[i].append(_plot_read_tgt('pos', i))
-            _plot_spd_tgt[i].append(_plot_read_tgt('spd', i))
-            _plot_acc_tgt[i].append(_plot_read_tgt('acc', i))
-            _plot_cur_tgt[i].append(_plot_read_tgt('cur', i))
-            _plot_spd_filt[i].append(_plot_read_filt('spd', i))
-            _plot_acc_filt[i].append(_plot_read_filt('acc', i))
-            _plot_cur_filt[i].append(_plot_read_filt('cur', i))
-            _plot_jerk[i].append(_plot_read('jerk', i))
-            _plot_jerk_filt[i].append(_plot_read_filt('jerk', i))
-            _plot_etrq[i].append(_plot_read('etrq', i))
-    else:
-        # Actual acceleration comes from RTI; commanded/target stay GUI-derived.
-        _prev_tick = _tcp_prev_tick[0]
-        _dt = ((_cur_plot_tick - _prev_tick) * _DELTA_T
-               if _prev_tick is not None and _cur_plot_tick > _prev_tick
-               else PLOT_REFRESH_S)
-        if _dt <= 0:
-            _dt = PLOT_REFRESH_S
-        for i in range(JOINTS):
-            _spd = _plot_read('spd', i)
-            _spd_cmd = _plot_read_cmd('spd', i)
-            _spd_tgt = _plot_read_tgt('spd', i)
-            # 'actual' TCP accel = the RAW Cartesian accel, so the filtered dash-dot overlay
-            # adds information (raw vs filtered). filtered comes from _plot_read_filt below.
-            _acc = _plot_ang('acc', i, float(shared_data.tcp['TCP_acceleration_raw'][i]))
-            if _tcp_prev_valid[0]:
-                _acc_cmd = (_spd_cmd - _tcp_prev_speed['cmd'][i]) / _dt
-                _acc_tgt = (_spd_tgt - _tcp_prev_speed['tgt'][i]) / _dt
-            else:
-                _acc_cmd = _acc_tgt = 0.0
-            _plot_pos[i].append(_plot_read('pos', i))
-            _plot_spd[i].append(_spd)
-            _plot_acc[i].append(round(float(_acc), 4))
-            _plot_pos_cmd[i].append(_plot_read_cmd('pos', i))
-            _plot_spd_cmd[i].append(_spd_cmd)
-            _plot_acc_cmd[i].append(round(float(_acc_cmd), 4))
-            _plot_pos_tgt[i].append(_plot_read_tgt('pos', i))
-            _plot_spd_tgt[i].append(_spd_tgt)
-            _plot_acc_tgt[i].append(round(float(_acc_tgt), 4))
-            _plot_spd_filt[i].append(_plot_read_filt('spd', i))
-            _plot_acc_filt[i].append(_plot_read_filt('acc', i))
-            _plot_fext[i].append(_plot_read('fext', i))
-            _plot_ftool[i].append(_plot_read('ftool', i))
-            _tcp_prev_speed['actual'][i] = _spd
-            _tcp_prev_speed['cmd'][i] = _spd_cmd
-            _tcp_prev_speed['tgt'][i] = _spd_tgt
-        _tcp_prev_tick[0] = _cur_plot_tick
-        _tcp_prev_valid[0] = True
-
-    # Detect mode / error / E-stop transitions and log them for vertical markers.
-    _m = shared_data.robot_mode.get()
-    _e = int(shared_data.rti['error_active'][0])
-    _es = int(shared_data.gpio_states[_ESTOP_1]) == 0 or bool(shared_data.rti['software_estop'][0])
-    if _evt_prev['mode'] is not None and _m != _evt_prev['mode']:
-        _plot_events.append((_cur_plot_tick, _m, '#5470c6'))           # mode -> blue
-    if _evt_prev['err'] is not None and _e and not _evt_prev['err']:
-        _plot_events.append((_cur_plot_tick, 'ERROR', '#ee6666'))      # error -> red
-    if _evt_prev['estop'] is not None and _es and not _evt_prev['estop']:
-        _plot_events.append((_cur_plot_tick, 'E-STOP', '#d48806'))     # estop -> amber
-    _evt_prev['mode'], _evt_prev['err'], _evt_prev['estop'] = _m, _e, _es
+    # Always sample — even when the tab is hidden — so history stays continuous; in the selected units. Then the
+    # mode / error / E-stop changes, for the vertical markers.
+    _tick = plots_core.sample(_plot, shared_data, _page)
+    plots_core.watch_events(_plot, shared_data, _tick)
 
     # Only push to the browser when the Plots tab is visible and not paused.
     if _active_tab_name(tabs.value) != 'Plots':
-        _plot_prev_visible[0] = False
         return
-    _plot_prev_visible[0] = True
-
-    plot_fps_label.text = (f"FPS: {1000.0 / _plot_period_ema:.1f}"
-                           if _plot_period_ema > 0 else "FPS: —")
-    if _plot_paused[0]:
+    plot_fps_label.text = plots_core.fps_text(_plot)
+    if _plot["paused"]:
         return
-
-    _win_min = max(0, _cur_plot_tick - _plot_win[0])
-    _win_max = _cur_plot_tick
 
     # Push the WHOLE windowed slice each frame via a single setOption merge.
     # We deliberately do NOT use appendData: appendData streams into a fixed
@@ -4935,119 +3538,43 @@ def refresh_plots():
     # ECharts to re-render the canvas → the flicker that scaled with frame rate.
     # Replacing series.data on a merge scrolls smoothly (animation is off) and
     # keeps the browser-side series naturally bounded — no separate trim needed.
-    _times = list(_plot_buf_tick)
-    # index of the first sample still inside the window (drop older ones)
-    _start = 0
-    for _start in range(len(_times)):
-        if _times[_start] >= _win_min:
-            break
-
-    _actual_on = _plot_show_actual[0]
-    # Commanded is meaningful in motor units too now: there it is the CAN-sent value.
-    _cmd_on = _plot_show_cmd[0] and _plot_unit[0] in ('motor', 'joint', 'tcp')
-    _tgt_on = _plot_show_tgt[0] and _plot_unit[0] in ('joint', 'tcp')
-    _filt_on = _plot_show_filt[0] and _plot_unit[0] in ('joint', 'tcp')
+    _frame = plots_core.frame(_plot, _tick)
 
     # Event markLines for the carrier series: only those inside the window.
-    if _plot_show_events[0]:
-        _ml = [
-            {'xAxis': t, 'lineStyle': {'color': c, 'type': 'dashed', 'width': 1},
-             'label': {'formatter': lbl, 'fontSize': 9, 'color': c, 'rotate': 90,
-                       'position': 'insideEndTop'}}
-            for (t, lbl, c) in _plot_events if t >= _win_min
-        ]
-    else:
-        _ml = []
+    _ml = [
+        {'xAxis': t, 'lineStyle': {'color': _EVENT_COLOUR[kind], 'type': 'dashed', 'width': 1},
+         'label': {'formatter': lbl, 'fontSize': 9, 'color': _EVENT_COLOUR[kind], 'rotate': 90,
+                   'position': 'insideEndTop'}}
+        for (t, lbl, kind) in _frame["markers"]
+    ]
 
-    # (chart, measured, commanded, target, filtered, key). None where a channel does not
-    # exist for that signal: jerk has no commanded/target; etrq/fext/ftool have neither those
-    # nor a filtered twin (they are already derived from filtered torque).
-    for _chart, _data, _cmd, _tgt, _filt, _key in [
-        (pos_chart,   _plot_pos,   _plot_pos_cmd, _plot_pos_tgt, None,            'pos'),
-        (spd_chart,   _plot_spd,   _plot_spd_cmd, _plot_spd_tgt, _plot_spd_filt,  'spd'),
-        (acc_chart,   _plot_acc,   _plot_acc_cmd, _plot_acc_tgt, _plot_acc_filt,  'acc'),
-        (cur_chart,   _plot_cur,   _plot_cur_cmd, _plot_cur_tgt, _plot_cur_filt,  'cur'),
-        (jerk_chart,  _plot_jerk,  None,          None,          _plot_jerk_filt, 'jerk'),
-        (etrq_chart,  _plot_etrq,  None,          None,          None,            'etrq'),
-        (fext_chart,  _plot_fext,  None,          None,          None,            'fext'),
-        (ftool_chart, _plot_ftool, None,          None,          None,            'ftool'),
-    ]:
-        if _key not in _keys_for_unit():
+    for _key, _chart in _charts.items():
+        if _key not in plots_core.keys_for_unit(_plot["unit"]):
             continue
-        if _plot_collapsed[_key][0]:
+        if _plot["collapsed"][_key]:
             continue   # collapsed chart is hidden — skip its push entirely
-        # Gate the PUSH by selection: unselected joints send an empty series
-        # (~0 bytes) instead of the full window. This is what makes plotting
-        # fewer joints actually cut CPU/network load — not just hide them.
-        _sel = _plot_sel[_key]
-        # measured (solid) [0..JOINTS-1]
-        _series = [
-            {'data': [[_times[j], _data[i][j]] for j in range(_start, len(_times))]
-                     if _actual_on and _sel[i] else []}
-            for i in range(JOINTS)
-        ]
-        # commanded (dashed) [JOINTS..2*JOINTS-1] - only when overlay on; empty
-        # otherwise. Buffers may be shorter than _times, so align from the tail.
         # An overlay that is ON but carries only None (channel not transmitted) draws nothing,
         # which is indistinguishable from the overlay being off. Say so explicitly instead.
-        if _cmd_on and _cmd is not None and all(len(_cmd[i]) and _cmd[i][-1] is None
-                                                for i in range(JOINTS)):
-            _cmd_note_lbls[_key].text = ('· CAN Sent: channel not commanded'
-                                         if _plot_unit[0] == 'motor' else '· no commanded data')
-        else:
-            _cmd_note_lbls[_key].text = ''
-
-        for i in range(JOINTS):
-            if _cmd_on and _cmd is not None and _sel[i] and len(_cmd[i]):
-                _cd = list(_cmd[i])
-                _ct = _times[len(_times) - len(_cd):]
-                # None = channel not commanded that tick (motor units, unset CAN channel).
-                _series.append({'data': [[_ct[j], _cd[j]] for j in range(len(_cd))
-                                         if _ct[j] >= _win_min and _cd[j] is not None]})
-            else:
-                _series.append({'data': []})
-        # target (dotted) [2*JOINTS..3*JOINTS-1] - same tail alignment.
-        for i in range(JOINTS):
-            if _tgt_on and _tgt is not None and _sel[i] and len(_tgt[i]):
-                _td = list(_tgt[i])
-                _tt = _times[len(_times) - len(_td):]
-                _series.append({'data': [[_tt[j], _td[j]] for j in range(len(_td))
-                                         if _tt[j] >= _win_min]})
-            else:
-                _series.append({'data': []})
-        # filtered (dash-dot) [3*JOINTS..4*JOINTS-1] - same tail alignment. _filt is None for
-        # the position chart (no filtered position); those series stay empty. Filtered samples
-        # can be None where a unit/key has no filtered twin — drop those points.
-        for i in range(JOINTS):
-            if _filt_on and _filt is not None and _sel[i] and len(_filt[i]):
-                _fd = list(_filt[i])
-                _ft = _times[len(_times) - len(_fd):]
-                _series.append({'data': [[_ft[j], _fd[j]] for j in range(len(_fd))
-                                         if _ft[j] >= _win_min and _fd[j] is not None]})
-            else:
-                _series.append({'data': []})
+        _cmd_note_lbls[_key].text = plots_core.cmd_note(_plot, _key, _frame["on"])
+        # measured (solid), commanded (dashed), target (dotted), filtered (dash-dot), one per joint each: an
+        # unselected joint or a trace that is off sends an empty series (~0 bytes) instead of the full window —
+        # what makes plotting fewer joints actually cut CPU/network load, not just hide them.
+        _series = [{'data': _points} for _points in plots_core.chart_points(_plot, _key, _frame)]
         # carrier series [4*JOINTS] holds the event markLines
         _series.append({'data': [], 'markLine': {'symbol': 'none', 'data': _ml}})
-
-        _visible_ydata = []
-        if _actual_on:
-            _visible_ydata.append(_data)
-        if _cmd_on:
-            _visible_ydata.append(_cmd)
-        if _tgt_on:
-            _visible_ydata.append(_tgt)
-        _ymin, _ymax = _plot_yaxis(_key, _visible_ydata, _win_min)
+        _ymin, _ymax = plots_core.y_range(_plot, _key, _frame)
         _chart.run_chart_method('setOption', {
             'series': _series,
-            'xAxis': {'min': _win_min, 'max': _win_max},
+            'xAxis': {'min': _frame["win_min"], 'max': _frame["win_max"]},
             'yAxis': {'min': _ymin, 'max': _ymax},
         })
 
-    if _plot_unit[0] == 'tcp':
-        _actual_path = _path_data(_plot_pos, _win_min) if _actual_on else []
-        _cmd_path = _path_data(_plot_pos_cmd, _win_min) if _cmd_on else []
-        _tgt_path = _path_data(_plot_pos_tgt, _win_min) if _tgt_on else []
-        _xmin, _xmax, _ymin, _ymax = _path_axis_bounds([_actual_path, _cmd_path, _tgt_path])
+    if _plot["unit"] == 'tcp':
+        _on, _win_min = _frame["on"], _frame["win_min"]
+        _actual_path = plots_core.path_points(_plot, _plot["data"]["pos"], _win_min) if _on["actual"] else []
+        _cmd_path = plots_core.path_points(_plot, _plot["cmd"]["pos"], _win_min) if _on["cmd"] else []
+        _tgt_path = plots_core.path_points(_plot, _plot["tgt"]["pos"], _win_min) if _on["tgt"] else []
+        _xmin, _xmax, _ymin, _ymax = plots_core.path_bounds([_actual_path, _cmd_path, _tgt_path])
         _path_chart.run_chart_method('setOption', {
             'series': [
                 {'data': _actual_path},
@@ -5116,11 +3643,7 @@ def _on_disconnect():
     sent the latest jog command. Other pages' jogs and ordinary queued programmes
     keep their own connections.
     """
-    jog_held = bool(_jog_btn_pressed['active'] or _joystick_active[0])
-    if jog_held:
-        _jog_btn_pressed['active'] = False
-        _joystick_active[0] = False
-    page_core.browser_lost(_page, jog_held)
+    page_core.browser_lost(_page, jog_core.let_go(_jog))
 
 
 def _on_delete():
@@ -5142,12 +3665,7 @@ async def _on_tab_change():
 def _motion_settings_text(st):
     """The session's motion settings for the status bar (review P8): from the status the executor pushes to this
     page's connection; a dash before this page has one (it connects with its first command)."""
-    ms = page_core.motion_settings(_page, st)
-    if not ms:
-        return "moves: —"
-    pd = " · PD" if ms.get("control_mode") == "pd" else ""       # set_exec_control_mode; PID, the normal, is not named
-    return (f"moves: {ms.get('speed', 0):g} % · blend {ms.get('blend', 0):g} % · {ms.get('profile')} · "
-            f"{ms.get('completion_policy')}{pd}")
+    return status_bar_core.motion_settings_text(page_core.motion_settings(_page, st))
 
 
 def _refresh_control_state():
@@ -5156,29 +3674,19 @@ def _refresh_control_state():
     websocket for no visible effect."""
     # page_core.refresh_control: who holds control (into _ctl_view), and control handed back once the dashboard has
     # been idle — never mid-jog (buttons AND the joystick), mid-programme or during a live RTI session, and only what
-    # THIS connection actually holds.
-    st, changed = page_core.refresh_control(
-        _page, shared_data, jog_active=bool(_jog_btn_pressed['active'] or _joystick_active[0]))
+    # THIS connection actually holds. What the bar then shows: status_bar_core.control_values.
+    st, changed = page_core.refresh_control(_page, shared_data, jog_active=jog_core.held(_jog))
     motion_settings_lbl.text = _motion_settings_text(st)
     if not changed:
         return
-    if not st["connected"]:
-        control_badge.text = "CONTROL: —"
-        control_badge.props("color=grey outline")
-    elif st["holder"] is None:
-        control_badge.text = "CONTROL: free"
-        control_badge.props("color=grey outline")
-    elif st["mine"]:
-        control_badge.text = "CONTROL: YOU"
-        control_badge.props("color=positive")
-    else:
-        control_badge.text = f"CONTROL: {st['holder']}"
-        control_badge.props("color=orange")
-    _take_btn.set_visibility(st["other"])
-    _release_btn.set_visibility(st["mine"])
+    control = status_bar_core.control_values(st)
+    control_badge.text = control["text"]
+    control_badge.props(_status_props(control["status"], tail=" outline" if control["status"] == "off" else ""))
+    _take_btn.set_visibility(control["can_take"])
+    _release_btn.set_visibility(control["can_release"])
     for b in _owned_btns:
-        b.props(add="disable") if st["other"] else b.props(remove="disable")
-    if st["other"]:
+        b.props(add="disable") if control["locked"] else b.props(remove="disable")
+    if control["locked"]:
         _jog_card.classes(add="opacity-50")
     else:
         _jog_card.classes(remove="opacity-50")
@@ -5225,11 +3733,10 @@ except Exception:
 # other consumer too. Platform/CPU/disk-device are published once at startup (they cannot change
 # without a reboot). Both calls are cheap: one virtual_memory() and one statvfs.
 def _publish_slow_system_info():
-    publish_memory_info(shared_data)
-    publish_disk_info(shared_data)
+    system_info_core.publish_slow(shared_data)
 
 
-ui.timer(5.0, _publish_slow_system_info)
+ui.timer(system_info_core.PUBLISH_SLOW_S, _publish_slow_system_info)
 
 # Populate rows/labels synchronously so the very first page render already
 # contains data — otherwise the default Joints & TCP tab shows as empty until

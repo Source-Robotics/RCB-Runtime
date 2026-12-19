@@ -28,6 +28,10 @@ RTI_MODES = ("RTI", "SOFT_RTI")       # the modes in which a PC streams to the r
 RTI_CONTROL_ACTIVE = 2.0              # rti['rti_substate'] from here up: the PC drives (motion/rti_handler.py)
 RAD_TO_DEG = 180.0 / math.pi          # one factor for an angle and all its derivatives (rad/s, rad/s², rad/s³)
 
+# What a status readout MEANS. The part cores (gui_*_core.py) give one of these with each status text; which colour or
+# icon a meaning gets is the drawing code's choice, never theirs.
+OK, WARNING, FAULT, OFF = "ok", "warning", "fault", "off"
+
 
 def new_page(make_sender=ExecCommandSender, clock=time.monotonic) -> dict:
     """The state of one browser page, with its own channel to command_executor.
