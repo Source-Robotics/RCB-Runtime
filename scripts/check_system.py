@@ -290,9 +290,10 @@ def check_imports() -> None:
 
 
 def check_description_package() -> None:
-    """The PAR6 description package (URDFs + meshes, next to the repo), against the robot XML's minimum (2026-12-17).
-    A warning: only the dashboard's jaw view and the self-collision geometry tool read it. A robot that names no
-    minimum needs none: no line."""
+    """The PAR6 description package (URDFs + meshes), against the robot XML's minimum (2026-12-17). Since 2026-12-19
+    the pip package source-robotics-descriptions (requirements.txt), no longer a folder next to the repo. A warning:
+    only the dashboard's jaw view and the self-collision geometry tool read it. A robot that names no minimum needs
+    none: no line."""
     from project_paths import PAR6_DESCRIPTION_DIR
     from utility.versions import at_least, description_package_version, robot_hardware
     minimum = robot_hardware()["description_package_min"]
@@ -302,10 +303,15 @@ def check_description_package() -> None:
     if at_least(installed, minimum):
         add("PAR6 description package", True, f"{installed} (needs {minimum} or newer)", required=False)
         return
-    found = f"{installed} is older than {minimum}" if installed else f"not in {PAR6_DESCRIPTION_DIR}"
+    if PAR6_DESCRIPTION_DIR is None:
+        found = "the pip package source-robotics-descriptions is not installed"
+    elif installed:
+        found = f"{installed} is older than {minimum}"
+    else:
+        found = f"no version in {PAR6_DESCRIPTION_DIR}"
     add("PAR6 description package", False,
         f"{found}. The arm works without it; the dashboard's jaw view does not. "
-        f"Fix: .venv/bin/python scripts/get_description.py", required=False)
+        f"Fix: .venv/bin/python -m pip install -r requirements.txt", required=False)
 
 
 def summary_line(required_failures: int, warnings: int) -> str:

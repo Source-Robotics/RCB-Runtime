@@ -10,6 +10,8 @@
 # the same day), less pinokin, which nothing imports.
 # 2026-12-18: spectral-bldc 1.22 -> 1.24 by hand, with 5.0.0's requirements.txt (1.24 asks for the same two packages
 # as 1.22 on PyPI: python-can, pyserial).
+# 2026-12-19: + source-robotics-descriptions 3.1.0 by hand, with requirements.txt (the robot models; one pure-Python
+# wheel, py3-none-any, with no dependencies: the bundle build pins exactly this line).
 adafruit-blinka==8.62.0
 adafruit-circuitpython-busdevice==5.2.17
 adafruit-circuitpython-connectionmanager==3.1.8
@@ -114,6 +116,7 @@ scipy==1.17.1
 setuptools==84.2.1
 simple-websocket==1.1.0
 smmap==5.0.3
+source-robotics-descriptions==3.1.0
 sourceroboticstoolbox==1.3
 spatialgeometry==1.4.2
 spatialmath-python==1.1.19

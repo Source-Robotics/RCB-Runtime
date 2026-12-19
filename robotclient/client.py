@@ -7932,9 +7932,11 @@ class RobotClient:
             `python`: the Python version that runs it.
             `os`: `name`, `kernel` and `realtime` (whether the kernel is a
                 real-time one).
-            `description_package`: `version`, `path`, `min` (the oldest version the
-                robot's configuration accepts) and `ok` (whether it is at least
-                that).
+            `description_package`: the robot models' package
+                (`source-robotics-descriptions`): `version`, `path` (the folder
+                the robot reads; None when the package is not installed), `min`
+                (the oldest version the robot's configuration accepts) and `ok`
+                (whether it is at least that).
             `protocols`: `commands`, `rti` and `telemetry`, the protocol versions.
             `hardware`: what the configuration declares: `robot`, `revision`,
                 `driver_types` (per joint), `gripper`, `gripper_revision`,

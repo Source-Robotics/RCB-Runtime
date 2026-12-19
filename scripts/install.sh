@@ -107,15 +107,11 @@ while read -r sha url; do
     echo "${sha}  ${f}" | sha256sum --check --quiet - || { warn "$(basename "${url}"): checksum differs"; exit 1; }
 done < "${ROOT_DIR}/release/extra-wheels.txt"
 
+# (2026-12-19) this also installs the robot models: the pip package source-robotics-descriptions
 say "Installing Python dependencies from requirements.txt"
 # --build-constraint: ruckig's source needs an older scikit-build-core to build (release/build-constraints.txt).
 python -m pip install --build-constraint "${ROOT_DIR}/release/build-constraints.txt" \
     --find-links "${EXTRA_WHEELS}" ${LOCK_ARGS[@]+"${LOCK_ARGS[@]}"} -r "${REQUIREMENTS}"
-
-say "Getting the PAR6 description package (URDFs + meshes, next to this folder)"
-if ! "${VENV_DIR}/bin/python" "${ROOT_DIR}/scripts/get_description.py"; then
-    warn "The arm works without it, but the dashboard cannot show the gripper's jaws. Try again later: .venv/bin/python scripts/get_description.py"
-fi
 
 say "Creating runtime directories"
 mkdir -p "${ROOT_DIR}/logs" "${ROOT_DIR}/temp_data"
