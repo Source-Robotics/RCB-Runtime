@@ -13,6 +13,15 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+### Changed
+
+- The robot models (URDFs and meshes) now come from the pip package `source-robotics-descriptions`, version 3.1.0,
+  which `requirements.txt` pins and the installer installs with the other packages. The folder `PAR6 Description` next
+  to the repository and `scripts/get_description.py` are no longer used. After updating, run
+  `.venv/bin/python -m pip install -r requirements.txt`. When the package is missing, the system check and the
+  Versions card say so, and `robot.get_versions()` reports the package's `path` as `None`. Only the dashboard's jaw
+  view and the self-collision geometry tool read the models; the arm moves without them.
+
 ## [5.0.0] - 2026-12-18
 
 ### Added

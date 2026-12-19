@@ -242,18 +242,19 @@ cd RCB-Runtime
 ./scripts/check_system.py
 ```
 
-The installer creates `.venv`, installs `requirements.txt`, downloads the PAR6
-description package, creates runtime folders, and runs a system check. It asks
-before installing apt packages and does not automatically enable or start a
-systemd service.
+The installer creates `.venv`, installs `requirements.txt`, creates runtime
+folders, and runs a system check. It asks before installing apt packages and
+does not automatically enable or start a systemd service.
 
-The description package (the robot's URDFs and meshes, about 9 MB) goes into the
-folder `PAR6 Description` next to the repo. Only the dashboard's view of the
-gripper's jaws and the self-collision geometry tool read it, so without internet
-the installer warns and goes on. To get it later, or after an update of the
-runtime, run `.venv/bin/python scripts/get_description.py`. It changes nothing
-when the right version is there, and it renames an older one instead of deleting
-it.
+The robot models (URDFs and meshes) come from the pip package
+`source-robotics-descriptions`, which `requirements.txt` pins and the installer
+installs with the rest (about 52 MB to download, 134 MB installed). Only the
+dashboard's view of the gripper's jaws and the self-collision geometry tool read
+them. The arm moves without them, and the system check says when they are
+missing. After an update of the runtime, `.venv/bin/python -m pip install -r
+requirements.txt` installs the version it names. Up to and including runtime
+5.0.0 the models were the folder `PAR6 Description` next to the repo, from
+`scripts/get_description.py`; nothing reads that folder any more.
 
 ### Python packages: which Python runs the robot
 
@@ -444,8 +445,8 @@ command or a new field does not change it.
 - **Description package:** the robot XML names the oldest description package its
   models are made from, with `<description_package min="3.0"/>`. The Versions card
   and `scripts/check_system.py` mark an older package, and the self-collision
-  geometry tool refuses to use one. `scripts/get_description.py` names the exact
-  version that the installer downloads.
+  geometry tool refuses to use one. `requirements.txt` names the exact version
+  of the pip package `source-robotics-descriptions` that the installer installs.
 - **Control box:** the control box board does not report its own version yet, so
   the PCB version stays declared in `config/system.xml`.
 

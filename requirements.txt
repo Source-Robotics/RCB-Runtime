@@ -1,8 +1,9 @@
 # RCB Control Runtime Python dependencies
-# Created: 2026-06-29 UTC; last reviewed: 2026-12-13 UTC (the motor driver library 1.22 -> 1.24, released with drive
-#   firmware 112: it only adds the names of parameters 94-105, buffer 5 and the encoder-table helpers; its dependencies
-#   are unchanged). 2026-11-27 UTC: + mcap / zstandard / lz4: the PC recorder's MCAP files,
-#   robotclient/recording — see the last section. 2026-10-06 UTC: pinokin 0.1.6 -> 0.1.8: adds CollisionChecker for
+# Created: 2026-06-29 UTC; last reviewed: 2026-12-19 UTC (+ source-robotics-descriptions 3.1.0: the robot models,
+#   installed with the rest instead of scripts/get_description.py — see the last section). 2026-12-13 UTC: the motor
+#   driver library 1.22 -> 1.24, released with drive firmware 112: it only adds the names of parameters 94-105,
+#   buffer 5 and the encoder-table helpers; its dependencies are unchanged. 2026-11-27 UTC: + mcap / zstandard / lz4: the PC recorder's MCAP files,
+#   robotclient/recording — see "The PC recorder" section. 2026-10-06 UTC: pinokin 0.1.6 -> 0.1.8: adds CollisionChecker for
 #   the self-collision tools; nothing in the runtime imports pinokin any more — motion/cartesian_paths.py uses
 #   spatialmath.
 #
@@ -107,3 +108,12 @@ distro==1.7.0                                    # Linux distro info (system_con
 mcap==1.6.0                                      # MCAP files (mcap.dev): one per recorded episode
 zstandard==0.25.0                                # mcap's zstd chunk compression
 lz4==4.4.5                                       # mcap's other compression (imported by it)
+
+# ── The robot models (2026-12-19) ────────────────────────────────────────────
+# Source Robotics' URDF + MuJoCo models of every robot and gripper (github.com/Source-Robotics/robot_descriptions),
+# about 52 MB to download, 134 MB installed, no dependencies. project_paths.PAR6_DESCRIPTION_DIR is its PAR6 folder:
+# the dashboard's jaw view and tools/self_collision_capsules.py read it; the arm moves without it. At least every
+# robot XML's <description_package min> (dummy_test_scripts/test_description_package.py). It replaces the folder
+# "PAR6 Description" next to the repo and scripts/get_description.py. PyPI never replaces a published file, so the
+# pin always installs the same bytes.
+source-robotics-descriptions==3.1.0              # imports as `source_robotics_descriptions`

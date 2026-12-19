@@ -50,8 +50,9 @@ tool, the J6 JOINT frame (Pinocchio's oMi[6], before any gripper's link-6 transf
 URDF. Joint angles: urdf = sign * ours + offset (see URDF_SIGN / URDF_OFFSET_DEG).
 
 Source (2026-10-07, the user: "use stuff from that folder from now on for everything"): Source Robotics' PAR6 description
-package, `~/Desktop/PAR6 Description/urdf/par6_description` (par6_flange / par6_msg / par6_ssg48_stock.urdf; the pieces
-were fitted from 2.0, and 3.0 has the same meshes, byte for byte, and the same joint frames). Its DH.md is
+package, `project_paths.PAR6_DESCRIPTION_DIR` — the pip package source-robotics-descriptions since 2026-12-19, the
+folder `~/Desktop/PAR6 Description/urdf/par6_description` before (par6_flange / par6_msg / par6_ssg48_stock.urdf; the
+pieces were fitted from 2.0, and 3.0 and 3.1 have the same meshes, byte for byte, and the same joint frames). Its DH.md is
 authoritative: TH1-TH6 ARE the real robot's joint coordinates and positive simulated motion is positive hardware motion,
 theta2 = TH2 - 90 deg, theta3 = TH3 + 180, theta6 = TH6 + 180, wrist_3_link IS DH frame 6. Our DH (robots/PAR6.py) has no
 angle offsets (theta = our angle), so TH = ours - [0, -90, 180, 0, 0, 180] (our home is TH = 0): sign +1, offset -home.
@@ -768,6 +769,10 @@ def check_package_version():
     geometry is fitted from its meshes and joint frames, and an older package may place them differently. Returns an
     exit code, 0 = fine (also when either version is unknown: said, then allowed)."""
     from utility.versions import at_least, description_package_version, robot_hardware
+    if PAR6_DESCRIPTION_DIR is None:
+        print("REFUSED: the PAR6 description package is not installed (the pip package source-robotics-descriptions). "
+              "Fix: .venv/bin/python -m pip install -r requirements.txt")
+        return 2
     installed = description_package_version(REF)
     minimum = robot_hardware().get("description_package_min")
     ok = at_least(installed, minimum)

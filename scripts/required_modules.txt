@@ -29,3 +29,4 @@ gpiozero
 adafruit_ssd1306 optional # the control box's OLED
 board optional            # the OLED's I2C (Blinka)
 busio optional            # the OLED's I2C (Blinka)
+source_robotics_descriptions optional  # the robot models (2026-12-19): the jaw view, the self-collision tool

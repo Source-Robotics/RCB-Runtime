@@ -55,8 +55,18 @@ if os.environ.get("RCB_LOGS_DIR"):
 SYSTEM_XML     = CONFIG_DIR  / "system.xml"           # Top-level: selects active robot
 CELLS_DIR      = CONFIG_DIR  / "cells"                # Safety-zone cell files, chosen by <active_cell>
 # Source Robotics' PAR6 description package (URDFs + meshes) — the source of the self-collision geometry (user,
-# 2026-10-07: "use it for everything"); outside the repo. tools/self_collision_capsules.py and the dashboard's jaw view.
-PAR6_DESCRIPTION_DIR = PROJECT_ROOT.parent / "PAR6 Description" / "urdf" / "par6_description"
+# 2026-10-07: "use it for everything"). tools/self_collision_capsules.py and the dashboard's jaw view read it; the arm
+# moves without it. Since 2026-12-19 it is the pip package source-robotics-descriptions, pinned in requirements.txt
+# (before: the folder "PAR6 Description" next to the repo, from scripts/get_description.py). None when the package is
+# not installed: scripts/check_system.py and the Versions card say so (the user 2026-12-19: report it missing, read
+# the models from no other place).
+PAR6_DESCRIPTION_DIR: Path | None
+try:
+    from source_robotics_descriptions import package_dir as _description_package_dir
+except ImportError:
+    PAR6_DESCRIPTION_DIR = None
+else:
+    PAR6_DESCRIPTION_DIR = _description_package_dir("par6")
 FILTER_CONFIG_PATH = CONFIG_DIR / "filters.xml"       # Per-signal filter specs (utility/filter_config.py); hot-reloaded by reload_filters
 PAR6_XML       = ROBOTS_DIR / "PAR6.xml"             # Direct path kept for tools/tests
 DATA_RECIPE_DIR  = PROJECT_ROOT / "data_recipe"       # Directory of per-recipe *.xml files

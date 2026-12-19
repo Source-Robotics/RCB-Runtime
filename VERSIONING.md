@@ -52,7 +52,8 @@ Go through this list before you commit:
 4. **Does the runtime now need other drive firmware, or was it tested with newer firmware?** Update
    `hardware/firmware_support.py`.
 5. **Is there a new hardware revision of the arm or a gripper, or does the robot need a newer description
-   package?** Update the robot or gripper XML.
+   package?** Update the robot or gripper XML. The installed description package is the pip package
+   `source-robotics-descriptions`, pinned in `requirements.txt`: the pin is never below the XML's minimum.
 6. **Did anything in the newest row of `COMPATIBILITY.md` change?** Update that row in the same change. The tests
    compare it with the code.
 7. **Do not change `VERSION`** in an ordinary change. It changes only when a release is made.
