@@ -13,6 +13,14 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+### Fixed
+
+- Dashboard, Plots tab: the charts stopped updating when **Y: Lock** was on together with an overlay that had nothing
+  to draw — **CAN Sent** with a channel RTI does not command, or **Commanded** / **Target** on the Jerk, External
+  Joint Torque or External Wrench charts, which have neither. Such samples are now left out of the locked range.
+  **Snapshot** in joint or TCP units opened nothing; it now shows every chart of those units, named Jerk, External
+  Torque and External Wrench (World / Tool).
+
 ## [5.2.0] - 2026-12-19
 
 ### Changed

@@ -132,6 +132,13 @@ EVENT_MODE, EVENT_ERROR, EVENT_ESTOP = 'mode', 'error', 'estop'
 NOTE_NOT_ON_WIRE = '· CAN Sent: channel not commanded'      # motor units: RTI left the channel unset
 NOTE_NO_COMMANDED = '· no commanded data'
 
+# A chart's name in the Snapshot dialog and in its download's file name (snapshot_<name, lower case>.png), for every
+# chart of every unit. The first four are the names the dashboard always gave; the other four were missing, so a
+# snapshot in joint or TCP units raised (fixed 2026-12-19).
+SNAPSHOT_TITLES = {'pos': 'Position', 'spd': 'Speed', 'acc': 'Acceleration', 'cur': 'Torque/Current',
+                   'jerk': 'Jerk', 'etrq': 'External Torque',
+                   'fext': 'External Wrench (World)', 'ftool': 'External Wrench (Tool)'}
+
 
 def new_state(delta_t, rate_hz, joints):
     """The Plots tab's state for one page.
@@ -422,7 +429,10 @@ def chart_points(state, key, frame_):
 
 def y_range(state, key, frame_):
     """(min, max) of chart `key`'s y axis: with its Y lock on, the drawn measured / commanded / target samples of the
-    selected joints in the window, 5 % padded (at least 1); (None, None) = the chart scales itself."""
+    selected joints in the window, 5 % padded (at least 1); (None, None) = the chart scales itself.
+
+    A trace this chart does not have (jerk and external torque have no commanded or target one) and a sample that is
+    no point (None: a CAN channel not on the wire) do not count — both raised before 2026-12-19, every frame."""
     on = frame_["on"]
     datasets = []
     if on["actual"]:
@@ -436,13 +446,15 @@ def y_range(state, key, frame_):
     selected, ticks, win_min = state["selected"][key], list(state["ticks"]), frame_["win_min"]
     lo, hi = None, None
     for data in datasets:
+        if data is None:                                    # no such trace for this chart
+            continue
         for i in range(state["joints"]):
             if not selected[i]:
                 continue
             offset = len(ticks) - len(data[i])
             for j, value in enumerate(data[i]):
                 index = offset + j
-                if index < 0 or index >= len(ticks) or ticks[index] < win_min:
+                if value is None or index < 0 or index >= len(ticks) or ticks[index] < win_min:
                     continue
                 lo = value if lo is None else min(lo, value)
                 hi = value if hi is None else max(hi, value)

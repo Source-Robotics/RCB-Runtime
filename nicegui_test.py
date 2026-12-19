@@ -2432,11 +2432,10 @@ with ui.tab_panels(tabs, value=tab_joints).classes("w-full"):
             # come out on a white page.
             _opts = {'type': 'png', 'pixelRatio': 2,
                      'backgroundColor': _PLOT_THEMES[_plot_theme[0]]['bg']}
-            _snapshot_titles = {'pos': 'Position', 'spd': 'Speed', 'acc': 'Acceleration', 'cur': 'Torque/Current'}
             _shots = []
             for _key in plots_core.keys_for_unit(_plot["unit"]):
                 _url = await _charts[_key].run_chart_method('getDataURL', _opts)
-                _shots.append((_snapshot_titles[_key], _url))
+                _shots.append((plots_core.SNAPSHOT_TITLES[_key], _url))
             with ui.dialog().props('maximized') as _dlg, ui.card().classes('w-full h-full overflow-auto'):
                 with ui.row().classes('items-center justify-between w-full mb-2'):
                     ui.label('Plot Snapshot').classes('text-lg font-semibold')
