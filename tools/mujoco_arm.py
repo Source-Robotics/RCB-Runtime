@@ -16,6 +16,7 @@ Use the package's current release — an old copy has other link masses and cent
 
 What load_arm() does to the model — in memory, the description package's files are not touched:
   - each arm joint gets the actuator file's armature, damping (viscous friction) and frictionloss (Coulomb friction)
+  - that friction is held STIFF, so a joint sticks (2026-12-19, FRICTION_IMPEDANCE below)
   - each arm joint's actuator becomes a plain torque motor, limited to the joint's torque limit
   - the physics steps at the drive's loop rate (1 / 6250 s), contacts off unless asked for
 step() is then one loop of the drives (sim.actuator_model.DriveLoops: position P -> speed PI -> torque, on the
@@ -45,6 +46,11 @@ CHECK_POSE_DEG = {"PAR6": [0.0, -15.0, -15.0, 0.0, -40.0, 0.0]}
 # against the robot's. The same numbers as tools/self_collision_capsules.py's URDF_OFFSET_DEG (a net compares them).
 ROBOT_TO_MODEL_DEG = {"PAR6": [0.0, 90.0, -180.0, 0.0, 0.0, -180.0]}
 MOVE_RAD, MOVE_S, SETTLE_S = 0.2, 0.4, 0.3
+# MuJoCo's dry friction is a SOFT constraint: below some speed it is viscous, and a joint creeps where it should stick.
+# With MuJoCo's own settings that speed is 3.7 deg/s on PAR6's J5 and 11 on J6: J5 ran past its target after every stop.
+# The stiffest MuJoCo takes: a time constant of 2 physics steps, an impedance of 0.9999.
+FRICTION_TIME_STEPS, FRICTION_IMPEDANCE = 2.0, 0.9999
+PUSH_S = 0.2
 
 
 def load_arm(scene: str, actuator_file: str, contacts: bool = False) -> dict:
@@ -86,6 +92,8 @@ def load_arm(scene: str, actuator_file: str, contacts: bool = False) -> dict:
         model.actuator_forcerange[a, 0] = -values["forcerange"][i]
         model.actuator_forcerange[a, 1] = values["forcerange"][i]
     model.opt.timestep = 1.0 / float(table["loop_hz"])
+    model.dof_solref[dof] = (FRICTION_TIME_STEPS * model.opt.timestep, 1.0)      # these two: the dry friction's alone
+    model.dof_solimp[dof, :2] = FRICTION_IMPEDANCE
     if not contacts:
         model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_CONTACT)
     data = mujoco.MjData(model)
@@ -141,9 +149,26 @@ def _run(arm, seconds, target_fn, viewer=None, gravity_ff=True):
     return err, tau
 
 
+def _pushed(arm: dict, pose, joint: int, share: float) -> float:
+    """How far joint (0-based) moves from rest in PUSH_S, rad, with the drives off: every joint gets the torque that
+    holds it, this one also `share` of its friction budget."""
+    import mujoco
+
+    model, data, dof = arm["model"], arm["data"], arm["dof"]
+    set_pose(arm, pose)
+    push = np.zeros(len(dof))
+    push[joint] = share * am.friction_budget(arm["table"], data.qfrc_bias[dof])[joint]
+    for _ in range(int(round(PUSH_S / model.opt.timestep))):
+        bias = data.qfrc_bias[dof]
+        data.ctrl[arm["act"]] = bias + push
+        model.dof_frictionloss[dof] = am.friction_budget(arm["table"], bias)
+        mujoco.mj_step(model, data)
+    return abs(float(data.qpos[arm["qadr"][joint]] - pose[joint]))
+
+
 def check(scene: str, actuator_file: str, view: bool = False) -> int:
-    """The self-check: values read back, holding a pose with and without the gravity feedforward, one move per
-    joint. Prints PASS / FAIL lines; returns the number of failures."""
+    """The self-check: values read back, holding a pose with and without the gravity feedforward, the friction holding
+    a pushed joint, one move per joint. Prints PASS / FAIL lines; returns the number of failures."""
     import mujoco
 
     arm = load_arm(scene, actuator_file)
@@ -185,6 +210,11 @@ def check(scene: str, actuator_file: str, view: bool = False) -> int:
         report("holding it WITHOUT the feedforward: the drives' integrals carry gravity, within 0.05 deg after 1.5 s",
                bool(np.all(np.abs(err[-1]) < math.radians(0.05))),
                f"end deg: {deg(err[-1])}; largest sag: {deg(np.max(np.abs(err), axis=0))}")
+        under, over = (np.array([_pushed(arm, pose, j, share) for j in range(n)]) for share in (0.9, 1.5))
+        report(f"pushed with 0.9 x its friction for {PUSH_S} s, every joint sticks: within 0.001 deg",
+               bool(np.all(under < math.radians(0.001))), f"deg: {deg(under)}")
+        report("... and pushed with 1.5 x its friction every joint slides: more than 0.1 deg",
+               bool(np.all(over > math.radians(0.1))), f"deg: {deg(over)}")
         for j in range(n):
             set_pose(arm, pose)
 

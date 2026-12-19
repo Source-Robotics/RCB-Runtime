@@ -27,6 +27,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
   (`robots/<robot>_actuators.json`) has a new, optional `setpoint_run_on_ms`; a file without it reads as before.
   Nothing changes on the robot.
 
+### Fixed
+
+- For simulators: a joint loaded by `tools/mujoco_arm.py` sticks under a push smaller than its friction. With MuJoCo's
+  own settings it crept instead, and J4 and J5 ran past their targets after a stop. `check` now pushes every joint to
+  test it.
+
 ## [5.0.0] - 2026-12-18
 
 ### Added
