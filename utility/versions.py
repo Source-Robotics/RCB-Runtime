@@ -66,7 +66,10 @@ def runtime_version(root=PROJECT_ROOT) -> str:
 
 def description_package_version(pkg_dir=PAR6_DESCRIPTION_DIR) -> str | None:
     """The PAR6 description package's version: `<version>` in its package.xml, else the first x.y.z in its
-    CHANGELOG.md's first heading. None when neither says (or the package is not on this machine)."""
+    CHANGELOG.md's first heading. None when neither says (or the package is not on this machine; `pkg_dir` None = the
+    pip package is not installed, project_paths.PAR6_DESCRIPTION_DIR)."""
+    if pkg_dir is None:
+        return None
     xml = _read(os.path.join(str(pkg_dir), "package.xml"))
     if xml:
         m = re.search(r"<version>\s*([^<\s]+)\s*</version>", xml)
@@ -156,7 +159,8 @@ def static_report(root=PROJECT_ROOT) -> dict:
             "python": platform.python_version(),
             "os": os_info(),
             # + the oldest version the robot XML accepts (V4) and whether the installed one is at least that.
-            "description_package": {"version": pkg, "path": str(PAR6_DESCRIPTION_DIR),
+            "description_package": {"version": pkg,
+                                    "path": None if PAR6_DESCRIPTION_DIR is None else str(PAR6_DESCRIPTION_DIR),
                                     "min": hw["description_package_min"],
                                     "ok": at_least(pkg, hw["description_package_min"])},
             "protocols": dict(PROTOCOLS),

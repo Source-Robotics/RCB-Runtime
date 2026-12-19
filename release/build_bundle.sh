@@ -13,8 +13,9 @@
 #   signed.json.sig   the Ed25519 signature of signed.json (only when RCB_SIGNING_KEY_FILE names a private key)
 #   payload.tar.gz    manifest.json   version, commit, Python, the requirements' hash, every runtime file's SHA-256
 #                     runtime/        the code and the release's settings files (+ RELEASE.json)
-#                     wheels/         every Python package, as wheels for CPython 3.11 on aarch64
-#                     description/par6_description/   the PAR6 description package (release/description.txt)
+#                     wheels/         every Python package, as wheels for CPython 3.11 on aarch64 (2026-12-19: with
+#                                     the robot models, source-robotics-descriptions; 5.1.0's bundle carried them as
+#                                     description/par6_description/ instead, the updater still installs such a folder)
 #
 # Environment: PYTHON (default python3.11), RCB_SIGNING_KEY_FILE, RCB_BUNDLE_WORK (scratch folder; default a new
 # one in /tmp), RCB_BUNDLE_REF (the tag or branch to record; default: the tag at HEAD, else the branch), RCB_LOCK_FREE.
@@ -51,7 +52,7 @@ fi
 echo "== $NAME ($REF), scratch $WORK"
 
 rm -rf "$WORK/stage" "$WORK/extra" "$WORK/venv" "$WORK/verify" "$WORK/outer" "$WORK/descr"
-mkdir -p "$WORK/stage/runtime" "$WORK/stage/wheels" "$WORK/stage/description" "$WORK/extra" "$WORK/outer" "$OUT"
+mkdir -p "$WORK/stage/runtime" "$WORK/stage/wheels" "$WORK/extra" "$WORK/outer" "$OUT"
 STAGE="$WORK/stage"
 
 echo "== 1. the runtime's files at $COMMIT"
@@ -181,24 +182,16 @@ echo "== 4. prove it: a fresh environment from the wheels alone (--no-index: not
 "$WORK/verify/bin/python" -c '
 import importlib
 for name in ("numpy", "scipy", "ruckig", "toppra", "pinocchio", "coal", "roboticstoolbox",
-             "spatialmath", "zmq", "can", "nicegui", "psutil", "serial", "PIL"):
+             "spatialmath", "zmq", "can", "nicegui", "psutil", "serial", "PIL", "source_robotics_descriptions"):
     importlib.import_module(name)
 print("   the main packages import")'
 
-echo "== 5. the PAR6 description package (release/description.txt)"
-read -r DESCR_URL DESCR_REF < <(grep -v -E '^[[:space:]]*(#|$)' "$HERE/description.txt" | head -1)
-git init -q "$WORK/descr"
-git -C "$WORK/descr" remote add origin "$DESCR_URL"
-git -C "$WORK/descr" sparse-checkout set urdf/par6_description
-git -C "$WORK/descr" fetch -q --depth 1 origin "$DESCR_REF"
-git -C "$WORK/descr" checkout -q FETCH_HEAD
-[ -f "$WORK/descr/urdf/par6_description/package.xml" ] || fail "no urdf/par6_description at $DESCR_REF"
-cp -a "$WORK/descr/urdf/par6_description" "$STAGE/description/par6_description"
-
+# 2026-12-19: no step 5 any more. It copied the PAR6 description package from release/description.txt's commit into
+# description/par6_description/; the robot models are now the wheel source-robotics-descriptions (requirements.txt).
 echo "== 6. manifest, payload, signed part"
-"$PY" -I - "$STAGE" "$VERSION" "$COMMIT" "$REF" "$CREATED" "$DESCR_URL" "$DESCR_REF" "$("$WORK/verify/bin/python" -m pip --version | cut -d' ' -f2)" <<'PY'
+"$PY" -I - "$STAGE" "$VERSION" "$COMMIT" "$REF" "$CREATED" "$("$WORK/verify/bin/python" -m pip --version | cut -d' ' -f2)" <<'PY'
 import hashlib, json, os, re, sys
-stage, version, commit, ref, created, d_url, d_ref, pip_version = sys.argv[1:]
+stage, version, commit, ref, created, pip_version = sys.argv[1:]
 
 def sha(path):
     h = hashlib.sha256()
@@ -219,8 +212,9 @@ def tree(root):
     return out
 
 rt = os.path.join(stage, "runtime")
-pkg = open(os.path.join(stage, "description", "par6_description", "package.xml")).read()
-m = re.search(r"<version>\s*([^<\s]+)\s*</version>", pkg)
+wheels = sorted(os.listdir(os.path.join(stage, "wheels")))
+# the robot models' version: the wheel's (the manifest's "description" was the bundled folder's until 2026-12-19)
+models = [w.split("-")[1] for w in wheels if w.startswith("source_robotics_descriptions-")]
 schemas = {}
 text = open(os.path.join(rt, "config", "schema_versions.py")).read()
 block = re.search(r"CURRENT[^{]*\{(.*?)\}", text, re.S)
@@ -233,8 +227,8 @@ manifest = {
     "lock_sha256": sha(os.path.join(rt, "requirements-lock.txt")),
     "lock_free": os.environ.get("RCB_LOCK_FREE") or None,
     "schemas": schemas,
-    "description": {"url": d_url, "commit": d_ref, "version": m.group(1) if m else None},
-    "wheels": sorted(os.listdir(os.path.join(stage, "wheels"))),
+    "description": {"package": "source-robotics-descriptions", "version": models[0] if models else None},
+    "wheels": wheels,
     "files": tree(rt),
 }
 with open(os.path.join(stage, "manifest.json"), "w") as fh:
@@ -244,7 +238,7 @@ print(f"   {len(manifest['files'])} runtime files, {len(manifest['wheels'])} whe
       f"description package {manifest['description']['version']}, formats {schemas}")
 PY
 tar -C "$STAGE" --owner=0 --group=0 --numeric-owner --sort=name -czf "$WORK/outer/payload.tar.gz" \
-  manifest.json runtime wheels description
+  manifest.json runtime wheels
 "$PY" -I - "$WORK/outer" "$VERSION" "$COMMIT" "$REF" "$CREATED" <<'PY'
 import hashlib, json, os, sys
 outer, version, commit, ref, created = sys.argv[1:]
