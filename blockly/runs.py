@@ -114,7 +114,7 @@ def check(name, workspace, points):
     path = os.path.join(programs.programs_dir(), CHECK_FILE)
     programs.write_program_file(path, {"name": name, "workspace": workspace, "points": points or {}})
     cmd = [sys.executable, "-m", "blockly.runner", path, "--dry-run",
-           "--start-joints", ",".join(f"{v:.6f}" for v in start)]
+           "--start-joints=" + ",".join(f"{v:.6f}" for v in start)]      # one word: J1 may begin with a minus
     t0 = time.monotonic()
     try:
         done = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True,

@@ -41,6 +41,7 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- Block programs: Check failed with "the Check ended unexpectedly (exit 2)" whenever joint 1 stood at a negative angle.
 - `api_tests/71_rti_brake.py` failed its clean stop: it expected J1 to stop as hard as on an error, but a clean stop has
   had its own, softer limits (`<stop_limits>`) since 5.0.0. It now reads each stop's limits from the robot XML. J1 turns up
   to about 50 deg in it; the test checks for the room first.
