@@ -13,6 +13,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+## [5.2.1] - 2026-12-20
+
 ### Fixed
 
 - Dashboard, Plots tab: the charts stopped updating when **Y: Lock** was on together with an overlay that had nothing
