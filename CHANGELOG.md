@@ -48,6 +48,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - For simulators: `tools/mujoco_arm.py` and `--physics mujoco` switch off the gravity compensation a robot model has of its
   own, as the models after `source-robotics-descriptions` 3.1.0 do. The runtime's feedforward carries the arm.
   Nothing changes on the robot.
+- PAR6's J3 has its real motor's rotor inertia, the same as J1 and J2 (`robots/PAR6.py`: 1.02e-5 kg·m² instead of 5.7e-6).
+  J3's inertia feedforward rises by about 3 %, at most 0.012 Nm, and the external torque estimate uses the same value. The
+  actuator file has it too.
 
 ### Fixed
 
