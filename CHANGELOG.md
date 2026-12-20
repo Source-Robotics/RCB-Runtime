@@ -13,6 +13,16 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+### Fixed
+
+- PD gains tab: a hold no longer sets the robot's joint swing check from stop to warn for every program. In PD control the
+  safety monitor only warns about a swing by itself, so a hold behaves as before.
+- Taking control by force (or from an idle holder) while a command of the old holder was still being carried out: its
+  setting could come after the reset and stay in force for the new holder. The takeover now waits for that command, at
+  most 1.5 s.
+- Raw JSON clients: a command id used again after a stop or a disconnect had dropped its command. A late report of the
+  dropped command completed the new one before it had run. `robotclient` never uses an id twice.
+
 ## [5.2.1] - 2026-12-20
 
 ### Fixed

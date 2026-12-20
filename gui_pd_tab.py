@@ -16,7 +16,8 @@ meanwhile, in PD.
 
 During a hold the robot's JOINT_SWING check only warns (the user, 2026-12-16: it ended the first hold here). It looks for
 a joint that its integral swings at full current, one way, the other way and back; PD has no integral, and a joint that a
-hand shakes hard looks the same. HoldGuard watches for a swing meanwhile. The check stops the robot again afterwards.
+hand shakes hard looks the same. The safety monitor does that by itself for any PD control (since 2026-12-17): until
+2026-12-20 this tab ALSO set the check to warn, for the whole robot and every program. HoldGuard watches for a swing.
 
 PdModel is the state (one per dashboard process: NiceGUI builds the page again at every page load). It uses the loop tuner's
 model for its robot connection, so a tuner test and a PD hold never run at the same time.
@@ -156,7 +157,6 @@ class PdModel:
         self._sent: dict = {}                                  # joint (0-based) -> the (KP, KD) its drive was sent
         self._unchecked: dict = {}                             # joint -> how often it was sent without a right answer
         self._asked: tuple | None = None                       # (joint, when): the read that is running
-        self._swing_off = False                                # this tab set the JOINT_SWING check to warn: to be put back
         self._trace_factory = trace_factory
         self._stop = threading.Event()
         self._start_lock = threading.Lock()
@@ -304,11 +304,8 @@ class PdModel:
         return "pd" if float(self.tuner._shm().rti["jog_control_mode"][0]) > 0.5 else "pid"
 
     def _enter(self, robot) -> None:
-        """PD, the JOINT_SWING check from stop to warn (one that is off or on warn already stays), then JOG: the hold."""
+        """PD, then JOG: the hold."""
         robot.set_jog_control_mode("pd")
-        if float(self.tuner._shm().rti["joint_swing_mode"][0]) > 1.5:           # 0 off, 1 warn, 2 stop
-            self._swing_off = True                             # before the call: it may act although its answer is lost
-            robot.set_safety_check("joint_swing", "warn")
         robot.enter_jog_mode(wait=True)
 
     def _control(self, robot, fn, patience_s: float):
@@ -439,8 +436,7 @@ class PdModel:
                     self.let_go[i] = text
 
     def _finish(self, robot, law: str, entered: bool, urgent: bool) -> None:
-        """Freedrive first (a buzz that cannot have control at once: disabled), then the JOINT_SWING check, the jogs' law
-        and the XML's gains."""
+        """Freedrive first (a buzz that cannot have control at once: disabled), then the jogs' law and the XML's gains."""
         t = self.tuner
         self._asked = None
         if entered and t.state()[1] == "JOG":
@@ -451,13 +447,6 @@ class PdModel:
                 with contextlib.suppress(Exception):
                     robot.jog_stop()
                 t._guard_client().disable(wait=False)
-        if self._swing_off:
-            try:
-                self._control(robot, lambda: robot.set_safety_check("joint_swing", "stop"), CONTROL_WAIT_S)
-                self._swing_off = False
-            except Exception as e:                             # noqa: BLE001 — said; the next hold's end tries again
-                self.say(f"The robot's joint swing check still only warns ({self._words(e)}): set it back to stop on the "
-                         "Safety tab.", "negative")
         if entered:
             self._control(robot, lambda: robot.set_jog_control_mode(law), CONTROL_WAIT_S)
         back = sorted(self._sent)

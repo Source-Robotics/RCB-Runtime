@@ -25,6 +25,7 @@ License: GNU General Public License v3.0
 Contact: petar@source-robotics.com
 """
 
+import collections
 import ipaddress
 import json
 import logging
@@ -320,6 +321,13 @@ _owner_lock = threading.Lock()
 # Every claim and release holds this through its reset. Lock order: this first, then _owner_lock / _defaults_lock /
 # _pd_lock / _rti_send_lock. stop / disable claim nothing (ALWAYS_OPEN): they never wait for it.
 _session_lock = threading.RLock()
+# A takeover also waits for the old holder's command that is being carried out (2026-12-20, what G1 left): it passed the
+# ownership gate before the takeover, and its setting reached RTI after the reset — in force for the new holder. The gate
+# counts it in under _owner_lock, so a takeover either sees it here or it is refused. Bounded: a longer one (a gripper
+# change) is not waited out, and one that waits for _session_lock itself cannot lock the two up.
+TAKEOVER_WAIT_S = 1.5            # longer than an answer from RTI takes at most (RTI_ANSWER_TIMEOUT_S)
+_owner_done = threading.Condition(_owner_lock)
+_owned_running: dict = {}       # connection -> its owned commands being carried out (under _owner_lock)
 _owner_conn = None              # the owning connection object, or None
 _owner_label = None             # "ip:port", for humans and for the refusal message
 _owner_since = 0.0
@@ -637,11 +645,23 @@ def _handle_get_named_poses(args, cid, conn):
     reply(conn, {"id": cid, "status": "ok", "data": named_poses_deg(cfg)})
 
 
-def _claim_control(conn, force=False):
+def _owned_command_done(conn):
+    """One owned command of `conn` is over (dispatch: it was counted in by _claim_control(running=True))."""
+    with _owner_done:
+        left = _owned_running.get(conn, 0) - 1
+        if left > 0:
+            _owned_running[conn] = left
+        else:
+            _owned_running.pop(conn, None)
+        _owner_done.notify_all()
+
+
+def _claim_control(conn, force=False, running=False):
     """Take or refresh ownership. Returns (ok, message_if_refused). A client that loses control here (a forced or an
     idle takeover) has its collision-detection change undone (2026-10-24), outside the owner lock: that sends to RTI.
     Under _session_lock (review G1): a release's reset in progress is waited for, and this claim's own reset is over
-    before the next claim — the new holder's first setting comes after it."""
+    before the next claim — the new holder's first setting comes after it.
+    `running`: the claim is an owned command's own; it counts as being carried out until _owned_command_done(conn)."""
     global _owner_conn, _owner_label, _owner_since, _owner_last, _settings_owner
     with _session_lock:
         lost = None
@@ -667,6 +687,11 @@ def _claim_control(conn, force=False):
                 reset = _settings_owner is not None and _settings_owner is not conn
                 _settings_owner = conn
             _owner_last = time.monotonic()
+            if running:
+                _owned_running[conn] = _owned_running.get(conn, 0) + 1
+            if lost is not None and not _owner_done.wait_for(lambda: lost not in _owned_running, TAKEOVER_WAIT_S):
+                log_control.warning("a command of %s was still being carried out %.1f s after the takeover: what it sets "
+                                    "may come after the reset", _client_origin(lost), TAKEOVER_WAIT_S)
         _restore_collision(lost, "control taken over")
         if reset:                                   # outside the owner lock: it may send to RTI
             _reset_motion_settings(f"control passed to {_client_origin(conn)}")
@@ -820,6 +845,27 @@ def _release_control(conn, why):
 pending_client = {}             # str(command id) -> conn (queued commands awaiting completion; review C15: the id as
                                 # text, as the planner reports it back — a numeric id was never completed)
 _pending_lock = threading.Lock()
+# An id used again after its command was dropped unfinished (a Stop, an error, its client gone — 2026-12-20, the review's
+# optional step of G2): the dropped command's last report may still be on its way, and it completed the NEW command,
+# which had not run yet. The new one is queued under a name of its own ("7~1"); its client only ever sees its own id.
+# robotclient never uses an id twice, so this is for raw JSON clients, which like to count from 1. Under _pending_lock.
+DROPPED_IDS_KEPT = 2000
+_dropped_ids: collections.OrderedDict[str, None] = collections.OrderedDict()   # ids dropped with their command unfinished, the oldest first
+_client_ids: dict[str, str] = {}   # queued name -> the client's id, for the commands queued under a name of their own
+_renamed = itertools.count(1)
+
+
+def _forget_pending(name):
+    """`name` awaits no completion any more, but its report may still come. Call with _pending_lock held.
+    -> the client's own id."""
+    pending_client.pop(name, None)
+    cid = _client_ids.pop(name, name)
+    for used in (name, cid):
+        _dropped_ids[used] = None
+        _dropped_ids.move_to_end(used)
+    while len(_dropped_ids) > DROPPED_IDS_KEPT:
+        _dropped_ids.popitem(last=False)
+    return cid
 
 
 def _has_moves(conn):
@@ -4080,9 +4126,7 @@ def _take_pending():
     B5: the replies go out after RTI was told, and never under _pending_lock — a client that does not read blocked
     every other one)."""
     with _pending_lock:
-        taken = list(pending_client.items())
-        pending_client.clear()
-    return taken
+        return [(_forget_pending(name), conn) for name, conn in list(pending_client.items())]
 
 
 def _reply_failed(taken, code, message):
@@ -4148,6 +4192,7 @@ def _route_checkpoint(status):
     cid = status.get("checkpoint_id")
     with _pending_lock:
         conn = pending_client.pop(cid, None)
+        cid = _client_ids.pop(cid, cid)         # queued under a name of its own: back to the client's id
     if conn is None:
         logger.info(f"status for unknown/closed id={cid}: {status.get('status')}")
         return
@@ -4497,13 +4542,21 @@ def dispatch(msg, conn):
     # only path every command takes — putting it anywhere else means a command can be added
     # later that skips it. Ownership attaches on the first OWNED command rather than needing
     # an explicit claim, so a single-client setup behaves exactly as it always did.
-    if is_owned(cmd):
-        got, why = _claim_control(conn)
-        if not got:
-            _log_exec_reject(cid, "CONTROL_HELD", why, command=_fmt_command(cmd, args))
-            return reply(conn, {"id": cid, "status": "error", "code": "CONTROL_HELD",
-                                "message": why, "holder": control_holder()})
+    if not is_owned(cmd):
+        return _carry_out(cmd, args, msg, cid, conn, mode)
+    got, why = _claim_control(conn, running=True)
+    if not got:
+        _log_exec_reject(cid, "CONTROL_HELD", why, command=_fmt_command(cmd, args))
+        return reply(conn, {"id": cid, "status": "error", "code": "CONTROL_HELD",
+                            "message": why, "holder": control_holder()})
+    try:
+        _carry_out(cmd, args, msg, cid, conn, mode)
+    finally:
+        _owned_command_done(conn)
 
+
+def _carry_out(cmd, args, msg, cid, conn, mode):
+    """dispatch()'s last step: a command that passed every check is handled now, or queued."""
     if kind_of(cmd) == IMMEDIATE:
         if cmd in _LEAVES_EXEC and mode == "EXEC":
             # Synchronous, not left to status_watcher: a script can leave EXEC and come back
@@ -4517,7 +4570,7 @@ def dispatch(msg, conn):
 
 
 def _submit_queued(cmd, args, msg, cid, conn):
-    """A queued command's check -> register -> queue -> ack. dispatch() holds _abort_gate() around it."""
+    """A queued command's check -> register -> queue -> ack. _carry_out() holds _abort_gate() around it."""
     if not _rti_alive():
         # Review C16 (2026-11-20): with RTI's loop stopped a queued command was accepted and the client waited out its
         # timeout (120 s) for a completion nothing would send. Refused at once.
@@ -4559,10 +4612,17 @@ def _submit_queued(cmd, args, msg, cid, conn):
     # An id still in use by a queued command is refused (review G2, 2026-12-20): 7 and "7", or the same id from another
     # session, replaced the first command's entry — its completion went to the wrong waiter or nowhere, and a QUEUE_FULL
     # refusal of the second unregistered the FIRST (still queued, then no completion and no stop on a disconnect).
+    name = str(cid)
     with _pending_lock:
-        in_use = str(cid) in pending_client
+        in_use = name in pending_client or name in _client_ids.values()
         if not in_use:
-            pending_client[str(cid)] = conn
+            if name in _dropped_ids:           # a late report of the dropped command must not complete this one
+                name = f"{cid}~{next(_renamed)}"
+                _client_ids[name] = str(cid)
+                queued = replace(queued, id=name)
+            pending_client[name] = conn
+    if name != str(cid):
+        note_origin(name, _client_origin(conn))    # the planner's and RTI's log lines carry this name
     if in_use:
         why = (f"command id {cid!r} is still in use by a queued command that has not finished: give each queued "
                f"command an id of its own (robotclient does)")
@@ -4572,7 +4632,8 @@ def _submit_queued(cmd, args, msg, cid, conn):
         motion_queue.put_nowait(queued)
     except Full:
         with _pending_lock:
-            pending_client.pop(str(cid), None)
+            pending_client.pop(name, None)
+            _client_ids.pop(name, None)
         _log_exec_reject(cid, "QUEUE_FULL", f"motion queue full (max {MOTION_QUEUE_MAXSIZE})",
                           command=_fmt_command(cmd, args))
         return reply(conn, {"id": cid, "status": "error", "code": "QUEUE_FULL",
@@ -4648,8 +4709,8 @@ def handle_client(conn, addr):
             _conn_send_locks.pop(conn, None)
         # Drop any of this client's pending completions.
         with _pending_lock:
-            for cid in [c for c, cn in pending_client.items() if cn is conn]:
-                pending_client.pop(cid, None)
+            for name in [c for c, cn in pending_client.items() if cn is conn]:
+                _forget_pending(name)
         conn.close()
         log_tcp.info(f"{ip}:{port} disconnected")
 
