@@ -44,12 +44,14 @@ level has only the torque limit, at every speed.
 
 EACH JOINT IN ITS OWN MODE (2026-12-19): DriveLoops.each() — for the simulated drives behind the real runtime
 (sim/mujoco_drives.py), where one joint homes while another holds. It also has what a drive does when it is off (the
-phases shorted or open) and the integral's stop at the current limit (parameter 105, `anti_windup`).
+phases shorted or open).
+
+THE INTEGRAL'S STOP at the current limit (parameter 105, firmware 112): `anti_windup`, one switch per joint, in every call
+with a speed loop. Off here (the recordings of 2026-12-14 ran on drives without it); the simulated drives switch it on.
 
 NOT MODELLED: the current loop's own lag unless current_loop_hz is given, the few ms the current takes to settle at the
-voltage limit, the integral's stop at the current limit in the one-mode calls (position(), velocity()), the drive's speed
-limit in torque and PD modes (parameter 101), and its optional position input filter, integral deadband and anti-cogging
-(off as shipped).
+voltage limit, the drive's speed limit in torque and PD modes (parameter 101), and its optional position input filter,
+integral deadband and anti-cogging (off as shipped).
 """
 from __future__ import annotations
 
@@ -321,7 +323,7 @@ class DriveLoops:
             self.nm_per_a = np.asarray(j["nm_per_ma"], dtype=np.float64) * 1000.0
         self.current_w = None if current_loop_hz is None else \
             2.0 * math.pi * np.broadcast_to(np.asarray(current_loop_hz, dtype=np.float64), (self.n,)).copy()
-        self.anti_windup = np.zeros(self.n, dtype=bool)   # parameter 105, each() only
+        self.anti_windup = np.zeros(self.n, dtype=bool)   # parameter 105: the speed loop's integral stops at the limit
         self.integral = np.zeros(self.n)        # the speed loop's integral, Nm
         self.speed = np.zeros(self.n)           # the speed estimate the loops use, rad/s
         self.speed_setpoint = np.zeros(self.n)  # the speed loop's setpoint of the last call, rad/s
@@ -413,11 +415,14 @@ class DriveLoops:
         return self.out
 
     def _speed_loop(self, setpoint, torque_ff, dt: float) -> np.ndarray:
-        """The speed PI: the setpoint clamped to the speed limit; the integral summed and clamped at the torque
-        limit; proportional + integral + feedforward clamped again."""
+        """The speed PI: the setpoint clamped to the speed limit; the integral summed (with `anti_windup` not further into
+        the torque limit) and clamped at it; proportional + integral + feedforward clamped again."""
         np.clip(setpoint, -self.speed_limit, self.speed_limit, out=self.speed_setpoint)
         error = self.speed_setpoint - self.speed
-        self.integral += error * self.speed_integral * dt
+        full = self.speed_gain * error + torque_ff + self.integral
+        held = self.anti_windup & (((full >= self.torque_limit) & (error > 0.0))
+                                   | ((full <= -self.torque_limit) & (error < 0.0)))
+        self.integral += np.where(held, 0.0, error * self.speed_integral * dt)
         np.clip(self.integral, -self.torque_limit, self.torque_limit, out=self.integral)
         return self._deliver(self.speed_gain * error + self.integral + torque_ff, dt)
 

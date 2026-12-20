@@ -26,7 +26,9 @@
                          over 100 ms, which trips every simulated drive's watchdog. Refused without the right to it.
         --physics mujoco the arm in MuJoCo behind the drives' real control loops (gravity, friction, inertia, the gains
                          RTI sends; sim/mujoco_drives.py) instead of ideal joints. A PC only: it needs mujoco and the
-                         description package next to this folder. --pose NAME: the named pose it powers up in (park)
+                         robot models of requirements.txt. --pose NAME: the named pose it powers up in (park: where
+                         homing starts; from a pose further out J2 cannot be lifted by the homing current, as on the arm).
+                         --scene FILE: another MuJoCo scene than the description package's for the active gripper
     sudo systemctl start autorun.service         # afterwards; then re-home the arm
 
 Everything the runtime writes goes under temp_data/sim/ (project_paths.SIMULATION); each run's process output under
@@ -195,6 +197,15 @@ def _stop(name, proc, timeout=15.0):
         return proc.wait(5)
 
 
+def _fault_names(text):
+    """--faults -> the scenarios' names in the order they run (an unknown one last)."""
+    if not text.strip():
+        return []
+    from sim import faults as fl
+    names = list(fl.ORDER) if text.strip() == "all" else [x.strip() for x in text.split(",") if x.strip()]
+    return sorted(names, key=lambda x: fl.ORDER.index(x) if x in fl.ORDER else len(fl.ORDER))
+
+
 def main():
     ap = argparse.ArgumentParser(description="a simulated run: fake drives on vcan0 + the real runtime")
     ap.add_argument("--seconds", type=float, default=0.0, help="stop after this long (0 = wait for Ctrl-C)")
@@ -204,9 +215,21 @@ def main():
     ap.add_argument("--coverage", action="store_true", help="measure the runtime with coverage (temp_data/sim/coverage)")
     ap.add_argument("--physics", choices=("ideal", "mujoco"), default="ideal", help="what moves the joints (a PC)")
     ap.add_argument("--pose", default="park", help="with --physics mujoco: the named pose the arm powers up in")
+    ap.add_argument("--scene", default="", help="with --physics mujoco: another scene file (a gripper it has none for)")
     ap.add_argument("--realtime", action="store_true", help="RTI and the drives at real-time priority (a PC)")
     args = ap.parse_args()
 
+    faults = _fault_names(args.faults)
+    if faults:
+        from sim import faults as fl
+    ideal_only = [x for x in faults if args.physics != "ideal" and x in fl.IDEAL_ONLY]
+    if ideal_only and args.faults.strip() != "all":
+        print(f"REFUSED: {', '.join(ideal_only)} with --physics {args.physics}: these faults disturb the ideal joints "
+              f"(sim/drive_sim.py). With it: {', '.join(x for x in fl.ORDER if x not in fl.IDEAL_ONLY)}")
+        return 2
+    if args.scene and args.physics == "ideal":
+        print("REFUSED: --scene is for --physics mujoco")
+        return 2
     if args.realtime and not _realtime_allowed():
         print(f"REFUSED: --realtime: this user may not use real-time priority {REALTIME_PRIORITY} (ulimit -r).")
         return 2
@@ -250,6 +273,8 @@ def main():
         drives = _argv("drives", args.coverage)
         if args.physics != "ideal":
             drives = drives + ["--physics", args.physics, "--pose", args.pose]
+            if args.scene:
+                drives = drives + ["--scene", os.path.abspath(args.scene)]
         procs.append(("drives", *_start("drives", drives, run_dir, env, args.realtime)))
         if not _wait_for_drives(procs[-1][1]):
             print(f"FAILED: the simulated drives did not start — see {os.path.relpath(run_dir, ROOT)}/drives.out.log")
@@ -312,8 +337,6 @@ def main():
                 print(f"    {'PASS' if r.returncode == 0 else 'FAIL'} (exit {r.returncode})", flush=True)
                 ok = ok and r.returncode == 0
         if booted and args.faults:
-            from sim import faults as fl
-
             def _kill(name, sig):
                 for n, p, _ in procs:
                     if n == name and p.poll() is None:          # only this run's own process, by its handle
@@ -335,10 +358,10 @@ def main():
                 return False
 
             ctx = fl.Context(ROOT, _kill, _restart, _wait_executor)
-            names = list(fl.ORDER) if args.faults.strip() == "all" else \
-                [x.strip() for x in args.faults.split(",") if x.strip()]
-            names = sorted(names, key=lambda x: fl.ORDER.index(x) if x in fl.ORDER else 99)
-            for name in names:
+            for name in faults:
+                if name in ideal_only:                   # --faults all: the rest runs, these are named as not run
+                    print(f"\n--- fault {name}: NOT RUN — it disturbs the ideal joints, not --physics {args.physics}")
+                    continue
                 if name not in fl.SCENARIOS:
                     print(f"\n--- fault {name}: unknown (one of {', '.join(fl.ORDER)})")
                     ok = False
@@ -351,6 +374,7 @@ def main():
                 except Exception as e:                       # noqa: BLE001 — a scenario that crashes failed
                     good = False
                     notes.append(f"crashed: {type(e).__name__}: {e}")
+                notes += ctx.close()
                 for ln in notes:
                     print("    " + ln, flush=True)
                 print(f"    {'PASS' if good else 'FAIL'} ({time.monotonic() - t1:.1f} s)", flush=True)

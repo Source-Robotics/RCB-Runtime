@@ -23,6 +23,12 @@ the way — homing sees a stall where there is no endstop, and both passes repea
 2026-12-19 — `settings` holds what RTI's frames set on the drive beyond the two limits (gains, the voltage limit, the
 speed estimate, the setpoint's run-on, brake or coast), for the joint physics of sim/mujoco_drives.py; the ideal joint
 above uses none of it. With that physics the joints' step() is not called: it moves them.
+
+2026-12-20 — PARAMETERS read back (command 37, the answer on 38): what RTI sent, its own limits and watchdog, and from
+`flash` what a drive keeps itself, so RTI's two checks of its drives (at its start, after a reconnect) run in simulation
+too. A number this drive does not model is NOT answered and noted in `unanswered` (the simulator's log names it): a real
+drive would know it, so "no such parameter" would be a lie. A drive without power (power_off() ... reboot()) has lost
+everything at the moment the power went, and drives nothing.
 """
 from __future__ import annotations
 
@@ -35,7 +41,8 @@ OUT_IN_PING, IN_CAN_ID, IN_IDLE, IN_SAVE, IN_RESET, IN_WATCHDOG = 10, 11, 12, 13
 IN_KP_KD, IN_KIIQ_KPIQ, IN_KPV_KIV, IN_KPP, IN_LIMITS, IN_IQ, IN_KT = 16, 17, 18, 19, 20, 21, 22
 OUT_IN_TEMPERATURE, OUT_IN_VOLTAGE, OUT_IN_DEVICE_INFO, OUT_IN_ERRORS, OUT_IN_IQ, OUT_IN_ENCODER = 23, 24, 25, 26, 27, 28
 IN_HALL, OUT_HALL, OUT_IN_KT, IN_VLIM = 31, 32, 33, 34
-IN_SETTINGS, IN_PARAMETER = 35, 36
+IN_SETTINGS, IN_PARAMETER, IN_GET_PARAMETER, OUT_PARAMETER = 35, 36, 37, 38
+FIRMWARE = 112                   # the version the drives report: the oldest this runtime supports (hardware/firmware_support.py)
 OUT_GRIPPER, IN_GRIPPER, IN_GRIPPER_CALIB = 60, 61, 62
 
 FAULTS = ("temperature", "encoder", "vbus", "driver", "velocity", "current")   # the errors poll's flags, S4
@@ -46,10 +53,18 @@ CONFIG = (IN_KP_KD, IN_KIIQ_KPIQ, IN_KPV_KIV, IN_KPP, IN_IQ, IN_KT, IN_VLIM)
 
 # What `settings` takes from a frame, and from a parameter write (number: name, float or int32): the drive's own units
 SETTING_FRAMES = {IN_KPP: (">f", ("KPP",)), IN_KPV_KIV: (">ff", ("KPV", "KIV")), IN_KP_KD: (">ff", ("KP", "KD")),
-                  IN_VLIM: (">i", ("voltage_limit_mv",))}
-PARAMETERS = {8: ("KPP", ">f"), 9: ("KPV", ">f"), 10: ("KIV", ">f"), 13: ("KP", ">f"), 14: ("KD", ">f"),
-              17: ("voltage_limit_mv", ">i"), 18: ("brake", ">i"), 50: ("speed_estimate_kind", ">i"),
-              51: ("speed_estimate_hz", ">i"), 94: ("setpoint_run_on_ms", ">i")}
+                  IN_KIIQ_KPIQ: (">ff", ("KPIQ", "KIIQ")), IN_VLIM: (">i", ("voltage_limit_mv",))}
+PARAMETERS = {8: ("KPP", ">f"), 9: ("KPV", ">f"), 10: ("KIV", ">f"), 11: ("KPIQ", ">f"), 12: ("KIIQ", ">f"),
+              13: ("KP", ">f"), 14: ("KD", ">f"), 17: ("voltage_limit_mv", ">i"), 18: ("brake", ">i"),
+              50: ("speed_estimate_kind", ">i"), 51: ("speed_estimate_hz", ">i"), 94: ("setpoint_run_on_ms", ">i"),
+              101: ("pd_speed_limit", ">i"), 102: ("encoder_table", ">i"), 104: ("load_d_current", ">i"),
+              105: ("anti_windup", ">i")}
+# Read back from the drive itself: RTI sets these four with frames of their own, Kt is the motor's
+ATTRIBUTES = {6: ("wd_time_ms", ">i"), 7: ("wd_action", ">i"), 15: ("velocity_limit", ">f"), 16: ("current_limit", ">f"),
+              20: ("kt", ">f")}
+# What a drive holds after power-up where nothing of ours is saved on it (firmware 112)
+POWER_UP = {"speed_estimate_kind": 2, "speed_estimate_hz": 60, "setpoint_run_on_ms": 0, "brake": 1, "pd_speed_limit": 0,
+            "encoder_table": 0, "load_d_current": 0, "anti_windup": 0}
 SETTINGS_BIT_BRAKE = 0x01
 
 # Controller modes (the firmware's Controller_mode)
@@ -91,7 +106,7 @@ FREE_MA = 40                   # mA a free joint draws moving in speed mode (bel
 
 
 class SimDrive:
-    def __init__(self, node, gripper=False, kt=0.1, position=0.0, temperature=38, vbus_mv=23500, sw_version=103,
+    def __init__(self, node, gripper=False, kt=0.1, position=0.0, temperature=38, vbus_mv=23500, sw_version=FIRMWARE,
                  hw_version=1, batch=1, serial=1, stop=None, stop_dir=1, hall=None):
         """stop: the endstop's position (ticks) on the `stop_dir` (+1 / -1) side — homing pushes into it; the joint is
         free the other way (S2: one-sided, as the homing net's arm). hall: the magnet's centre (ticks), J6."""
@@ -116,6 +131,9 @@ class SimDrive:
         self.current_limit = 1.0e9
         self.config = {}                        # the gains etc., as received (raw bytes per command id)
         self.settings = {}                      # the same decoded, and the parameters: SETTING_FRAMES, PARAMETERS
+        self.flash = dict(POWER_UP)             # what it starts on where `settings` has nothing: saved on the drive
+        self.unanswered = set()                 # parameter numbers asked for that are not modelled
+        self.powered = True
         self.temperature = temperature
         self.vbus_mv = vbus_mv
         self.info = (hw_version, batch, sw_version, serial)
@@ -158,10 +176,24 @@ class SimDrive:
     def error(self):
         return self.estop_error or self.watchdog_error or self.fault is not None
 
+    def power_off(self):
+        """S4: the drive loses power NOW (2026-12-20; before, it drove on with its last command until it was back): its
+        transistors are open, so the joint coasts whatever brake-on-idle says, and its RAM config is gone (reboot())."""
+        self.powered = False
+        self._forget()
+
     def reboot(self):
-        """S4: the drive lost power and came back: its RAM config is gone (the watchdog off — the EEPROM default —, no
-        limits from RTI, the gains), its errors cleared, idle. The position is kept (S4 does not model the encoder)."""
+        """S4: the drive is back after power_off() (or lost power for no time at all): its RAM config is gone (the
+        watchdog off — the EEPROM default —, no limits from RTI, the gains), its errors cleared, idle. The position is kept
+        (S4 does not model the encoder)."""
+        self._forget()
+        self.powered = True
+        self.boots += 1
+        self.wd_at_boot = self.wd_time_ms
+
+    def _forget(self):
         self.mode = IDLE
+        self.current = 0.0
         self.velocity_limit = self.current_limit = 1.0e9
         self.config = {}
         self.settings = {}
@@ -169,8 +201,6 @@ class SimDrive:
         self.estop_error = self.watchdog_error = False
         self.fault = None
         self.trip_ms = None
-        self.boots += 1
-        self.wd_at_boot = self.wd_time_ms
         self.wd_writes = self.limit_writes = 0
 
     # ------------------------------------------------------------------------------------------------ the watchdog
@@ -215,6 +245,23 @@ class SimDrive:
         if cmd == OUT_IN_ENCODER:
             return self._reply(cmd, _s(round(self.position), 4) + _s(round(self.speed), 4))
         return self._reply(OUT_IN_KT, struct.pack(">f", self.kt))
+
+    def setting(self, name):
+        """A setting in force: what RTI sent, else what the drive keeps itself; None = neither."""
+        return self.settings.get(name, self.flash.get(name))
+
+    def _parameter_reply(self, number):
+        """The answer to a parameter read, or None: not modelled, or nothing known to answer with."""
+        if number in ATTRIBUTES:
+            name, fmt = ATTRIBUTES[number]
+            value = getattr(self, name)
+        else:
+            name, fmt = PARAMETERS.get(number, (None, ""))
+            value = None if name is None else self.setting(name)
+        if value is None:
+            self.unanswered.add(number)
+            return None
+        return self._reply(OUT_PARAMETER, bytes([number]) + struct.pack(fmt, int(value) if fmt == ">i" else value))
 
     def _hall_reply(self):
         return self._reply(OUT_HALL, _s(round(self.position), 3)
@@ -298,6 +345,10 @@ class SimDrive:
         elif cmd == IN_PARAMETER and len(data) == 5 and data[0] in PARAMETERS:
             name, fmt = PARAMETERS[data[0]]
             self.settings[name] = struct.unpack(fmt, data[1:5])[0]
+        elif cmd == IN_GET_PARAMETER and len(data) == 1:
+            answer = self._parameter_reply(data[0])
+            if answer is not None:
+                out.append(answer)
         elif cmd == IN_SETTINGS and len(data) == 2 and data[0] & SETTINGS_BIT_BRAKE:
             self.settings["brake"] = data[1] & SETTINGS_BIT_BRAKE
         if resets:

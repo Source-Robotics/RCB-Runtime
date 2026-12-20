@@ -20,6 +20,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
   be homed, as the real one. `--pose` picks the pose it powers up in. Without the option the joints are ideal, as
   before. Nothing changes on the robot.
 - For simulators: `tools/sim_run.py --realtime` gives RTI and the simulated drives real-time priority.
+- For simulators: the simulated drives answer when the runtime reads their settings back, so its two checks of them (at
+  its start, after a reconnect) run there as well. They report firmware 112 (103 before). A setting the simulation does
+  not have is not answered, and its log names it.
 - `api_tests/66_tracking.py` records programs in PD control: the set `pd`.
 
 ### Changed
@@ -53,6 +56,11 @@ What changed in each version of the RCB runtime. The newest version is at the to
   ends there and leaves everything as it is. It also notices a joint that turns back after its stop, or does not stay put.
 - `api_tests/66_tracking.py` could leave joints on other gains when it was interrupted, or a write was refused, while it
   changed them. Every joint it touched now gets the robot XML's gains back, and one that does not confirm it is named.
+- For simulators: a drive whose power is lost (`drive_reboot`) stops driving at once. Before, it went on with its last command
+  until it was back.
+- For simulators: the fault scenarios `runaway`, `homing_false_stall` and `executor_lost` expected what the runtime did before
+  5.0.0, and a scenario that crashed made every one after it fail. `--faults all` runs with `--physics mujoco` too,
+  without the seven that only make sense with ideal joints.
 - For simulators: the simulated drives no longer trip their CAN watchdog when the computer pauses all of them for a moment.
 - For simulators: a joint loaded by `tools/mujoco_arm.py` sticks under a push smaller than its friction. With MuJoCo's
   own settings it crept instead, and J4 and J5 ran past their targets after a stop. `check` now pushes every joint to

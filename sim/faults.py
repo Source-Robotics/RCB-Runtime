@@ -23,7 +23,11 @@ from utility import sim_mode
 ACTIVITY = os.path.join("temp_data", "sim", "logs", "activity_rti.log")
 ORDER = ("node_lost", "drive_fault", "drive_flags", "reply_loss", "drive_reboot", "hand_push", "push_through",
          "runaway", "tracking_lag", "hold_buzz", "joint_swing", "homing_false_stall", "executor_lost", "estop",
-         "motors_off_with_error", "gripper_hold", "stop_after_executor_restart", "gripper_swap", "rti_lost")
+         "gripper_hold", "stop_after_executor_restart", "motors_off_with_error", "gripper_swap", "rti_lost")
+# motors_off_with_error after everything that moves: an arm with weight (--physics mujoco) sinks into itself there, and the
+# planner refuses to move out of that; gripper_swap homes it again.
+# The disturbances (a hand, a runaway, a lag, a buzz, an obstacle) are the ideal joints': not with --physics mujoco
+IDEAL_ONLY = ("hand_push", "push_through", "runaway", "tracking_lag", "hold_buzz", "joint_swing", "homing_false_stall")
 ARMS = os.path.join("temp_data", "sim", "data", "homing_arms.json")    # the simulated arm table (project_paths)
 # gpio_states (uint8[16], data/shared_data.py) read as a FILE, with the name prefix shared_data applies — never
 # attached (importing data.shared_data attaches every segment). In simulation the inputs live here.
@@ -54,16 +58,42 @@ class Context:
         self.kill = kill                    # kill(name, sig)
         self.restart = restart              # restart(name)
         self.wait_executor = wait_executor  # wait_executor(timeout) -> bool
-        self.homed = False
+        self.clients = []
 
     def robot(self):
         from robotclient.client import RobotClient
         r = RobotClient(sync=False)
         r.connect("127.0.0.1", 29000)
+        self.clients.append(r)
         return r
 
+    def close(self):
+        """After every scenario (2026-12-20): one that crashed kept control, and every one after it was refused. Returns
+        what went wrong, in words."""
+        said = []
+        for r in self.clients:
+            try:
+                r.disconnect()                          # nothing when the scenario did it
+            except Exception as e:                      # noqa: BLE001 — the next scenario connects anew
+                said.append(f"a client did not disconnect: {e!r}")
+        self.clients = []
+        return said
+
+    def home(self, robot):
+        """Home the arm. One with weight (--physics mujoco) is put into its park pose first, as a person does with the
+        real one: the motors off or braked it sinks, and from there the homing current does not lift J2."""
+        if "true_deg" in self.sim(cmd="state"):
+            robot.enter_idle_mode(wait=True)
+            self.sim(cmd="place", pose="park")
+            time.sleep(0.3)
+        robot.home(wait=True)                           # waits WAIT_HOMED_TIMEOUT (robotclient)
+
     def sim(self, **msg):
-        return request(msg)
+        """One request to the simulated drives; refused = raised (a fault that was never injected must not pass)."""
+        reply = request(msg)
+        if not reply.get("ok"):
+            raise RuntimeError(f"the simulated drives refused {msg}: {reply.get('error')}")
+        return reply
 
     def gpio(self, index, value):
         """Set a SIMULATED input (one byte of the GPIO segment). Refused unless every running RTI is a simulated one:
@@ -121,8 +151,7 @@ class Context:
         robot.enable(wait=True)
         st = robot.status()
         if home and st.get("homed") is not True:
-            robot.home(wait=True)          # waits WAIT_HOMED_TIMEOUT (robotclient)
-            self.homed = True
+            self.home(robot)
         return robot.status()
 
 
@@ -265,7 +294,8 @@ def drive_reboot(ctx, notes):
 
 
 def executor_lost(ctx, notes):
-    """The executor killed in the middle of an EXEC move: RTI trips EXEC_LINK_LOST (disables and holds), the arm stops;
+    """The executor killed in the middle of an EXEC move: RTI trips EXEC_LINK_LOST, brakes along the path it has (a
+    brake-first error, utility/error_checks.py; 2026-12-20: this expected a stop on the spot) and holds there, disabled;
     the executor restarted, the robot recovers."""
     r = ctx.robot()
     ctx.ready(r, home=True)
@@ -281,11 +311,14 @@ def executor_lost(ctx, notes):
     mark = ctx.activity_mark()
     ctx.kill("executor", signal.SIGKILL)
     got = _wait(lambda: ctx.has(mark, "EXEC_LINK_LOST"), 3.0)
+    p_trip = ctx.nodes()[0]["position"]
+    time.sleep(0.6)
     p1 = ctx.nodes()[0]["position"]
     time.sleep(0.5)
     p2 = ctx.nodes()[0]["position"]
-    notes.append(f"J1 moving before the kill: {moving}; EXEC_LINK_LOST {'latched' if got else 'NOT latched'}; "
-                 f"J1 after: {abs(p2 - p1):.1f} ticks in 0.5 s")
+    braked = abs(p1 - p_trip) / _ticks_per_rad(0) * 180.0 / math.pi
+    notes.append(f"J1 moving before the kill: {moving}; EXEC_LINK_LOST {'latched' if got else 'NOT latched'}; braked in "
+                 f"{braked:.2f} deg, then {abs(p2 - p1):.1f} ticks in 0.5 s")
     ctx.restart("executor")
     up = ctx.wait_executor(60.0)
     ok_rec = False
@@ -297,7 +330,7 @@ def executor_lost(ctx, notes):
         r2.disconnect()
     else:
         notes.append("the executor did not come back")
-    return moving and bool(got) and abs(p2 - p1) < 5.0 and ok_rec
+    return moving and bool(got) and braked < 3.0 and abs(p2 - p1) < 5.0 and ok_rec
 
 
 def estop(ctx, notes):
@@ -452,8 +485,9 @@ def push_through(ctx, notes):
 
 
 def runaway(ctx, notes):
-    """J6 runs away for 0.15 s at 1.6x its speed ceiling while EXEC holds it (a drive moving on its own):
-    J6:OVERSPEED_WARNING (the shipped mode is warn — no stop), and the hold brings it back."""
+    """J6 runs away for 0.15 s at 1.6x its speed ceiling while EXEC holds it (a drive moving on its own): J6:OVERSPEED
+    stops the robot (the reaction where the robot drives the arm since 2026-12-01; a warning before), J6 stands where the
+    stop left it, still homed; cleared and enabled, the robot works again."""
     r = ctx.robot()
     try:
         ctx.ready(r, home=True)
@@ -462,12 +496,19 @@ def runaway(ctx, notes):
         speed = 1.6 * float(_cfg()["joint_velocity_limit"][5]) * _ticks_per_rad(5)
         mark = ctx.activity_mark()
         ctx.sim(cmd="physics", node=5, kind="runaway", speed=speed, ms=150)
-        got = _wait(lambda: ctx.has(mark, "OVERSPEED_WARNING", 6), 2.0)
-        back = _wait(lambda: abs(float(r.get_joints()[5]) - a0) < 0.5, 5.0)
+        got = _wait(lambda: ctx.has(mark, "OVERSPEED", 6), 2.0)
+        _wait(lambda: r.status().get("err") == 1, 1.5)
+        time.sleep(0.5)
+        a1 = float(r.get_joints()[5])
+        time.sleep(0.5)
+        still = abs(float(r.get_joints()[5]) - a1)
         st = r.status()
-        notes.append(f"J6:OVERSPEED_WARNING {'raised' if got else 'NOT raised'}; back at its hold: {bool(back)}; "
-                     f"err={st.get('err')}")
-        return bool(got) and bool(back) and st.get("err") == 0
+        st2 = ctx.ready(r)
+        notes.append(f"J6:OVERSPEED {'latched' if got else 'NOT latched'}; err={st.get('err')} mode={st.get('mode')} "
+                     f"homed={st.get('homed')}; J6 {a1 - a0:+.1f} deg from its hold, {still:.2f} deg more in 0.5 s; cleared "
+                     f"and enabled: err={st2.get('err')} state={st2.get('state')}")
+        return (bool(got) and st.get("err") == 1 and st.get("mode") == "ACTIVE_ERROR" and st.get("homed") is True
+                and still < 0.1 and st2.get("err") == 0 and st2.get("state") == "ENABLED")
     finally:
         ctx.sim(cmd="physics", node=5, kind="clear")
         r.disconnect()
@@ -571,10 +612,12 @@ def _alias_deg(ctx, j):
 def homing_false_stall(ctx, notes):
     """J2 cannot reach its endstop while homing — an obstacle where it starts (2026-10-14, the user's case: J2 left
     away from its park pose, a load the homing current cannot lift; or something in the way). It stalls there, backs
-    off, stalls there again: the two passes agree, so only the arm check can tell. With a known arm homing must ASK
-    about J2 as soon as it homes (the homing question, since 2026-11-16; it failed before); Stop answers it — the
-    homing ends, not homed; then the obstacle gone + Clear Errors + Enable + Home -> homed. Starts from a fresh homing, so the
-    obstacle sits at the homing sequence's own end pose (deterministic)."""
+    off, stalls there again: the two passes agree, so only the arm check can tell. With a known arm it must be caught as
+    soon as J2 homes, in one of the two ways of robotics/homing_arms.check_so_far — which one depends on who homes first:
+    another joint first (the arm is recognised by it): homing ASKS about J2 and Stop answers it; J2 first (no arm has J2
+    there): J2:HOMING_FAILED (2026-12-20: today's sequence; the scenario knew only the question). The homing ends, not
+    homed; then the obstacle gone + Clear Errors + Enable + Home -> homed. Starts from a fresh homing, so the obstacle
+    sits at the homing sequence's own end pose (deterministic)."""
     r = ctx.robot()
     try:
         ctx.ready(r)
@@ -594,6 +637,7 @@ def homing_false_stall(ctx, notes):
         ctx.ready(r)
         r.enter_idle_mode(wait=True)
         j5_before = float(r.get_joints()[4])               # where this homing begins: J5 goes back here after the Stop
+        mark = ctx.activity_mark()
         ctx.sim(cmd="physics", node=1, kind="block", ms=600000)
         r.home(wait=False)
         if not _wait(lambda: r.status().get("mode") == "HOMING", 3.0):
@@ -602,15 +646,19 @@ def homing_false_stall(ctx, notes):
         # Since 2026-11-16 (the user: "pause and ask") a joint off the recognised arm's spot does not fail the homing:
         # homing holds the arm and ASKS (status homing_question). The false stall is caught when J2 is asked about;
         # Stop is the "no" — the homing ends, the arm not homed (it used to be J2:HOMING_FAILED, an error).
-        asked = _wait(lambda: "J2" in (r.status().get("homing_question") or {}), 90.0)
+        _wait(lambda: "J2" in (r.status().get("homing_question") or {}) or ctx.has(mark, "HOMING_FAILED", 2), 90.0)
         q = r.status().get("homing_question") or {}
-        notes.append(f"homing question: {q}")
-        r.stop(wait=True)
+        failed = ctx.has(mark, "HOMING_FAILED", 2)
+        notes.append(f"J2's false stall: {'homing FAILED at once' if failed else f'homing question: {q}'}")
+        if not failed:
+            r.stop(wait=True)
         _wait(lambda: r.status().get("mode") != "HOMING", 5.0)
+        _wait(lambda: not failed or r.status().get("err") == 1, 2.0)
         st = r.status()
-        notes.append(f"after Stop: mode={st.get('mode')} homed={st.get('homed')} question={st.get('homing_question')} "
+        notes.append(f"after {'it' if failed else 'Stop'}: mode={st.get('mode')} homed={st.get('homed')} "
+                     f"question={st.get('homing_question')} "
                      f"J5 {float(r.get_joints()[4]):.1f} deg")
-        caught = (bool(asked) and abs(float(q.get("J2", 0.0))) > 1.0 and st.get("mode") != "HOMING"
+        caught = ((st.get("err") == 1 if failed else abs(float(q.get("J2", 0.0))) > 1.0) and st.get("mode") != "HOMING"
                   and st.get("homed") is not True and not st.get("homing_question"))
     finally:
         ctx.sim(cmd="physics", node=1, kind="clear")
@@ -817,6 +865,9 @@ def stop_after_executor_restart(ctx, notes):
         after = abs(p1 - p_stop) / full                  # after the stop was asked
         notes.append(f"J1 at the stop {abs(p_stop - p_start) / full:.0%} of the move, {after:.0%} more after it, "
                      f"{travelled:.0%} in all; still {abs(p2 - p1):.1f} ticks in 0.5 s; stop() took {took:.2f} s")
+        if abs(p_stop - p_start) < 0.15 * full:          # (2026-12-20: a refused move passed here)
+            notes.append("J1 was not moving when stop() came: nothing was tested")
+            return False
         return after < 0.35 and travelled < 0.9 and abs(p2 - p1) < 5.0
     finally:
         try:                                             # back to IDLE: the next scenario (rti_lost) homes at once
@@ -848,7 +899,7 @@ def gripper_swap(ctx, notes):
         unhomed = st.get("homed") is not True
         notes.append(f"after the swap: homed={st.get('homed')}")
         r.enable(wait=True)
-        r.home(wait=True)
+        ctx.home(r)
         st = dict(r.get_status(), err=r.status().get("err"))
         asked = ctx.has(mark, "HOMING_QUESTION")
         log = open(os.path.join(ctx.root, "temp_data", "sim", "logs", "RTI.log")).read()[-200000:]

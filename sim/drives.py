@@ -10,7 +10,10 @@ at ~1 kHz. Normally started by tools/sim_run.py; by hand:
 
 Runs at normal priority on the general cores; SIGTERM / Ctrl-C stops it. S4 (2026-10-13): a control channel on
 udp 127.0.0.1:SIMULATOR_PORT (config/networking.py) — JSON requests: {"cmd": "state"}, {"cmd": "silence" | "reboot",
-"node": n, "ms": t}, {"cmd": "fault", "node": n, "kind": FAULTS | "clear"}, {"cmd": "drop", "node": n, "every": k,
+"node": n, "ms": t} (silence: a cut CAN cable, the drive runs on until its own watchdog stops it; reboot: its power is
+gone for that time, it drives nothing from the first moment and comes back without RTI's settings), {"cmd": "place",
+"pose": name} (--physics mujoco: somebody puts the arm into a named pose of the robot XML),
+{"cmd": "fault", "node": n, "kind": FAULTS | "clear"}, {"cmd": "drop", "node": n, "every": k,
 "ms": t}; request() sends one (sim/faults.py). S6: {"cmd": "physics", "node": n, "kind": "push" | "runaway" (speed,
 ticks/s) | "lag" (tau, s) | "buzz" (ma, hz) | "block" (dir: +1 / -1, default the endstop's side) | "clear", "ms": t}
 — the disturbances of sim/drive_sim.py.
@@ -36,6 +39,7 @@ from utility import sim_mode                                              # noqa
 STEP_S = 0.001
 REPORT_S = 10.0
 HELD_UP_S = 0.020
+NOTE_S = 2.0
 
 
 REACH_S = 3.0          # an endstop / the magnet sits this long (at the homing speed) from the start, on the homing side
@@ -94,9 +98,15 @@ def load_configs():
                                            active_gripper=sysc["active_gripper"])
 
 
+# What a joint's drive keeps in its own flash and RTI only checks (utility/drive_checks.KEPT): the XML's key -> SimDrive's
+KEPT = {"motor_drive_anti_windup": "anti_windup", "motor_drive_load_d_current": "load_d_current",
+        "motor_drive_encoder_table": "encoder_table", "motor_drive_pd_speed_limit": "pd_speed_limit"}
+
+
 def build_drives(configs=None):
     """{node: SimDrive} for the active robot's joints (+ its CAN gripper): Kt from the robot / gripper XMLs, the
-    endstops and J6's magnet placed from the homing fields (the same defaults as robotics/homing/config.py)."""
+    endstops and J6's magnet placed from the homing fields (the same defaults as robotics/homing/config.py), their flash
+    as the robot XML expects it of each drive."""
     sysc, cfg = configs or load_configs()
     n = int(sysc["joint_num"])
     drives = {}
@@ -106,6 +116,8 @@ def build_drives(configs=None):
         stop, s, hall = homing_layout(cfg["homing_speed"][i], cfg["homing_direction"][i], cfg["homing_timeout_s"][i],
                                       int(_num(cfg["has_hall_sensor"][i], 0)) == 1, travel_deg * ticks_per_deg)
         drives[i] = SimDrive(i, kt=float(cfg["motor_kt"][i]), stop=stop, stop_dir=s, hall=hall)
+        drives[i].flash.update({name: int(cfg[key][i]) for key, name in KEPT.items()
+                                if cfg.get(key) is not None and not math.isnan(_num(cfg[key][i], float("nan")))})
     raw = cfg.get("gripper_CAN_gripper")
     if raw is not None and not (isinstance(raw, float) and math.isnan(raw)) and int(raw):
         stop, s, hall = homing_layout(cfg.get("gripper_homing_speed"), cfg.get("gripper_homing_direction"),
@@ -116,8 +128,8 @@ def build_drives(configs=None):
 
 class Faults:
     """The injected faults of one node (S4, the control channel): silent (neither receives nor answers: a cable pulled,
-    a drive without power) until silent_until_ms, then rebooted if reboot; every drop_every-th reply dropped until
-    drop_until_ms."""
+    a drive without power) until silent_until_ms, then started up again if reboot; every drop_every-th reply dropped
+    until drop_until_ms."""
     def __init__(self):
         self.silent_until_ms = -1
         self.reboot = False
@@ -139,12 +151,25 @@ class Faults:
         return False
 
 
+def start_up(drives, faults, ms, physics=None):
+    """The drives whose power is back by `ms` start up. Called before a frame is handled: the first one a drive takes finds
+    it started, never the drive as it was before the power went. Returns their nodes."""
+    back = [n for n, f in faults.items() if f.reboot and not f.silent(ms)]
+    for n in back:
+        drives[n].reboot()
+        if physics is not None and n < len(physics.drives):
+            physics.reboot(n)
+        faults[n].reboot = False
+    return back
+
+
 def drive_state(d, f, ms):
     return {"position": round(d.position, 1), "speed": round(d.speed, 1), "current": round(d.current, 1),
             "mode": d.mode, "error": bool(d.error), "watchdog_error": bool(d.watchdog_error), "fault": d.fault,
             "estop_error": bool(d.estop_error), "wd_time_ms": d.wd_time_ms, "last_cmd_ms": d.last_cmd_ms,
             "trip_ms": d.trip_ms, "current_limit": d.current_limit, "velocity_limit": d.velocity_limit,
-            "silent": f.silent(ms), "dropped": f.dropped, "frames": d.frames, "gripper": d.gripper, "stop": d.stop,
+            "silent": f.silent(ms), "powered": d.powered, "dropped": f.dropped, "frames": d.frames, "gripper": d.gripper,
+            "stop": d.stop,
             "g_target": d.g_target, "g_position": d.g_position, "g_activated": d.g_activated, "g_action": d.g_action,
             "g_calibrated": d.g_calibrated,
             "boots": d.boots, "wd_at_boot": d.wd_at_boot, "wd_writes": d.wd_writes, "limit_writes": d.limit_writes,
@@ -162,9 +187,11 @@ def build_physics(drives, configs, pose, scene=None):
     poses = named_poses_rad(cfg)
     if pose not in poses:
         raise ValueError(f"the robot XML has no pose {pose!r} (it has {', '.join(sorted(poses)) or 'none'})")
-    return arm_physics(drives, cfg, str(sysc["active_gripper"]),
-                       os.path.join(ROBOTS_DIR, f"{cfg['robot_name']}_actuators.json"),
-                       str(PAR6_DESCRIPTION_DIR.parent.parent), poses[pose], scene)
+    physics = arm_physics(drives, cfg, str(sysc["active_gripper"]),
+                          os.path.join(ROBOTS_DIR, f"{cfg['robot_name']}_actuators.json"),
+                          PAR6_DESCRIPTION_DIR and str(PAR6_DESCRIPTION_DIR.parent.parent), poses[pose], scene)
+    physics.poses = poses
+    return physics
 
 
 def control(drives, faults, msg, ms, physics=None):
@@ -176,6 +203,17 @@ def control(drives, faults, msg, ms, physics=None):
         if physics is not None:                   # where the arm really is: what the runtime can only know by homing
             reply["true_deg"] = [round(math.degrees(q), 4) for q in physics.plant.position()]
         return reply
+    if cmd == "place":                             # somebody puts the arm into a named pose
+        pose = msg.get("pose")
+        if physics is None:
+            return {"ok": False, "error": "only an arm with weight is put somewhere (--physics mujoco)"}
+        if pose not in physics.poses:
+            return {"ok": False, "error": f"no pose {pose!r} (the robot XML has {', '.join(sorted(physics.poses))})"}
+        try:
+            physics.place(physics.poses[pose])
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        return {"ok": True, "now_ms": ms}
     try:
         node = int(msg["node"])
     except (KeyError, TypeError, ValueError):
@@ -185,7 +223,11 @@ def control(drives, faults, msg, ms, physics=None):
     d, f = drives[node], faults[node]
     if cmd in ("silence", "reboot"):
         f.silent_until_ms = ms + int(msg.get("ms", 500))
-        f.reboot = cmd == "reboot"
+        if cmd == "reboot":
+            f.reboot = True
+            d.power_off()
+            if physics is not None and node < len(physics.drives):
+                physics.reboot(node)
     elif cmd == "fault":
         kind = msg.get("kind")
         if kind in (None, "clear", ""):
@@ -253,7 +295,8 @@ def main(argv=None):
           f"{' (gripper ' + str(max(drives)) + ')' if any(d.gripper for d in drives.values()) else ''}; control "
           f"channel udp 127.0.0.1:{SIMULATOR_PORT}; joints: {args.physics}", flush=True)
     clock = SimClock()
-    last_step = last_report = now = 0.0
+    last_step = last_report = last_note = now = 0.0
+    named: set = set()
     frames = replies = 0
     try:
         while not stop:
@@ -262,6 +305,8 @@ def main(argv=None):
             ms = int(now * 1000)
             if physics is not None:
                 physics.advance(now, ms)                 # first: a frame is answered with where the joint is now
+            for n in start_up(drives, faults, ms, physics):
+                print(f"[sim] {ms} ms node {n} rebooted (its config lost)", flush=True)
             if msg is not None and not msg.is_error_frame and not msg.is_extended_id:
                 node, cmd, _err = split_id(msg.arbitration_id)
                 d = drives.get(node)
@@ -287,13 +332,6 @@ def main(argv=None):
                 if reply.get("ok") and json.loads(req).get("cmd") != "state":
                     print(f"[sim] {ms} ms control: {req.decode(errors='replace')}", flush=True)
                 ctl.sendto(json.dumps(reply).encode(), addr)
-            for n, f in faults.items():
-                if f.reboot and not f.silent(ms):
-                    drives[n].reboot()
-                    if n in moved:
-                        physics.reboot(n)
-                    f.reboot = False
-                    print(f"[sim] {ms} ms node {n} rebooted (its config lost)", flush=True)
             if now - last_step >= STEP_S:
                 for n, d in drives.items():
                     if n not in moved:
@@ -304,6 +342,16 @@ def main(argv=None):
                 print(f"[sim] {frames} frames in, {replies} replies out; drives in error: {errs or 'none'}; this process "
                       f"was held up {clock.holds} x, {clock.lost * 1000:.0f} ms left out", flush=True)
                 last_report = now
+            if now - last_note >= NOTE_S:
+                asked = sorted(set().union(*(d.unanswered for d in drives.values())) - named)
+                if asked:
+                    print(f"[sim] parameter(s) {', '.join(map(str, asked))} asked for: not modelled, not answered", flush=True)
+                    named.update(asked)
+                for said in physics.notes if physics is not None else ():
+                    print(f"[sim] {said}", flush=True)
+                if physics is not None:
+                    physics.notes.clear()
+                last_note = now
     finally:
         bus.shutdown()
         ctl.close()

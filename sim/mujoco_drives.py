@@ -32,9 +32,8 @@ import numpy as np
 from sim import actuator_model as am
 from sim import drive_sim as ds
 
-SCENES = {"MSG_": "scene_msg.xml", "SSG48": "scene_ssg48.xml", "Flange": "scene_flange.xml"}   # the gripper's name starts so
-# What a drive runs on after power-up where its flash holds no value of ours (firmware 112)
-POWER_UP = {"speed_estimate_kind": 2, "speed_estimate_hz": 60, "setpoint_run_on_ms": 0, "brake": 1}
+SCENES = {"MSG_": "scene_msg.xml", "SSG48": "scene_ssg48.xml", "Flange": "scene_flange.xml",    # the gripper's name starts so
+          "MHZ2": "scene_pneumatic.xml"}
 SUPPLY_V = 23.5                  # SimDrive's supply: the voltage limit's ceiling, and what a limit of 0 means
 ENDSTOP_SOLREF, ENDSTOP_SOLIMP = (0.002, 1.0), (0.99, 0.999, 0.001, 0.5, 2.0)    # a hard stop: MuJoCo's joint limit, 2 ms
 COMMANDS = (ds.IN_DATA_PACK_1, ds.IN_DATA_PACK_PD, ds.IN_HALL)
@@ -46,7 +45,7 @@ class JointPhysics:
     per joint, the motor's direction against the joint's; start: the joint values at power-up, rad; zero: each motor's
     count at joint value 0 (power_up_zero)."""
 
-    def __init__(self, drives: Sequence[ds.SimDrive], table: dict, plant, signs, start, zero, anti_windup=None):
+    def __init__(self, drives: Sequence[ds.SimDrive], table: dict, plant, signs, start, zero):
         n = int(table["joint_count"])
         if len(drives) != n:
             raise ValueError(f"JointPhysics: {len(drives)} drives for {n} joints")
@@ -54,17 +53,21 @@ class JointPhysics:
         self.loops = am.DriveLoops(table)
         if self.loops.voltage_limit is None:
             raise ValueError("JointPhysics: the actuator file has no motor circuit values (a drive that is off brakes)")
-        self.dt = 1.0 / float(table["loop_hz"])
-        self.loops.anti_windup[:] = False if anti_windup is None else np.asarray(anti_windup) > 0
+        self.range = (-np.inf, np.inf)                        # what the joints can reach, rad (arm_physics: the endstops)
+        self.notes: list = []                                 # for the simulator's log (sim/drives.py prints and empties it)
+        self.poses: dict = {}                                 # the named poses place() is asked for (sim/drives.py)
+        self.loop_hz = float(table["loop_hz"])
+        self.dt = 1.0 / self.loop_hz
         self.sign = np.asarray(signs, dtype=np.float64)
         self.ticks_per_rad = self.loops.ticks_per_rad
         self.nm_per_ma = np.asarray(table["joints"]["nm_per_ma"], dtype=np.float64)
         both = self.ticks_per_rad * self.nm_per_ma
-        # the drives' flash: the actuator file's gains and limits in the drive's own units
-        self.flash = [dict(POWER_UP, KPP=self.loops.position_gain[i], KPV=self.loops.speed_gain[i] / both[i],
-                           KIV=self.loops.speed_integral[i] * self.dt / both[i],
-                           KP=self.loops.pd_stiffness[i] / both[i], KD=self.loops.pd_damping[i] / both[i],
-                           voltage_limit_mv=self.loops.voltage_limit[i] * 1000.0) for i in range(n)]
+        # into the drives' flash: the actuator file's gains and limits in the drive's own units
+        for i, d in enumerate(self.drives):
+            d.flash.update(KPP=float(self.loops.position_gain[i]), KPV=float(self.loops.speed_gain[i] / both[i]),
+                           KIV=float(self.loops.speed_integral[i] * self.dt / both[i]),
+                           KP=float(self.loops.pd_stiffness[i] / both[i]), KD=float(self.loops.pd_damping[i] / both[i]),
+                           voltage_limit_mv=float(self.loops.voltage_limit[i] * 1000.0))
         self.flash_torque, self.flash_speed = self.loops.torque_limit.copy(), self.loops.speed_limit.copy()
         start = np.asarray(start, dtype=np.float64)
         self.zero = np.array(zero, dtype=np.float64)
@@ -102,16 +105,26 @@ class JointPhysics:
             self._apply_settings(i)
 
     def reboot(self, i: int) -> None:
-        """Joint i's drive lost power and is back (SimDrive.reboot): its flash, no command."""
+        """Joint i's drive lost its power, or has it back (SimDrive.power_off, reboot): its flash, no command."""
         self._apply_settings(i)
         self._idle(i)
 
+    def place(self, q) -> None:
+        """A hand puts the arm there, at rest. Not while a drive holds a position: it would pull the joint back."""
+        holding = [f"J{i + 1}" for i, mode in enumerate(self.controller) if mode in (ds.POSITION, ds.PD, ds.HALL)]
+        if holding:
+            raise ValueError(f"{', '.join(holding)} hold a position: the arm cannot be put anywhere")
+        q = np.clip(q, *self.range)
+        self.plant.set_state(q, np.zeros(q.size))
+        self.loops.reset(q)
+        self._report()
+
     def _idle(self, i: int) -> None:
         self.drives[i].mode = self.controller[i] = ds.IDLE
-        self.mode[i] = am.BRAKE if self._setting(i, "brake") else am.COAST
+        self.mode[i] = am.BRAKE if self.drives[i].powered and self._setting(i, "brake") else am.COAST
 
     def _setting(self, i: int, name: str) -> float:
-        return float(self.drives[i].settings.get(name, self.flash[i][name]))
+        return float(self.drives[i].setting(name))
 
     def _apply_settings(self, i: int) -> None:
         lp, d = self.loops, self.drives[i]
@@ -128,10 +141,11 @@ class JointPhysics:
         lp.voltage_limit[i] = min(volts, SUPPLY_V) if volts > 0.0 else SUPPLY_V
         kind = int(self._setting(i, "speed_estimate_kind"))
         if kind not in am.KIND_ESTIMATORS:
-            print(f"[sim] J{i + 1}: speed estimate kind {kind} is not modelled, the direct one runs", flush=True)
+            self.notes.append(f"J{i + 1}: speed estimate kind {kind} is not modelled, the direct one runs")
         lp.direct[i] = am.KIND_ESTIMATORS.get(kind, am.ESTIMATOR_DIRECT) == am.ESTIMATOR_DIRECT
         lp.estimate_w[i] = 2.0 * math.pi * self._setting(i, "speed_estimate_hz")
-        lp.run_on_s[i] = math.floor(self._setting(i, "setpoint_run_on_ms") / 1000.0 / self.dt) * self.dt
+        lp.run_on_s[i] = math.floor(self._setting(i, "setpoint_run_on_ms") * self.loop_hz / 1000.0) * self.dt   # whole loops
+        lp.anti_windup[i] = self._setting(i, "anti_windup") > 0
         if self.controller[i] == ds.IDLE:
             self._idle(i)                                     # brake or coast may have changed
 
@@ -192,7 +206,9 @@ def set_endstops(arm: dict, low, high) -> None:
 
 def endstops(cfg: dict, n: int):
     """(low, high) per joint, the ROBOT's joint values: on the homing side the endstop homing finds (<home_offset>), on
-    the other the mechanical limit. A joint with a Hall sensor has no endstop: its mechanical limits both sides."""
+    the other the XML's hard limit. A joint with a Hall sensor has no endstop: its hard limits both sides.
+    NOT every one of them is a stop on the arm: J3's + side and both of J6's are only where the usable range ends (J6: the
+    cable wind-up), so the real joint turns on past them where this one stands still. The runtime stops before either."""
     low = np.array(cfg["joint_limit_negative"][:n], dtype=np.float64)
     high = np.array(cfg["joint_limit_positive"][:n], dtype=np.float64)
     for i in range(n):
@@ -219,19 +235,23 @@ def power_up_zero(home, home_count, start, signs, ticks_per_rad, turn) -> np.nda
     return (home_count + start_ticks - home_ticks) % turn - start_ticks
 
 
-def arm_physics(drives: dict, cfg: dict, gripper: str, actuator_file: str, package: str, start, scene=None) -> JointPhysics:
+def arm_physics(drives: dict, cfg: dict, gripper: str, actuator_file: str, package: str | None, start,
+                scene=None) -> JointPhysics:
     """The physics for the active robot's drives ({node: SimDrive}): the description package's scene for its gripper (or
-    `scene`), the actuator file, the XML's endstops and J6's magnet, the arm at rest at `start` (rad)."""
+    `scene`; package: its folder, None = not installed), the actuator file, the XML's endstops and J6's magnet, the arm
+    at rest at `start` (rad)."""
     from tools import mujoco_arm as ma
 
     if scene is None:
         name = next((f for start_of, f in SCENES.items() if gripper.startswith(start_of)), None)
         if name is None:
             raise ValueError(f"no MuJoCo scene known for the gripper {gripper} — give one with --scene")
+        if package is None:
+            raise ValueError("the robot models are not installed — python -m pip install -r requirements.txt, or give a "
+                             "scene with --scene")
         scene = os.path.join(package, "mujoco", "par6", name)
     if not os.path.exists(scene):
-        raise ValueError(f"{scene} does not exist — the description package belongs next to the runtime's folder, or give "
-                         "a scene with --scene")
+        raise ValueError(f"{scene} does not exist — give a scene with --scene")
     arm = ma.load_arm(scene, actuator_file)
     plant = ma.MujocoPlant(arm)
     n = int(arm["table"]["joint_count"])
@@ -244,7 +264,8 @@ def arm_physics(drives: dict, cfg: dict, gripper: str, actuator_file: str, packa
     home_count = [d.stop if d.hall is None else d.hall - s * ds.HALL_HALF_WIDTH for d, s in zip(joints, side)]
     ticks_per_rad = np.asarray(arm["table"]["joints"]["ticks_per_rad"])
     zero = power_up_zero(home, home_count, start, signs, ticks_per_rad, np.exp2(np.asarray(cfg["motor_encoder"][:n], float)))
-    physics = JointPhysics(joints, arm["table"], plant, signs, start, zero, cfg.get("motor_drive_anti_windup"))
+    physics = JointPhysics(joints, arm["table"], plant, signs, start, zero)
+    physics.range = (low, high)
     for i, d in enumerate(joints):
         d.stop = None                                         # the physics has the endstops
         if d.hall is not None:                                # the pin drops as homing arrives at <home_offset>
