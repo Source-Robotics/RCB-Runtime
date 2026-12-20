@@ -50,7 +50,7 @@ What changed in each version of the RCB runtime. The newest version is at the to
   Nothing changes on the robot.
 - PAR6's J3 has its real motor's rotor inertia, the same as J1 and J2 (`robots/PAR6.py`: 1.02e-5 kg·m² instead of 5.7e-6).
   J3's inertia feedforward rises by about 3 %, at most 0.012 Nm, and the external torque estimate uses the same value. The
-  actuator file has it too.
+  actuator file has it too. The freedrive walls follow a joint's inertia: J3's are about 5 % stiffer, J2's about 4 %, at most 12 %.
 
 ### Fixed
 
