@@ -168,7 +168,7 @@ class HomingController:
         self._approach_travel: dict = {}
         self._approach_arrival: dict = {}                 # where each approach stopped, motor ticks (the arm history)
         self._approach: dict = {}                         # the running approaches' state {j: dict}
-        self._homing_stats: dict = {}                     # {j: (two-pass diff, release relaxation, travel)} history
+        self._homing_stats: dict = {}                     # {j: (two-pass diff, release relaxation, travel, backed off)} history
         # 2026-10-14 (user: a failed homing is a latched ERROR naming its reason): every failure as (error key, reason),
         # taken by RTI (take_failures) and latched by the error pass until Clear Errors. Before, the only trace was
         # homing_status = 3, which the dispatch reset to 0 in the same tick — the error list never showed it.
@@ -756,7 +756,7 @@ class HomingController:
                 travel = state.travel_ticks
                 if j in self._approach_travel:          # the <approach> brought it most of the way (2026-10-14)
                     travel = self._approach_travel[j] + (travel or 0)
-                self._homing_stats[j] = (state.two_pass_diff, state.release_relaxed, travel)
+                self._homing_stats[j] = (state.two_pass_diff, state.release_relaxed, travel, state.backed_off_ticks)
                 # For gripper: compute and store ticks_per_meter conversion factor
                 if j >= self._arm_count and hasattr(self, '_gripper_stroke_mm'):
                     stroke_m = self._gripper_stroke_mm / 1000.0
@@ -859,7 +859,7 @@ class HomingController:
         verdict = self.arm_check.judge_and_learn(latches, {
             "duration_s": round(self._seq_ticks * self.dt, 2),
             "two_pass": {j: v[0] for j, v in arm_stats.items()}, "relaxed": {j: v[1] for j, v in arm_stats.items()},
-            "travel": {j: v[2] for j, v in arm_stats.items()},
+            "travel": {j: v[2] for j, v in arm_stats.items()}, "backed_off": {j: v[3] for j, v in arm_stats.items()},
             "approach": {j: a - latches[j] for j, a in self._approach_arrival.items() if j in latches}})
         if verdict["kind"] == "fault":
             logger.error(verdict["text"])
