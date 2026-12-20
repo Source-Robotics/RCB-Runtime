@@ -8,6 +8,10 @@ per joint and speed. Three kinds of set:
   feedforward    "off" / "inertia" / "coriolis" / "inertia+coriolis" — the XML gains, the two switches as named (F1);
                  "friction" / "inertia+coriolis+friction" — with the friction feedforward (utility/friction_model.py,
                  2026-10-17; every other set runs with it OFF, as shipped)
+  control        "pd" — programs in PD control (set_exec_control_mode, 2026-12-20) at the XML's stiffness and damping, all
+                 feedforward on (in PD the friction feedforward always is). PD is soft: a joint rests up to ~1.5 deg off
+                 its target, J5 of an arm with more friction ~5 deg. The recording is what sim/replay.py compares the
+                 drive model's PD law with.
   profile        "trapezoid" (the EXEC default until 2026-10-11) / "ruckig" (jerk-limited, the full
                  <exec_limits><jerk> budget) / "s_curve" / "quintic" / "toppra" — the shipped setup (XML gains,
                  inertia + Coriolis feedforward ON), each move planned with that profile (F4, 2026-10-10: J1 rings
@@ -47,7 +51,9 @@ J3 +/-15, J4 +/-30, J5 +/-30, J6 +/-45 deg, kept 10 deg inside the soft limits):
 10 / 30 / 60 / 100 % of its EXEC limits; then all joints together at half those amplitudes at 30 and 60 %. The planner
 refuses anything outside the joint limits, zones or the self-collision margin, and a refused or failed move ends the
 session. Gains are switched with set_pid_gains (KPP, KPV, KIV, KIIQ, KPIQ — the current and velocity LIMITS stay
-the XML's), and the XML gains are ALWAYS put back at the end, whatever happens. Ctrl+C stops the robot.
+the XML's). Every joint whose gains were touched gets the XML's back at the end, whatever happens — also when a write was
+refused half way through a set, each joint on its own, up to three times; a joint the robot did not confirm is named
+(2026-12-20). Ctrl+C or a failure stops the robot first; the moves recorded until then are saved.
 ~3 minutes per gain set. The robot must be ENABLED and homed; the script enters EXEC (no motion) and takes control.
 
     python3 api_tests/66_tracking.py --selftest                 # the analysis on synthetic data with known answers
@@ -58,6 +64,7 @@ the XML's), and the XML gains are ALWAYS put back at the end, whatever happens. 
     python3 api_tests/66_tracking.py --go --sets inertia+coriolis,inertia+coriolis+friction,inertia+coriolis  # friction
     python3 api_tests/66_tracking.py --go --sets trapezoid,ruckig,trapezoid           # the profile A/B
     python3 api_tests/66_tracking.py --go --sets ruckig,ruckig_rf,ruckig         # option B A/B (read first, send early)
+    python3 api_tests/66_tracking.py --go --sets inertia+coriolis,pd --speeds 10,30,60    # PID, then PD
     python3 api_tests/66_tracking.py --compare temp_data/tracking/A.json temp_data/tracking/B.json
     python3 api_tests/66_tracking.py --reanalyse temp_data/tracking/A.json   # recompute a saved run (no robot)
 
@@ -79,8 +86,8 @@ import numpy as np
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
-from _tracking_common import (Capture, to_arrays, best_delay, robot_enabled, TELEMETRY_PORT,  # noqa: E402,F401
-                              NEED, OPTIONAL, DELAY_MAX_S, DELAY_STEP_S, DELAY_COARSE_S)
+from _tracking_common import (Capture, to_arrays, best_delay, fill_lost_ticks, load_arrays, robot_enabled,  # noqa: E402,F401
+                              write_packets, TELEMETRY_PORT, NEED, OPTIONAL, DELAY_MAX_S, DELAY_STEP_S, DELAY_COARSE_S)
 
 RECIPE = "tracking"
 GAIN_KEYS = ("KPP", "KPV", "KIV", "KIIQ", "KPIQ")
@@ -96,7 +103,7 @@ FINAL_S = 0.1
 # (inertia, Coriolis, friction) feedforward
 COMP_SETS = {"off": (False, False, False), "inertia": (True, False, False), "coriolis": (False, True, False),
              "inertia+coriolis": (True, True, False), "friction": (False, False, True),
-             "inertia+coriolis+friction": (True, True, True)}
+             "inertia+coriolis+friction": (True, True, True), "pd": (True, True, True)}
 PROFILE_SETS = ("trapezoid", "ruckig", "s_curve", "quintic", "toppra")     # motion/exec_commands.SUPPORTED_PROFILES
 POST_S = 0.3                                    # the window after the stop that 'post' measures (J1 rings ~0.3 s)
 START_S = 0.04                                  # "from rest": the first 40 ms of a move
@@ -119,10 +126,35 @@ def read_gain_sets(xml_path, joint_num=6):
     return {"new": new[:joint_num], "old": old[:joint_num]}
 
 
-def apply_gains(robot, gains):
+def apply_gains(robot, gains, xml, touched):
+    """Write one gain set. `touched` (a set of 1-based joints) says which joints may not have the XML's gains: a joint is
+    in it BEFORE its write goes out — a refused or unanswered write may have reached the drive — and leaves it only when
+    the robot confirmed the XML's values."""
     for j, g in enumerate(gains):
+        if g != xml[j]:
+            touched.add(j + 1)
         robot.set_pid_gains(j + 1, **g)                  # the API counts joints from 1 (protocol 4)
+        if g == xml[j]:
+            touched.discard(j + 1)
     time.sleep(0.3)                                       # RTI reloads each joint's config on its tick
+
+
+def restore_gains(robot, xml, touched, tries=3):
+    """Give every touched joint the XML's gains, each on its own: one that fails does not keep the others from theirs, nor
+    does a Ctrl+C. Returns {joint: why} of those the robot did not confirm."""
+    failed = {}
+    for j1 in sorted(touched):
+        for attempt in range(tries):
+            try:
+                robot.set_pid_gains(j1, **xml[j1 - 1])
+                touched.discard(j1)
+                failed.pop(j1, None)
+                break
+            except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 — the next try, then the next joint
+                failed[j1] = f"{type(exc).__name__}: {exc}"
+                if attempt + 1 < tries:
+                    time.sleep(0.3)
+    return failed
 
 
 def set_comp(robot, inertia, coriolis, friction=False):
@@ -132,17 +164,23 @@ def set_comp(robot, inertia, coriolis, friction=False):
     time.sleep(0.1)
 
 
-def apply_set(robot, name, gain_sets):
+def set_settings(name_full, gain_sets, rf_used, rf_start):
+    """What a set of the order runs with, as the recording keeps it: the gain table's key, the three feedforward switches,
+    the control the drives follow programs in, the planner's profile and RTI's tick order. The set's NAME does not say it:
+    'old2' is a repeat of 'old'."""
+    name, rf = split_rf(name_full)
+    inertia, coriolis, friction = (False, False, False) if name in gain_sets else COMP_SETS.get(name, (True, True, False))
+    return {"set": name_full, "gains": name if name in gain_sets else "new", "inertia": inertia, "coriolis": coriolis,
+            "friction": friction, "control": "pd" if name == "pd" else "pid", "profile": move_options(name, 0.0)["profile"],
+            "can_read_first": rf if rf_used else rf_start}
+
+
+def apply_set(robot, name, gain_sets, touched):
     """A gain set (feedforward OFF), a feedforward set (the XML gains) or a profile set (the XML gains, both
-    feedforward switches ON — the shipped setup). Returns True when the gains differ from the XML's (they must be
-    put back)."""
-    if name in gain_sets:
-        apply_gains(robot, gain_sets[name])
-        set_comp(robot, False, False, False)
-        return name != "new"
-    apply_gains(robot, gain_sets["new"])
-    set_comp(robot, *(COMP_SETS[name] if name in COMP_SETS else (True, True, False)))
-    return False
+    feedforward switches ON — the shipped setup). `touched`: apply_gains'."""
+    use = set_settings(name, gain_sets, False, None)
+    apply_gains(robot, gain_sets[use["gains"]], gain_sets["new"], touched)
+    set_comp(robot, use["inertia"], use["coriolis"], use["friction"])
 
 
 def split_rf(name):
@@ -214,9 +252,11 @@ def analyse(d, records, dt):
     """records: [{set, joint (1-based) or 'all', speed, t0, t1, start (deg), target (deg)}] -> per-move metrics."""
     out = []
     for r in records:
-        s = segment(d, r["t0"], r["t1"])
+        s, lost = fill_lost_ticks(segment(d, r["t0"], r["t1"]))
         if s["tick"].size == 0:
             continue
+        if lost:
+            print(f"  {r['set']}, {r['label']}: {lost} of {s['tick'].size} ticks were lost, filled in by straight lines")
         joints = range(len(r["start"])) if r["joint"] == "all" else [int(r["joint"]) - 1]
         for j in joints:
             dirn = float(np.sign(r["target"][j] - r["start"][j]))
@@ -447,9 +487,9 @@ def selftest():
     fake_sets = {"new": [{"KPP": 1.0 + j} for j in range(6)], "old": [{"KPP": 9.0} for _ in range(6)]}
     seen = {}
     for nm in ("ruckig", "trapezoid", "off", "old", "inertia+coriolis+friction", "friction"):
-        fr = FakeRobot()
-        back = apply_set(fr, nm, fake_sets)
-        seen[nm] = (back, [fr.gains[j] for j in range(6)] == fake_sets["new"], tuple(fr.comp))
+        fr, touched = FakeRobot(), set()
+        apply_set(fr, nm, fake_sets, touched)
+        seen[nm] = (bool(touched), [fr.gains[j] for j in range(6)] == fake_sets["new"], tuple(fr.comp))
     chk("profile sets: the XML gains, inertia + Coriolis feedforward ON, friction OFF (as shipped), nothing to put back",
         seen["ruckig"] == (False, True, (True, True, False)) and seen["trapezoid"] == (False, True, (True, True, False)),
         seen)
@@ -458,13 +498,77 @@ def selftest():
     chk("...the friction sets: the XML gains, the friction feedforward ON (with inertia + Coriolis, or alone)",
         seen["inertia+coriolis+friction"] == (False, True, (True, True, True))
         and seen["friction"] == (False, True, (False, False, True)), seen)
-    # the gain tables come out of the real robot XML
+    chk("what each set ran with is kept, whatever it is called: a repeat and '_rf' keep their gain table",
+        set_settings("old_rf", fake_sets, True, False) == {"set": "old_rf", "gains": "old", "inertia": False, "coriolis": False,
+                                                           "friction": False, "control": "pid", "profile": "trapezoid",
+                                                           "can_read_first": True}
+        and set_settings("ruckig", fake_sets, False, True) == {"set": "ruckig", "gains": "new", "inertia": True, "coriolis": True,
+                                                               "friction": False, "control": "pid", "profile": "ruckig",
+                                                               "can_read_first": True}
+        and [set_settings(nm, fake_sets, False, True)["control"] for nm in ("pd", "pd_rf", "new", "friction")]
+        == ["pd", "pd", "pid", "pid"],
+        (set_settings("old_rf", fake_sets, True, False), set_settings("ruckig", fake_sets, False, True)))
+    # every joint gets the XML's gains back, whichever write fails: at each joint, refused (it did not arrive) or with its
+    # answer lost (it did), as an error or a Ctrl+C
+    slow, time.sleep = time.sleep, lambda s: None
+    try:
+        for how, exc in (("refused", RuntimeError("refused")), ("unanswered", TimeoutError("no answer")),
+                         ("interrupted", KeyboardInterrupt())):
+            wrong = []
+            for at in range(1, 7):
+                fr, touched = FakeRobot(), set()
+                apply_set(fr, "new", fake_sets, touched)
+                write = fr.set_pid_gains
+
+                def broken(joint, at=at, write=write, how=how, exc=exc, **g):
+                    if joint == at and g == fake_sets["old"][joint - 1]:
+                        if how != "refused":
+                            write(joint, **g)
+                        raise exc
+                    write(joint, **g)
+                fr.set_pid_gains = broken
+                try:
+                    apply_set(fr, "old", fake_sets, touched)
+                except (Exception, KeyboardInterrupt):
+                    pass
+                left = restore_gains(fr, fake_sets["new"], touched)
+                if left or touched or [fr.gains[j] for j in range(6)] != fake_sets["new"]:
+                    wrong.append((at, left, fr.gains))
+            chk(f"a gain write {how} at any joint: all six joints have the XML's gains again", not wrong, wrong)
+        fr, touched = FakeRobot(), set()
+        apply_set(fr, "old", fake_sets, touched)
+        write, calls = fr.set_pid_gains, []
+
+        def dead_j2(joint, **g):
+            calls.append(joint)
+            if joint == 2:
+                raise RuntimeError("no answer")
+            write(joint, **g)
+        fr.set_pid_gains = dead_j2
+        left = restore_gains(fr, fake_sets["new"], touched)
+        chk("a joint that does not confirm its gains is tried 3 times and named; the other five are restored",
+            list(left) == [2] and touched == {2} and calls.count(2) == 3
+            and [fr.gains[j] for j in (0, 2, 3, 4, 5)] == [fake_sets["new"][j] for j in (0, 2, 3, 4, 5)], (left, calls))
+    finally:
+        time.sleep = slow
+    # the gain tables: the parser on a fixed file, then that today's robot XML can still be read
+    import tempfile
+    joint = ("<joint><!-- Was: KPP {0}, KPV 0.015, KIV 0.0015, KIIQ 0.9, KPIQ 7 --><KPP>{1}</KPP><KPV>0.07</KPV><KIV>0.001</KIV>"
+             "<KIIQ>0.1</KIIQ><KPIQ>1.5</KPIQ></joint>")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "arm.xml")
+        with open(path, "w") as fh:
+            fh.write("<robot>" + "".join(joint.format(5 + j, 88 + j) for j in range(6)) + "</robot>")
+        g = read_gain_sets(path)
+    chk("gain tables: old from the 'Was:' comments, new from the values, per joint",
+        [x["KPP"] for x in g["old"]] == [5.0 + j for j in range(6)] and [x["KPP"] for x in g["new"]] == [88.0 + j for j in range(6)]
+        and g["old"][0] == {"KPP": 5.0, "KPV": 0.015, "KIV": 0.0015, "KIIQ": 0.9, "KPIQ": 7.0}, g)
     try:
         g = read_gain_sets(os.path.join(_ROOT, "robots", "PAR6.xml"))
-        chk("PAR6.xml: 6 old + 6 new gain sets, J1 old KPP 5, new KPP 88",
-            len(g["old"]) == 6 and g["old"][0]["KPP"] == 5.0 and g["new"][0]["KPP"] == 88.0, g["old"][0])
+        chk("robots/PAR6.xml has both tables for its six joints, every gain above zero",
+            all(len(g[k]) == 6 and all(v > 0 for x in g[k] for v in x.values()) for k in ("old", "new")), g)
     except Exception as exc:
-        chk("PAR6.xml gain sets readable", False, exc)
+        chk("robots/PAR6.xml's gain tables can be read", False, exc)
     print("selftest:", "ALL PASSED" if ok_all else "FAILED")
     return 0 if ok_all else 1
 
@@ -545,12 +649,15 @@ def run_session(args, cfg, gain_sets, set_order):
     amps = {j: DEFAULT_AMP[j] * args.amp_scale for j in joints1}
     robot = RobotClient(sync=False)
     robot.connect(args.host, args.port)
-    capture, prev_recipe, claimed, gains_changed = None, None, False, False
+    capture, prev_recipe, claimed = None, None, False
+    touched = set()                                   # the joints that may not have the XML's gains (apply_gains)
     rf_used = any(split_rf(n)[1] for n in set_order)
     rf_start = None                                   # RTI's tick order at the start, put back at the end
     comp0, applied = (False, False, False), False
+    pd_used = any(split_rf(n)[0] == "pd" for n in set_order)
     records, ok = [], True
     names = label_sets(set_order)
+    settings = {}
     try:
         st = robot.status()
         rf_start = bool(st.get("can_read_first", True))   # status() since 2026-10-13; older executor: the default, ON
@@ -574,7 +681,7 @@ def run_session(args, cfg, gain_sets, set_order):
                 print(f"  {nm:16s} XML gains, inertia + Coriolis feedforward ON, every move planned with profile='{nm}'")
             elif nm in COMP_SETS:
                 i_on, c_on, f_on = COMP_SETS[nm]
-                print(f"  {nm:16s} XML gains, inertia feedforward {'ON' if i_on else 'off'}, Coriolis {'ON' if c_on else 'off'}, "
+                print(f"  {nm:16s} {'PD CONTROL at the XML stiffness' if nm == 'pd' else 'XML gains'}, inertia feedforward {'ON' if i_on else 'off'}, Coriolis {'ON' if c_on else 'off'}, "
                       f"friction {'ON' if f_on else 'off'}, profile='trapezoid'")
             else:
                 print(f"  {nm:16s} " + "  ".join(f"J{j + 1} " + "/".join(f"{gain_sets[nm][j][k]:g}" for k in GAIN_KEYS)
@@ -623,7 +730,10 @@ def run_session(args, cfg, gain_sets, set_order):
             applied = True
             if rf_used:
                 robot.set_can_read_first(rf)              # this set's order (option B ON at RTI start since 2026-10-12)
-            gains_changed = apply_set(robot, set_name, gain_sets) or gains_changed
+            settings[label] = set_settings(set_full, gain_sets, rf_used, rf_start)
+            if pd_used:
+                robot.set_exec_control_mode(settings[label]["control"])        # nothing moves: at rest since the last set
+            apply_set(robot, set_name, gain_sets, touched)
             time.sleep(1.0)                               # let the hold settle on the new setup
             for i, mv in enumerate(moves, 1):
                 t0 = capture.last_tick()
@@ -639,26 +749,35 @@ def run_session(args, cfg, gain_sets, set_order):
                 records.append({"set": label, **mv, "t0": t0, "t1": t1})
             if not ok:
                 break
-    except KeyboardInterrupt:
-        print("\nInterrupted — stopping the robot.")
+    except (Exception, KeyboardInterrupt) as exc:
+        print("\nInterrupted — stopping the robot." if isinstance(exc, KeyboardInterrupt)
+              else f"\n!!! {type(exc).__name__}: {exc} — stopping the robot.")
         ok = False
         try:
-            robot.stop()
+            robot.stop(wait=True)                         # at rest before the gains change under it
         except Exception:
             pass
     finally:
+        if pd_used and applied:
+            try:
+                robot.set_exec_control_mode("pid")
+            except Exception as exc:
+                print(f"!!! could not switch programs back to PID control ({exc}) — the robot does it itself when this test "
+                      "gives up control")
         if rf_used and rf_start is not None:
             try:
                 robot.set_can_read_first(rf_start)        # the order the robot had before the run
             except Exception as exc:
                 print(f"!!! could not restore the tick order ({exc}) — RTI starts in system.xml's at its next start")
-        if gains_changed:
-            try:
-                apply_gains(robot, gain_sets["new"])
-                print("XML gains restored.")
-            except Exception as exc:
-                print(f"!!! COULD NOT RESTORE THE XML GAINS ({exc}) — re-apply them from the dashboard's Tune Joint, "
-                      f"or restart the service, before using the arm.")
+        if touched:
+            asked = sorted(touched)
+            failed = restore_gains(robot, gain_sets["new"], touched)
+            print("The XML's gains were put back on " + (", ".join(f"J{j}" for j in asked if j not in failed) or "no joint") + ".")
+            if failed:
+                ok = False
+                print("!!! NOT CONFIRMED on " + "; ".join(f"J{j} ({why})" for j, why in failed.items()) + ": these joints may "
+                      "still have another set's gains. Do not use the arm before they are re-applied (the dashboard's Tune "
+                      "Joint) or the service is restarted.")
         if applied:                                   # every set sets the three switches (a gain set: all off)
             try:
                 set_comp(robot, *comp0)
@@ -682,7 +801,7 @@ def run_session(args, cfg, gain_sets, set_order):
         robot.disconnect()
     if capture is None or not records:
         return (0 if ok else 1), None
-    return (0 if ok else 1), (capture.packets, records, names)
+    return (0 if ok else 1), (capture.packets, records, names, settings)
 
 
 def main():
@@ -692,8 +811,8 @@ def main():
     ap.add_argument("--go", action="store_true", help="actually move the arm")
     ap.add_argument("--selftest", action="store_true", help="check the analysis on synthetic data and exit")
     ap.add_argument("--sets", default="new,old,new",
-                    help="sets in order: gains new / old, feedforward off / inertia / coriolis / inertia+coriolis, "
-                         "or profile trapezoid / ruckig / s_curve / quintic / toppra; any + '_rf': option B ON "
+                    help="sets in order: gains new / old, feedforward off / inertia / coriolis / inertia+coriolis, pd (PD "
+                         "control), or profile trapezoid / ruckig / s_curve / quintic / toppra; any + '_rf': option B ON "
                          "(read first, send early)")
     ap.add_argument("--joints", default="1,2,3,4,5,6", help="1-based joints to move")
     ap.add_argument("--speeds", default=",".join(f"{s:g}" for s in DEFAULT_SPEEDS), help="percent of the EXEC limits")
@@ -735,15 +854,16 @@ def main():
     rc, got = run_session(args, cfg, gain_sets, set_order)
     if got is None:
         return rc
-    packets, records, names = got
+    packets, records, names, settings = got
     out_dir = os.path.join(_ROOT, "temp_data", "tracking")
     os.makedirs(out_dir, exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     base = os.path.join(out_dir, stamp)
-    with open(base + ".raw", "wb") as fh:                 # cheap: no parsing on the Pi while the arm may be enabled
-        fh.write(b"\n".join(packets))
+    write_packets(base + ".raw", packets)                 # cheap: no parsing on the Pi while the arm may be enabled
     with open(base + ".json", "w") as fh:
-        json.dump({"set_names": names, "records": records, "gains": dict(gain_sets), "args": vars(args),
+        json.dump({"set_names": names, "settings": settings, "records": records, "gains": dict(gain_sets),
+                   "pd_gains": [{"KP": float(p), "KD": float(d)} for p, d in zip(cfg["motor_KP"], cfg["motor_KD"])],
+                   "args": vars(args),
                    "delta_t": float(cfg.get("delta_t", 0.004)), "analysed": False}, fh, indent=1)
     rel = os.path.relpath(base, _ROOT)
     print(f"\nRaw recording saved: {rel}.raw + .json ({len(packets)} packets).")
@@ -758,13 +878,7 @@ def analyse_saved(json_path):
     """Parse (.raw -> .npz once), analyse and report a saved run; the metrics go into <run>_reanalysed.json."""
     run = json.load(open(json_path))
     stem = json_path[:-5]
-    if os.path.exists(stem + ".npz"):
-        raw = np.load(stem + ".npz")
-        d = {k: raw[k] for k in raw.files}
-    else:
-        with open(stem + ".raw", "rb") as fh:
-            d = to_arrays(fh.read().split(b"\n"))
-        np.savez_compressed(stem + ".npz", **d)
+    d = load_arrays(stem)
     moves = analyse(d, run["records"], float(run.get("delta_t", 0.004)))
     summ = summarise(moves)
     names = [n for n in run["set_names"] if n in summ]

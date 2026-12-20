@@ -79,7 +79,8 @@ import numpy as np
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
-from _tracking_common import Capture, to_arrays, best_delay, robot_enabled  # noqa: E402
+from _tracking_common import (Capture, to_arrays, best_delay, fill_lost_ticks, load_arrays, robot_enabled,  # noqa: E402
+                              write_packets)
 
 RECIPE = "tracking"
 SENDERS = {                       # name: (lo Hz, hi Hz, soft, send times, robot-clocked)
@@ -234,9 +235,11 @@ def analyse(d, records, dt):
     out = []
     for r in records:
         m = (d["tick"] >= r["t0"]) & (d["tick"] <= r["t1"])
-        s = {k: v[m] for k, v in d.items()}
+        s, lost = fill_lost_ticks({k: v[m] for k, v in d.items()})
         if s["tick"].size == 0:
             continue
+        if lost:
+            print(f"  {r['sender']}, {r['set']}: {lost} of {s['tick'].size} ticks were lost, filled in by straight lines")
         for j1 in r["joints"]:
             mm = block_metrics(s, j1 - 1, dt)
             if mm is not None:
@@ -609,13 +612,7 @@ def run_session(args, cfg, senders, set_order):
 def analyse_saved(json_path):
     run = json.load(open(json_path))
     stem = json_path[:-5]
-    if os.path.exists(stem + ".npz"):
-        raw = np.load(stem + ".npz")
-        d = {k: raw[k] for k in raw.files}
-    else:
-        with open(stem + ".raw", "rb") as fh:
-            d = to_arrays(fh.read().split(b"\n"))
-        np.savez_compressed(stem + ".npz", **d)
+    d = load_arrays(stem)
     moves = analyse(d, run["records"], float(run.get("delta_t", 0.004)))
     senders = list(dict.fromkeys(r["sender"] for r in run["records"]))
     print_report(moves, senders, run["set_labels"], f"=== {json_path} ===")
@@ -677,8 +674,7 @@ def main():
     out_dir = os.path.join(_ROOT, "temp_data", "rti_ff")
     os.makedirs(out_dir, exist_ok=True)
     base = os.path.join(out_dir, time.strftime("%Y%m%d_%H%M%S"))
-    with open(base + ".raw", "wb") as fh:
-        fh.write(b"\n".join(packets))
+    write_packets(base + ".raw", packets)
     with open(base + ".json", "w") as fh:
         json.dump({"set_labels": labels, "records": records, "args": vars(args),
                    "delta_t": float(cfg.get("delta_t", 0.004)), "analysed": False}, fh, indent=1)

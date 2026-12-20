@@ -20,6 +20,7 @@ What changed in each version of the RCB runtime. The newest version is at the to
   be homed, as the real one. `--pose` picks the pose it powers up in. Without the option the joints are ideal, as
   before. Nothing changes on the robot.
 - For simulators: `tools/sim_run.py --realtime` gives RTI and the simulated drives real-time priority.
+- `api_tests/66_tracking.py` records programs in PD control: the set `pd`.
 
 ### Changed
 
@@ -45,6 +46,13 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - `api_tests/71_rti_brake.py` failed its clean stop: it expected J1 to stop as hard as on an error, but a clean stop has
   had its own, softer limits (`<stop_limits>`) since 5.0.0. It now reads each stop's limits from the robot XML. J1 turns up
   to about 50 deg in it; the test checks for the room first.
+- The recordings of `api_tests/66`, `68`, `69`, `73` and `74` lost about 40 % of their ticks when they were read back, and did
+  not say so, since the telemetry is binary (4.0.0). The files themselves are complete: `66_tracking.py --reanalyse` reads
+  an old one whole. The tests now also say how many ticks a recording lacks.
+- `api_tests/71_rti_brake.py` went on after a failed case: it cleared the error, enabled the arm and moved it back. It now
+  ends there and leaves everything as it is. It also notices a joint that turns back after its stop, or does not stay put.
+- `api_tests/66_tracking.py` could leave joints on other gains when it was interrupted, or a write was refused, while it
+  changed them. Every joint it touched now gets the robot XML's gains back, and one that does not confirm it is named.
 - For simulators: the simulated drives no longer trip their CAN watchdog when the computer pauses all of them for a moment.
 - For simulators: a joint loaded by `tools/mujoco_arm.py` sticks under a push smaller than its friction. With MuJoCo's
   own settings it crept instead, and J4 and J5 ran past their targets after a stop. `check` now pushes every joint to

@@ -177,11 +177,14 @@ def run_cycle(robot, cap, q0_deg, target_deg, speed, hold_s):
 
 
 def reanalyse(run_dir):
-    from _tracking_common import to_arrays
+    from _tracking_common import read_packets, to_arrays
     meta = json.load(open(os.path.join(run_dir, "run.json")))
     rows = []
     for c in meta["cycles"]:
-        d = to_arrays(open(os.path.join(run_dir, c["file"]), "rb").read().split(b"\n"))
+        packets, problems = read_packets(os.path.join(run_dir, c["file"]))
+        d = to_arrays(packets, problems=problems)
+        for what in problems:
+            print(f"  {c['file']}: {what}")
         if c["tick0"] is not None:
             keep = d["tick"] > c["tick0"]
             d = {k: v[keep] for k, v in d.items()}
@@ -213,7 +216,7 @@ def main():
         return 2
     holds = [float(x) for x in args.holds.split(",") if x.strip()]
     from robotclient import RobotClient
-    from _tracking_common import Capture
+    from _tracking_common import Capture, write_packets
     import config.xml_parser as xp
     from project_paths import GRIPPERS_DIR, ROBOTS_DIR, SYSTEM_XML
     sysc = xp.load_system_config(str(SYSTEM_XML), str(ROBOTS_DIR))
@@ -254,8 +257,7 @@ def main():
                 print(f"--- hold {h:.1f} s (#{rep + 1})", flush=True)
                 d, raw, tick0, sgn, errors = run_cycle(robot, cap, q0_deg, target_deg, args.speed, h)
                 name = f"hold{h:.1f}_{rep + 1}.raw"
-                with open(os.path.join(run_dir, name), "wb") as fh:
-                    fh.write(b"\n".join(raw))
+                write_packets(os.path.join(run_dir, name), raw)
                 cycles.append({"hold": h, "file": name, "tick0": tick0, "sgn": sgn})
                 r = analyse(d, sgn)
                 rows.append((h, r))

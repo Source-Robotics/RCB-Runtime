@@ -84,7 +84,7 @@ import numpy as np
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _tracking_common import Capture, robot_enabled  # noqa: E402
+from _tracking_common import Capture, read_packets, robot_enabled, rows_by_tick, write_packets  # noqa: E402
 from config.cpu_cores import GENERAL_CPU_CORES  # noqa: E402
 from utility.loop_delay import (CMD_DATA_PACK_1, CMD_DATA_PACK_PD, JOINT_NODES, RESP_DATA_PACK_1,  # noqa: E402
                                 _stats, candump_gaps, loop_delay_per_joint, node_frames, parse_candump,
@@ -109,18 +109,12 @@ EXC_W = 25                        # half width (ticks) of the running median the
 
 
 # ----------------------------------------------------------------------------- reading the recordings (pure)
-def to_rows(packets, joint_num=6):
-    """Telemetry packets of the `can_gaps` recipe -> arrays ordered by tick (other recipes' packets dropped)."""
-    from robotclient.rti_client import parse_state_packet
-    need = ("tick", "m_p", "j_pc", "j_p", "timestamp", "exec_t")
-    rows = {}
-    for raw in packets:
-        try:
-            r = parse_state_packet(raw)                 # text or binary (2026-11-26)
-        except Exception:
-            continue
-        if all(k in r for k in need):
-            rows[int(r["tick"])] = r
+def to_rows(packets, joint_num=6, problems=None):
+    """Telemetry packets of the `can_gaps` recipe -> arrays ordered by tick (other recipes' packets dropped). `problems`:
+    a list that gets what is unreadable, double or missing."""
+    rows, found = rows_by_tick(packets, ("tick", "m_p", "j_pc", "j_p", "timestamp", "exec_t"))
+    if problems is not None:
+        problems.extend(found)
     ticks = sorted(rows)
     d = {"tick": np.array(ticks, dtype=np.int64),
          "ts": np.array([float(rows[k]["timestamp"]) for k in ticks]),
@@ -1106,8 +1100,10 @@ def _clean(o):
 def analyse_saved(folder):
     with open(os.path.join(folder, "run.json")) as fh:
         run = json.load(fh)
-    with open(os.path.join(folder, "telemetry.raw"), "rb") as fh:
-        d = to_rows(fh.read().split(b"\n"))
+    packets, problems = read_packets(os.path.join(folder, "telemetry.raw"))
+    d = to_rows(packets, problems=problems)
+    for what in problems:
+        print(f"  telemetry.raw: {what}")
     with open(os.path.join(folder, "can0.log")) as fh:
         c = parse_candump(fh)
     rep = analyse(run, d, c)
@@ -1179,8 +1175,7 @@ def main():
     if got is None:
         return rc
     packets, run = got
-    with open(os.path.join(out_dir, "telemetry.raw"), "wb") as fh:
-        fh.write(b"\n".join(packets))
+    write_packets(os.path.join(out_dir, "telemetry.raw"), packets)
     with open(os.path.join(out_dir, "run.json"), "w") as fh:
         json.dump(_clean(run), fh, indent=1)
     rel = os.path.relpath(out_dir, _ROOT)
