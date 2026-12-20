@@ -17,6 +17,7 @@ Use the package's current release — an old copy has other link masses and cent
 What load_arm() does to the model — in memory, the description package's files are not touched:
   - each arm joint gets the actuator file's armature, damping (viscous friction) and frictionloss (Coulomb friction)
   - that friction is held STIFF, so a joint sticks (2026-12-19, FRICTION_IMPEDANCE below)
+  - a model's own gravity compensation is switched off: the drives' feedforward carries the arm
   - each arm joint's actuator becomes a plain torque motor, limited to the joint's torque limit
   - the physics steps at the drive's loop rate (1 / 6250 s), contacts off unless asked for
 step() is then one loop of the drives (sim.actuator_model.DriveLoops: position P -> speed PI -> torque, on the
@@ -91,6 +92,11 @@ def load_arm(scene: str, actuator_file: str, contacts: bool = False) -> dict:
         model.actuator_forcelimited[a] = 1
         model.actuator_forcerange[a, 0] = -values["forcerange"][i]
         model.actuator_forcerange[a, 1] = values["forcerange"][i]
+    # The runtime feeds the arm's weight forward itself: a model that carries it too (the description package after 3.1.0)
+    # would carry it twice.
+    model.body_gravcomp[:] = 0.0
+    model.jnt_actgravcomp[:] = 0
+    model.jnt_actfrclimited[:] = 0
     model.opt.timestep = 1.0 / float(table["loop_hz"])
     model.dof_solref[dof] = (FRICTION_TIME_STEPS * model.opt.timestep, 1.0)      # these two: the dry friction's alone
     model.dof_solimp[dof, :2] = FRICTION_IMPEDANCE

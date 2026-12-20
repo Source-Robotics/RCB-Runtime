@@ -45,6 +45,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
   inductance and back-EMF, so a fast joint gets less torque than it asks for. On PAR6 only J2 reaches that inside its
   speed range: full torque up to about 80 deg/s, about three quarters of it at 90. The actuator file has four new,
   optional values per joint; a file without them has the torque limit alone, as before. Nothing changes on the robot.
+- For simulators: `tools/mujoco_arm.py` and `--physics mujoco` switch off the gravity compensation a robot model has of its
+  own, as the models after `source-robotics-descriptions` 3.1.0 do. The runtime's feedforward carries the arm.
+  Nothing changes on the robot.
 
 ### Fixed
 
