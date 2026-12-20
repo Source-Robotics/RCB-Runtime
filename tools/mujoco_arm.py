@@ -285,31 +285,52 @@ class MujocoPlant:
         self._mujoco.mj_step(model, data)
 
 
+def _fingerprint(path: str) -> dict:
+    """A file's name and the start of its SHA-256: says later whether a result came from this very file."""
+    import hashlib
+
+    with open(path, "rb") as fh:
+        return {"file": os.path.basename(path), "sha256": hashlib.sha256(fh.read()).hexdigest()[:16]}
+
+
 def replay_run_file(scene: str, actuator_file: str, run_json: str, set_name=None, joint=None,
-                    feedforward: str = "model", delay_ms: float = 0.0, current_loop_hz=None) -> int:
-    """Replay a saved tracking run (api_tests/66_tracking.py: <run>.json + .npz) in the simulator and print how far
-    apart the simulated and the measured arm are (sim/replay.py says what each column is). The result goes to
-    <run>_replay.json."""
+                    feedforward: str = "model", delay_ms: float = 0.0, current_loop_hz=None, gains: str = "saved",
+                    anti_windup: bool = False, out=None) -> int:
+    """Replay a saved tracking run (api_tests/66_tracking.py: <run>.json + .npz) in the simulator and print, set by set,
+    how far apart the simulated and the measured arm are (sim/replay.py says what each column is). The result goes to
+    `out`, by default <run>_replay_<date>_<time>.json — never over an earlier one —, with the options and the
+    fingerprints of the files it was made from."""
     import json
 
     from sim import replay as rp
 
+    if out is not None and os.path.exists(out):
+        print(f"{out} exists already: give another --out")
+        return 2
     run = rp.load_run(run_json)
     plant = MujocoPlant(load_arm(scene, actuator_file))
     started = time.perf_counter()
     rows = rp.replay_run(run, plant.arm["table"], plant, set_name=set_name, joint=joint, feedforward=feedforward,
-                         delay_s=delay_ms / 1000.0, current_loop_hz=current_loop_hz)
+                         delay_s=delay_ms / 1000.0, current_loop_hz=current_loop_hz, gains=gains, anti_windup=anti_windup)
     if not rows:
         print("no move of the run matches (--set / --joint)")
         return 1
-    summary = rp.summarise(rows)
     print(f"{len(rows)} joint move(s) replayed in {time.perf_counter() - started:.0f} s, feedforward '{feedforward}', "
           f"command delay {delay_ms:g} ms")
-    print(rp.format_report(summary))
-    out = run_json[:-5] + "_replay.json"
-    with open(out, "w", encoding="utf-8") as fh:
-        json.dump({"run": os.path.basename(run_json), "feedforward": feedforward, "delay_ms": delay_ms,
-                   "summary": {str(k): v for k, v in summary.items()}, "rows": rows}, fh, indent=1)
+    summary = {}
+    for name in dict.fromkeys(row["set"] for row in rows):
+        mine = [row for row in rows if row["set"] == name]
+        summary[name] = rp.summarise(mine)
+        print(f"\n=== set '{name}' (drive gains: {mine[0]['gains']}, {mine[0]['control'].upper()} control)")
+        print(rp.format_report(summary[name]))
+    out = out or run_json[:-5] + time.strftime("_replay_%Y%m%d_%H%M%S.json")
+    with open(out, "x", encoding="utf-8") as fh:
+        json.dump({"made_from": {"run": _fingerprint(run_json), "arrays": _fingerprint(run_json[:-5] + ".npz"),
+                                 "actuators": _fingerprint(actuator_file), "scene": _fingerprint(scene)},
+                   "options": {"set": set_name, "joint": joint, "feedforward": feedforward, "delay_ms": delay_ms,
+                               "current_loop_hz": current_loop_hz, "gains": gains, "anti_windup": anti_windup},
+                   "summary": {name: {str(k): v for k, v in s.items()} for name, s in summary.items()}, "rows": rows},
+                  fh, indent=1)
     print(f"saved {out}")
     return 0
 
@@ -376,12 +397,17 @@ def main() -> int:
                            help="what the simulated drives are fed forward (sim/replay.py)")
             p.add_argument("--delay-ms", type=float, default=0.0, help="the commands reach the drives this late")
             p.add_argument("--current-loop-hz", type=float, help="a current-loop bandwidth for every joint")
+            p.add_argument("--gains", choices=("saved", "table"), default="saved",
+                           help="the drive gains each set was recorded with (default), or the actuator file's for all")
+            p.add_argument("--anti-windup", action="store_true",
+                           help="the drives stop their integral at the current limit (firmware 112 and later)")
+            p.add_argument("--out", help="the result's file (default: <run>_replay_<date>_<time>.json next to the run)")
     args = parser.parse_args()
     if args.command == "check":
         return 1 if check(args.scene, args.actuators, args.view) else 0
     if args.command == "replay":
         return replay_run_file(args.scene, args.actuators, args.run, args.set_name, args.joint, args.feedforward,
-                               args.delay_ms, args.current_loop_hz)
+                               args.delay_ms, args.current_loop_hz, args.gains, args.anti_windup, args.out)
     return 1 if replay_check(args.scene, args.actuators) else 0
 
 

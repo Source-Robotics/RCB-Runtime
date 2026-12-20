@@ -23,7 +23,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - For simulators: the simulated drives answer when the runtime reads their settings back, so its two checks of them (at
   its start, after a reconnect) run there as well. They report firmware 112 (103 before). A setting the simulation does
   not have is not answered, and its log names it.
-- `api_tests/66_tracking.py` records programs in PD control: the set `pd`.
+- `api_tests/66_tracking.py` records programs in PD control: the set `pd`. `tools/mujoco_arm.py replay` plays such a
+  recording with the drives' PD law.
 
 ### Changed
 
@@ -56,6 +57,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
   ends there and leaves everything as it is. It also notices a joint that turns back after its stop, or does not stay put.
 - `api_tests/66_tracking.py` could leave joints on other gains when it was interrupted, or a write was refused, while it
   changed them. Every joint it touched now gets the robot XML's gains back, and one that does not confirm it is named.
+- `tools/mujoco_arm.py replay` compared the torque with the feedforward of the wrong tick (up to 0.8 Nm wrong on J2 for
+  a moment), and replayed repeated sets (`old2`, `old_rf`) with today's gains instead of their own.
 - For simulators: a drive whose power is lost (`drive_reboot`) stops driving at once. Before, it went on with its last command
   until it was back.
 - For simulators: the fault scenarios `runaway`, `homing_false_stall` and `executor_lost` expected what the runtime did before
