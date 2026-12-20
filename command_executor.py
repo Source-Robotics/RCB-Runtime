@@ -51,7 +51,7 @@ import zmq
 
 from project_paths import HIGH_LEVEL_LOG, SYSTEM_XML, ROBOTS_DIR, GRIPPERS_DIR, CELLS_DIR, DATA_RECIPE_DIR, FILTER_CONFIG_PATH, PROJECT_ROOT, TEMP_DATA_DIR
 from utility.code_version import describe as describe_code
-from utility.config_write import edit_lock, write_atomic           # review D10: one edit at a time, its own temp file
+from utility.config_write import edit_lock, write_atomic, write_backup   # review D10 / G6
 from data.shared_memory_index import (
     ISOLATED_INPUT_1, ISOLATED_INPUT_2, ISOLATED_INPUT_3,
     ISOLATED_OUTPUT_1, ISOLATED_OUTPUT_2, ISOLATED_OUTPUT_3,
@@ -314,6 +314,12 @@ CONTROL_IDLE_TIMEOUT_S = 30.0   # released after this long with no owned command
                                  # persistent connection — would own the robot forever after
                                  # one button press, and every PC would have to force-take.
 _owner_lock = threading.Lock()
+# A change of control and the reset of the session settings after it are ONE step (review G1, 2026-12-20): the reset
+# runs outside _owner_lock (it sends to RTI, and PD's way back waits for RTI's answers), and a new holder's claim — with
+# the setting it sent right after — could land in between: the old holder's reset then undid the new holder's setting.
+# Every claim and release holds this through its reset. Lock order: this first, then _owner_lock / _defaults_lock /
+# _pd_lock / _rti_send_lock. stop / disable claim nothing (ALWAYS_OPEN): they never wait for it.
+_session_lock = threading.RLock()
 _owner_conn = None              # the owning connection object, or None
 _owner_label = None             # "ip:port", for humans and for the refusal message
 _owner_since = 0.0
@@ -633,34 +639,38 @@ def _handle_get_named_poses(args, cid, conn):
 
 def _claim_control(conn, force=False):
     """Take or refresh ownership. Returns (ok, message_if_refused). A client that loses control here (a forced or an
-    idle takeover) has its collision-detection change undone (2026-10-24), outside the lock: that sends to RTI."""
+    idle takeover) has its collision-detection change undone (2026-10-24), outside the owner lock: that sends to RTI.
+    Under _session_lock (review G1): a release's reset in progress is waited for, and this claim's own reset is over
+    before the next claim — the new holder's first setting comes after it."""
     global _owner_conn, _owner_label, _owner_since, _owner_last, _settings_owner
-    lost = None
-    reset = False
-    with _owner_lock:
-        if _owner_conn is not None and _owner_conn is not conn:
-            if not force and not _owner_stale_locked():
-                held = time.monotonic() - _owner_since
-                return False, (f"control is held by {_client_origin(_owner_conn)} (for {held:.0f}s). "
-                               f"It frees automatically after "
-                               f"{CONTROL_IDLE_TIMEOUT_S:.0f}s idle, or call "
-                               f"take_control(force=True) to take it now.")
-            log_control.warning("%s TOOK control from %s (%s)", _client_origin(conn),
-                                _client_origin(_owner_conn), "forced" if force else "previous holder idle")
-            lost = _owner_conn
-        if _owner_conn is not conn:
-            _owner_conn = conn
-            _owner_label = _client_label(conn)
-            _owner_since = time.monotonic()
-            log_control.info("control acquired by %s", _client_origin(conn))
-            # another client's session settings stop here (review P8); the same client taking control again keeps its
-            reset = _settings_owner is not None and _settings_owner is not conn
-            _settings_owner = conn
-        _owner_last = time.monotonic()
-    _restore_collision(lost, "control taken over")
-    if reset:                                   # outside the owner lock: it may send to RTI
-        _reset_motion_settings(f"control passed to {_client_origin(conn)}")
-    return True, None
+    with _session_lock:
+        lost = None
+        reset = False
+        with _owner_lock:
+            if _owner_conn is not None and _owner_conn is not conn:
+                if not force and not _owner_stale_locked():
+                    held = time.monotonic() - _owner_since
+                    return False, (f"control is held by {_client_origin(_owner_conn)} (for {held:.0f}s). "
+                                   f"It frees automatically after "
+                                   f"{CONTROL_IDLE_TIMEOUT_S:.0f}s idle, or call "
+                                   f"take_control(force=True) to take it now.")
+                log_control.warning("%s TOOK control from %s (%s)", _client_origin(conn),
+                                    _client_origin(_owner_conn), "forced" if force else "previous holder idle")
+                lost = _owner_conn
+            if _owner_conn is not conn:
+                _owner_conn = conn
+                _owner_label = _client_label(conn)
+                _owner_since = time.monotonic()
+                log_control.info("control acquired by %s", _client_origin(conn))
+                # another client's session settings stop here (review P8); the same client taking control again
+                # keeps its
+                reset = _settings_owner is not None and _settings_owner is not conn
+                _settings_owner = conn
+            _owner_last = time.monotonic()
+        _restore_collision(lost, "control taken over")
+        if reset:                                   # outside the owner lock: it may send to RTI
+            _reset_motion_settings(f"control passed to {_client_origin(conn)}")
+        return True, None
 
 
 # --- Physical confirmation for a FORCED takeover (arbitration plan 4.4) -----------------
@@ -793,18 +803,20 @@ def _await_physical_confirm(who, timeout=FORCE_CONFIRM_TIMEOUT_S, alive=None):
 
 
 def _release_control(conn, why):
-    """Give up ownership if `conn` holds it. Safe to call for a non-holder."""
+    """Give up ownership if `conn` holds it. Safe to call for a non-holder. The reset after it is part of the release
+    (_session_lock, review G1): a claim waits for it, so it never undoes the next holder's settings."""
     global _owner_conn, _owner_label, _settings_owner
-    with _owner_lock:
-        if _owner_conn is not conn:
-            return False
-        log_control.info("control released by %s (%s)", _client_origin(conn), why)
-        _owner_conn = None
-        _owner_label = None
-        _settings_owner = None
-    _restore_collision(conn, why)           # outside the owner lock: it sends to RTI
-    _reset_motion_settings(f"control released by {_client_origin(conn)}: {why}")   # review P8 (the user: "a")
-    return True
+    with _session_lock:
+        with _owner_lock:
+            if _owner_conn is not conn:
+                return False
+            log_control.info("control released by %s (%s)", _client_origin(conn), why)
+            _owner_conn = None
+            _owner_label = None
+            _settings_owner = None
+        _restore_collision(conn, why)           # outside the owner lock: it sends to RTI
+        _reset_motion_settings(f"control released by {_client_origin(conn)}: {why}")   # review P8 (the user: "a")
+        return True
 pending_client = {}             # str(command id) -> conn (queued commands awaiting completion; review C15: the id as
                                 # text, as the planner reports it back — a numeric id was never completed)
 _pending_lock = threading.Lock()
@@ -1893,9 +1905,11 @@ def _handle_save_drive_parameter_to_xml(args, cid, conn):
     """save_drive_parameter_to_xml drive number value — one of the gains / limits RTI sends (8-17; 51, a joint's speed
     estimate, since T8 2026-12-01; 50, its kind, since 2026-12-03) into the robot XML's joint (or the gripper XML),
     editing only that number in the
-    text (every comment kept), after a copy of the file in temp_data/xml_backups/; the file is parsed again and refused
-    unless that one value changed. The next start uses it (set_pid_gains applies a joint's live). Any mode
-    (2026-11-16)."""
+    text (every comment kept), after a copy of the file in temp_data/xml_backups/ (never over another copy, review G6);
+    the file is parsed again and put back unless that one value changed and the robot's start-up check finds no new
+    error (_saved_xml_problem, review G4 / G5 2026-12-20: ANY failure after the write puts it back). 15-17 are saved as
+    whole numbers: one that rounds to 0 is refused (15 / 16: RTI would not start; 17: 0 = no voltage limit). The next
+    start uses it (set_pid_gains applies a joint's live). Any mode (2026-11-16)."""
     from utility.drive_params import (JOINTS_ONLY, XML_KEYS, XML_TAGS, joints_only_problem, xml_set_value,
                                       xml_text)
     if len(args) != 3:
@@ -1919,6 +1933,16 @@ def _handle_save_drive_parameter_to_xml(args, cid, conn):
     if value < 0 or (number in (15, 16) and value <= 0):
         return _bad_args(cid, conn, "save_drive_parameter_to_xml", f"parameter {number}: {value!r} — expected "
                                                                    f"{'above 0' if number in (15, 16) else '0 or more'}")
+    # What the XML will hold (review G4, 2026-12-20): 15-17 are written as whole numbers, and a fraction rounded to 0 —
+    # a velocity limit or Ilim the robot refuses to start with, or a voltage limit that means NO limit — was saved.
+    written = xml_text(number, value)
+    if number in (15, 16) and float(written) <= 0:
+        return _bad_args(cid, conn, "save_drive_parameter_to_xml", f"parameter {number}: {value!r} is written as a "
+                                                                   f"whole number, {written} — expected 1 or more")
+    if number == 17 and value != 0 and float(written) == 0:
+        return _bad_args(cid, conn, "save_drive_parameter_to_xml", f"parameter 17: {value!r} is written as a whole "
+                                                                   f"number of mV, 0, which means no limit (the supply "
+                                                                   f"voltage) — give 0 for that, or 1 mV or more")
     gripper = node >= JOINT_NUM
     path = _GRIPPER_XML if gripper else Path(str(_sys['robot_xml_path']))
     key = f"{'gripper' if gripper else 'motor'}_{XML_KEYS[number]}"
@@ -1929,22 +1953,21 @@ def _handle_save_drive_parameter_to_xml(args, cid, conn):
             before_cfg = read_XML2.load_full_robot_config(str(_sys['robot_xml_path']), grippers_dir=GRIPPERS_DIR,
                                                           active_gripper=_sys['active_gripper'])
             before_text = path.read_text()
-            after_text = xml_set_value(before_text, XML_TAGS[number], xml_text(number, value),
-                                       joint_id=None if gripper else node)
-            backups = TEMP_DATA_DIR / "xml_backups"
-            backups.mkdir(parents=True, exist_ok=True)
-            backup = backups / f"{path.stem}.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.xml"
-            backup.write_text(before_text)
+            after_text = xml_set_value(before_text, XML_TAGS[number], written, joint_id=None if gripper else node)
+            backup = write_backup(TEMP_DATA_DIR / "xml_backups", path.stem,
+                                  time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()), before_text)       # review G6
             write_atomic(path, after_text)
-            new_cfg = read_XML2.load_full_robot_config(str(_sys['robot_xml_path']), grippers_dir=GRIPPERS_DIR,
-                                                       active_gripper=_sys['active_gripper'])
-            problem = _xml_change_problem(before_cfg, new_cfg, key, None if gripper else node,
-                                          float(xml_text(number, value)))
+            problem = _saved_xml_problem(before_cfg, key, None if gripper else node, float(written))
             if problem:
-                write_atomic(path, before_text)
+                # Review G5 (2026-12-20): ANY failure after the write puts the file back — a re-read that raised left
+                # the new value in the file while the answer said "not saved".
+                try:
+                    write_atomic(path, before_text)
+                    back = "the file is back as it was"
+                except OSError as e:
+                    back = f"AND putting the file back failed ({e}): {backup.name} in temp_data/xml_backups/ holds it"
                 return reply(conn, {"id": cid, "status": "error", "code": "INTERNAL",
-                                    "message": f"save_drive_parameter_to_xml: not saved, {problem} (the file is back "
-                                               f"as it was)"})
+                                    "message": f"save_drive_parameter_to_xml: not saved, {problem} ({back})"})
     except (OSError, ValueError) as e:
         return reply(conn, {"id": cid, "status": "error", "code": "INTERNAL",
                             "message": f"save_drive_parameter_to_xml: not saved: {e}"})
@@ -2029,9 +2052,8 @@ def _write_active_gripper(path, name, before, _re):
         if len(_re.findall(r"<active_gripper>[^<]*</active_gripper>", before)) != 1:
             return "system.xml has not exactly one <active_gripper>"
         after = _re.sub(r"<active_gripper>[^<]*</active_gripper>", f"<active_gripper>{name}</active_gripper>", before)
-        backups = TEMP_DATA_DIR / "xml_backups"
-        backups.mkdir(parents=True, exist_ok=True)
-        (backups / f"system.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.xml").write_text(before)
+        write_backup(TEMP_DATA_DIR / "xml_backups", "system", time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()),
+                     before)                           # never over another copy (review G6, 2026-12-20)
         write_atomic(path, after)                      # under _save_active_gripper's edit lock (review D10)
         read_XML2.load_system_config(SYSTEM_XML, ROBOTS_DIR)            # the file still parses as a whole
         # its own <active_gripper> (2026-11-18: not the parser's answer, which a test's RCB_ACTIVE_GRIPPER replaces)
@@ -2316,15 +2338,42 @@ def _handle_set_sound(args, cid, conn):
             got = _parse_sound(read_XML2.ET.fromstring(after).find("sound"))     # nosec B314 — our own file
             if any(sound_text(k, got[k]) != v for k, v in texts.items()):
                 raise ValueError("the edited <sound> block does not read back the values")
-            backups = TEMP_DATA_DIR / "xml_backups"
-            backups.mkdir(parents=True, exist_ok=True)
-            (backups / f"system.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.xml").write_text(before)
+            write_backup(TEMP_DATA_DIR / "xml_backups", "system", time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()),
+                         before)                       # never over another copy (review G6, 2026-12-20)
             write_atomic(path, after)
     except (OSError, ValueError, read_XML2.ET.ParseError) as e:
         return reply(conn, {"id": cid, "status": "error", "code": "INTERNAL",
                             "message": f"set_sound: not saved (system.xml unchanged): {e}"})
     log_tcp.info("sound settings saved in system.xml: %s", texts)
     _answered(conn, cid, "set_sound", f"sound_set:{','.join(f'{k}={v}' for k, v in texts.items())}")
+
+
+def _saved_xml_problem(before_cfg, key, joint, value):
+    """After save_drive_parameter_to_xml wrote its value: None, or why the file must go back (review G4 / G5,
+    2026-12-20) — it does not read back (ANY exception: an I/O error, a parse error), something besides `key`'s entry
+    changed or it does not hold `value` (_xml_change_problem), or it brings an ERROR the robot's start-up check did not
+    report before (validate_robot_config, the check RTI runs at start: RTI would refuse to start). A new WARNING does
+    not refuse the save (RTI starts with it); it is logged."""
+    try:
+        new_cfg = read_XML2.load_full_robot_config(str(_sys['robot_xml_path']), grippers_dir=GRIPPERS_DIR,
+                                                   active_gripper=_sys['active_gripper'])
+        problem = _xml_change_problem(before_cfg, new_cfg, key, joint, value)
+        if problem:
+            return problem
+        _ok, issues = read_XML2.validate_robot_config(new_cfg)
+        if not issues:
+            return None
+        _was_ok, before = read_XML2.validate_robot_config(before_cfg)
+        new = [i for i in issues if i not in before]
+        errors = [i.removeprefix("[ERROR] ") for i in new if i.startswith("[ERROR]")]
+        if errors:
+            return "the robot would not start with it: " + "; ".join(errors)
+        for warning in new:
+            log_tcp.warning("save_drive_parameter_to_xml: %s = %s saved, with a new warning at the next start: %s", key,
+                            value, warning.removeprefix("[WARNING] "))
+    except Exception as e:                     # noqa: BLE001 — any failure after the write: the file goes back
+        return f"the file could not be checked after the edit ({type(e).__name__}: {e})"
+    return None
 
 
 def _xml_change_problem(old_cfg, new_cfg, key, joint, value):
@@ -2691,9 +2740,13 @@ STOP_CONFIRM_MAX_S = 4.0
 def _stop_kind_arg(args, command):
     """stop / pause's optional argument: [] -> None (system.xml's <stop_kind>); ["smooth"] / ["quick"] -> the word; a
     percent 0-100 (a JSON number or its text) -> its text for RTI ("50"); a ValueError with the message for BAD_ARGS
-    otherwise (another word, a bool, NaN, outside 0-100, more than one argument)."""
+    otherwise (another word, a bool, NaN, outside 0-100, more than one argument, a number too big for a float, named
+    settings — an object — instead of a list: review V5, 2026-12-20)."""
     if not args:
         return None
+    if not isinstance(args, (list, tuple)):
+        raise ValueError(f"{command}: the stop kind must be smooth, quick or a percent 0-100 between them (0 = smooth, "
+                         f"100 = quick), or none for the robot's default — in a list; got {args!r}")
     if len(args) == 1:
         try:
             percent = stop_kind_percent(args[0])
@@ -2708,10 +2761,11 @@ def _stop_kind_arg(args, command):
 
 def _handle_stop(args, cid, conn):
     """stop [kind]. A stop is never refused (2026-12-11): an unknown kind stops with system.xml's <stop_kind>, and the
-    answer is BAD_ARGS once the stop is sent."""
+    answer is BAD_ARGS once the stop is sent. Whatever the argument (review V5, 2026-12-20: an object or a number too
+    big for a float left through handle_immediate's guard with BAD_ARGS and NO stop)."""
     try:
         kind, bad = _stop_kind_arg(args, "stop"), None
-    except ValueError as exc:
+    except Exception as exc:                   # noqa: BLE001 — any argument: the stop goes out all the same
         kind, bad = None, f"{exc} — the arm stopped with the robot's default kind"
     answers = [_rti_answer(w) for w in _stop_motion(cid, ask=True, kind=kind)]       # every waiter collected
     if bad is not None:
@@ -3066,7 +3120,8 @@ def _arg_telemetry_destination(v):
 _TELEMETRY_START = str(_sys["telemetry"]["destination"])    # what RTI starts with and what the stream goes back to
 _telemetry_by = None                    # the connection the UDP telemetry follows, or None
 _telemetry_to = None                    # its address: what RTI's destination must be while it is followed
-_telemetry_lock = threading.Lock()      # guards the two above; never held while asking RTI
+_telemetry_lock = threading.Lock()      # guards the two above; never held while WAITING for RTI's answer (the
+                                        # status watcher's re-send, no answer wanted, goes out under it: review V7)
 TELEMETRY_KEEP_S = 1.0                  # at most one re-send per this long when RTI's destination is not the reader's
 
 
@@ -3193,8 +3248,14 @@ def _keep_telemetry_subscription(now=None):
     now = time.monotonic() if now is None else now
     if _telemetry_status().get("destination") in (None, dest) or now - _telemetry_kept[0] < TELEMETRY_KEEP_S:
         return False
-    _telemetry_kept[0] = now
-    send_to_rti(f"set_telemetry_destination:{dest}", None, "TCP")
+    # Checked again and sent under the lock (review V7, 2026-12-20): the reader leaving, unsubscribing or an override
+    # in between sends its own destination only after this one — before, this re-send could follow it, and RTI kept
+    # streaming to a reader that had gone, with nobody left to send it back.
+    with _telemetry_lock:
+        if _telemetry_by is not conn or _telemetry_to != dest:
+            return False
+        _telemetry_kept[0] = now
+        send_to_rti(f"set_telemetry_destination:{dest}", None, "TCP")
     log_tcp.info("the UDP telemetry follows %s again: %s (RTI had another destination)", _client_origin(conn), dest)
     return True
 
@@ -4495,8 +4556,18 @@ def _submit_queued(cmd, args, msg, cid, conn):
     # timeout. A rejected (full-queue) command is unregistered again below.
     # Keyed by the id AS TEXT (review C15, 2026-11-20): the planner reports str(id) back (exec_commands), so a raw JSON
     # client's numeric id was acknowledged and then never completed or failed. Its completion carries the id as text.
+    # An id still in use by a queued command is refused (review G2, 2026-12-20): 7 and "7", or the same id from another
+    # session, replaced the first command's entry — its completion went to the wrong waiter or nowhere, and a QUEUE_FULL
+    # refusal of the second unregistered the FIRST (still queued, then no completion and no stop on a disconnect).
     with _pending_lock:
-        pending_client[str(cid)] = conn
+        in_use = str(cid) in pending_client
+        if not in_use:
+            pending_client[str(cid)] = conn
+    if in_use:
+        why = (f"command id {cid!r} is still in use by a queued command that has not finished: give each queued "
+               f"command an id of its own (robotclient does)")
+        _log_exec_reject(cid, "REJECTED", why, command=_fmt_command(cmd, args))
+        return reply(conn, {"id": cid, "status": "error", "code": "REJECTED", "message": why})
     try:
         motion_queue.put_nowait(queued)
     except Full:

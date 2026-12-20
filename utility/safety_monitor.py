@@ -52,7 +52,10 @@ WHAT IT CHECKS (per-joint keys are "J1:KEY".."J6:KEY", the joint's 1-based numbe
                   Since 2026-12-01 (TODO/gains_tuning_plan.md T0 decision 2, before the voltage limits go up) TWO
                   reactions: <overspeed> where the robot drives the arm (stop as shipped) and <overspeed_freedrive>
                   in IDLE / ACTIVE_ERROR (warn as shipped: 453 of 457 warnings in two weeks were joints moved by
-                  hand). The band runs in every mode; only the reaction follows the mode.
+                  hand). The band runs in every mode; only the reaction follows the mode. An excursion that warned
+                  (freedrive, or the switch on warn) is judged again with a fresh sustain window from the tick
+                  "stop" is in force (review V1, 2026-12-20): before, the warning had disarmed the joint until it
+                  came back under its ceiling, and a speed that stayed too high never stopped the arm.
   TRACKING        |commanded - measured| above a per-joint limit, in EXEC (where the commanded
                   position IS a position target). Catches a bump, a collision or a stall during
                   motion (a "position deviates from path" stop).
@@ -96,6 +99,8 @@ WHAT IT CHECKS (per-joint keys are "J1:KEY".."J6:KEY", the joint's 1-based numbe
                   torques); a commanded movement starts the count afresh. The limit is the one the drive holds now
                   (motor_config cfg_Ilim). On every recording kept of the arm, 525 joint records, it trips only on real
                   run-aways; nothing else reaches even one reversal at half the current. Mode off | warn | stop.
+                  A swing that warned (warn, or PD) is counted afresh from the tick "stop" is in force again (review
+                  V4, 2026-12-20: its count had passed SWING_REVERSALS, which fires only when it is reached).
   SELF_COLLISION  (2026-10-06) two links within the self-collision MONITOR margin on the measured pose — not computed
                   here: the collision WORKER process (self_collision_worker.py, utility/self_collision.py: the convex
                   pieces through coal, ~100 Hz on another core) writes rti['sc_hit'] / the pair / the gap, and this
@@ -430,6 +435,7 @@ class SafetyMonitor:
         self._sw_side, self._sw_rev, self._sw_age = z(np.int64), z(np.int64), z(np.int64)
         #   per joint: which way it last pushed (+1 / -1, 0 = not counted), the reversals since, the ticks since that push
         self._sw_counting = False                                 # some joint is counted
+        self._sw_warned = False                                   # some JOINT_SWING_WARNING may be live (review V4)
         self._k_sw = [joint_key(i, JOINT_SWING) for i in range(n)]
         self._k_sww = [joint_key(i, JOINT_SWING_WARNING) for i in range(n)]
         # CONTACT_WARNING / COLLISION(_WARNING): a fixed view of the external torque estimate (tcp['torque_external'],
@@ -702,6 +708,7 @@ class SafetyMonitor:
         self._sw_side[:] = 0
         self._sw_rev[:] = 0
         self._sw_counting = False
+        self._sw_warned = False
         self._sc_c, self._sc_armed, self._sc_live, self._sc_stale = 0, True, False, False
         self._sc_rebase = True
         self._collision_reset()
@@ -797,11 +804,13 @@ class SafetyMonitor:
             np.abs(self._v, out=self._f1)
             if self._pub:
                 np.copyto(self._pv_spd, self._f1)
-            hit = self._band(self._f1, -np.inf, self._v_trip, 0.0, self._v_ceiling,
-                             self._c_spd, self._a_spd, self._n_spd)
             # the reaction by mode (2026-12-01): the band itself runs in every mode, so an excursion that began in one
             # mode re-arms and its warning clears in the other
             speed_mode = self.speed_mode_passive if passive else self.speed_mode
+            if self._spd_warned and speed_mode == "stop":
+                self._spd_judge_again()           # warned under "warn", "stop" in force now (review V1, 2026-12-20)
+            hit = self._band(self._f1, -np.inf, self._v_trip, 0.0, self._v_ceiling,
+                             self._c_spd, self._a_spd, self._n_spd)
             if hit is not None and speed_mode == "warn":
                 self._spd_warned = self._warn(hit, self._a_spd, self._k_spdw, self._pk_spd, self._f1,
                                               OVERSPEED, "filtered speed", self._v_trip, per_s=True)
@@ -842,6 +851,8 @@ class SafetyMonitor:
             self._hold_osc_step()
         if self.check_swing:
             if mode in COMMAND_MODES:
+                if self._sw_warned and self.swing_mode == "stop" and not pd:
+                    self._swing_judge_again()     # warned under warn / PD, "stop" in force now (review V4, 2026-12-20)
                 fired = self._swing_step(fired)
                 if self._pub:
                     np.copyto(self._pv_sw, self._sw_rev)
@@ -1133,6 +1144,7 @@ class SafetyMonitor:
         if self.swing_mode == "warn" or pd:
             key = self._k_sww[i]
             self.warnings.add(key)
+            self._sw_warned = True
             self.details[key] = detail
             logger.warning(f"J{i + 1} swings (warn): {detail} — no stop ({'PD control' if pd else 'warn mode'})")
             return fired
@@ -1156,6 +1168,24 @@ class SafetyMonitor:
         for i in range(self.n):
             self._swing_end(i)
         self._sw_counting = False
+        self._sw_warned = False
+
+    def _swing_judge_again(self):
+        """Cold (review V4, 2026-12-20): JOINT_SWING's reaction is "stop" again — PD control back to PID, or the switch
+        from warn to stop — while swing warnings are live. A warned joint's reversals were counted past SWING_REVERSALS
+        and the check fires only on the tick the count reaches it: a swing that went on would never stop the arm. Each
+        warned joint is counted afresh — a push one way, the other way and back under the reaction now in force — and
+        its warning ends."""
+        for i in range(self.n):
+            key = self._k_sww[i]
+            if key not in self.warnings:
+                continue
+            self.warnings.discard(key)
+            self._sw_side[i] = 0
+            self._sw_rev[i] = 0
+            logger.warning(f"J{i + 1} {JOINT_SWING}: the reaction is stop now — the swing is counted afresh: a push one "
+                           f"way, the other way and back stops the arm")
+        self._sw_warned = False
 
     def mute_hold_osc(self, joint, seconds):
         """A tune on the q axis is a torque at its pitch: the playing joint's motor current swings on purpose (review
@@ -1515,6 +1545,27 @@ class SafetyMonitor:
             self.details[wkeys[i]] = f"{what} {k(values[i]):.2f} {unit} above the trip {k(trip[i]):.2f} {unit}"
             logger.warning(f"J{i + 1} {name} (warn): {self.details[wkeys[i]]} — no stop (warn mode)")
         return True
+
+    def _spd_judge_again(self):
+        """Cold (review V1, 2026-12-20): OVERSPEED's reaction in force is "stop" while warn-mode warnings are live — the
+        robot drives the arm again after freedrive / ACTIVE_ERROR (the passive modes have a reaction of their own), or
+        the switch went from warn to stop in the middle of an excursion. Under "stop" the check never warns, so a live
+        warning means exactly that change. Each warned joint was disarmed by its warning and would arm again only under
+        its ceiling: a speed that never came down would never stop the arm. Each is armed again with a fresh sustain
+        window from this tick and its warning ends (logged with the peak so far); still over the trip speed for the
+        sustain = OVERSPEED, the normal trip."""
+        for i in range(self.n):
+            key = self._k_spdw[i]
+            if key not in self.warnings:
+                continue
+            self.warnings.discard(key)
+            self._a_spd[i] = True
+            self._c_spd[i] = 0
+            logger.warning(f"J{i + 1} {OVERSPEED}: the reaction is stop now — the excursion warned so far (peak "
+                           f"{np.degrees(self._pk_spd[i]):.2f} deg/s, {100.0 * self._pk_spd[i] / self._v_ceiling[i]:.0f}% "
+                           f"of {np.degrees(self._v_ceiling[i]):.2f} deg/s) is judged again: still over the trip speed "
+                           f"for the sustain stops the arm")
+        self._spd_warned = False
 
     def _warn_track(self, armed, wkeys, peak, values, what, ref, per_s=False):
         """While a warn-mode warning is live: track the peak; clear it once re-armed (back under), logging the

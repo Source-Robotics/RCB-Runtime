@@ -11,6 +11,8 @@ text over the first's change), or one writer's half-written temporary file was r
         ...
         write_atomic(path, new_text)     # a temporary file of this process and thread, synced, then renamed in
 
+A copy of a file before an edit: write_backup(folder, stem, stamp, text) — never over another copy (review G6).
+
 The lock is a file in /dev/shm named after the file's absolute path (not next to the file: the config folder stays
 clean, and a lock taken on the file itself is lost when the rename replaces it). flock: every process and every thread
 that opens it waits for the holder; it goes when the holder ends, even if it crashed. Not re-entrant — a function that
@@ -51,6 +53,34 @@ def edit_lock(path, wait_s: float = WAIT_S):
         yield
     finally:
         os.close(fd)                     # closing the descriptor releases the lock
+
+
+def write_backup(folder, stem: str, stamp: str, text: str, suffix: str = ".xml"):
+    """A copy of a file's `text` in `folder` (made if missing) as <stem>.<stamp><suffix>, never over another backup: a
+    second one with the same stamp — two saves in the same second — gets <stem>.<stamp>.1<suffix>, .2, ... (review G6,
+    2026-12-20: the second save's copy replaced the first's, the only copy of the file as it was before both). Created
+    exclusively (O_EXCL); a copy that fails half-written is removed. -> its path (a pathlib.Path). OSError when it
+    cannot be written."""
+    from pathlib import Path
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    for n in range(1000):
+        path = folder / (f"{stem}.{stamp}{suffix}" if n == 0 else f"{stem}.{stamp}.{n}{suffix}")
+        try:
+            fh = open(path, "x", encoding="utf-8")
+        except FileExistsError:
+            continue
+        try:
+            with fh:
+                fh.write(text)
+        except BaseException:
+            try:
+                os.unlink(path)
+            except OSError:  # nosec B110 — the half-written copy is gone already; the first error is raised
+                pass
+            raise
+        return path
+    raise OSError(f"no free backup name for {stem}.{stamp} in {folder}")
 
 
 def write_atomic(path, text: str, encoding: str = "utf-8") -> None:

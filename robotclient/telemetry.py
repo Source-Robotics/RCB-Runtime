@@ -300,9 +300,11 @@ class TelemetryClient:
     def close(self) -> None:
         """Close the connection or the listening socket. Safe to call twice. A subscribed UDP reader first gives the
         packets back (`unsubscribe_telemetry`, so the next reader is not refused) and closes its command connection;
-        a robot that no longer answers is simply left — it takes the packets back itself when the connection ends."""
+        a robot that no longer answers is simply left — it takes the packets back itself when the connection ends.
+        A packet half read over TCP is dropped: the next `connect()` starts with the new stream's first packet."""
         cmd, self._cmd = self._cmd, None
         self.destination = None
+        self._buf.clear()           # review G7 (2026-12-20): kept, it was read as the start of the next stream's packet
         if cmd is not None:
             try:
                 if cmd.connected:

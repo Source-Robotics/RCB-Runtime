@@ -253,7 +253,7 @@ dashboard's view of the gripper's jaws and the self-collision geometry tool read
 them. The arm moves without them, and the system check says when they are
 missing. After an update of the runtime, `.venv/bin/python -m pip install -r
 requirements.txt` installs the version it names. Up to and including runtime
-5.0.0 the models were the folder `PAR6 Description` next to the repo, from
+5.1.0 the models were the folder `PAR6 Description` next to the repo, from
 `scripts/get_description.py`; nothing reads that folder any more.
 
 ### Python packages: which Python runs the robot
@@ -276,8 +276,14 @@ the system `python3` only when the repo has no `.venv` (an update that came with
 
 **The reference robot runs `autorun.service`** (in the repo since 2026-10-16: `systemd/autorun.service.in` and
 `systemd/autorun.sh.in`; `scripts/setup_system.sh` installs them). It starts `<repo>/../autorun.sh` as the robot's
-user, which starts `<repo>/.venv/bin/python3 supervisor.py` — and first, if an update was staged next to the repo (the folder
-`<repo>_PENDING` and the flag file `ready_to_swap.txt`), swaps it in, keeping the old folder as `<repo>_BACKUP`.
+user, which starts `<repo>/.venv/bin/python3 supervisor.py`. First the updater's start step runs (`rcb_update.py
+at-start`, the updater's own copy in `~/.local/share/rcb-runtime/bin/`, since 5.1.0): with an update prepared from the
+dashboard's Update card it puts the new version in place (`<repo>_PENDING` becomes `<repo>`, the old folder
+`<repo>_BACKUP`) and starts a watcher that goes back by itself if the new version does not start; with a "go back"
+asked for it swaps back; otherwise it does nothing, and a failure there never stops the runtime from starting
+(`updater/rcb_update.py` says what each step does). An update staged the older way by hand (the folder
+`<repo>_PENDING` and the flag file `ready_to_swap.txt` next to the repo) is still swapped in the same way; the updater
+never writes that flag.
 Drop-ins in `/etc/systemd/system/autorun.service.d/`: `memlock.conf` (`LimitMEMLOCK=infinity`: RTI locks its
 memory, so a memory shortage cannot stall the loop), `rtprio.conf` (`LimitRTPRIO=99`: RTI's real-time priority, also
 after a Python upgrade removed the capability — *Real-time priority*) and, optionally, `allowed-ips.conf` (`RCB_ALLOWED_IPS`; the
@@ -481,9 +487,9 @@ STM32F103 bootloader, with `tools/flash_motor_gui.py` as a web front-end on port
 
 Two files decide the robot's Python packages:
 
-- `requirements.txt`: what the runtime needs, by hand, each at the version verified on the robot (35 packages).
-- `requirements-lock.txt`: every package the robot box gets, at its exact version: those 35 and everything they pull
-  in (126 in all). It is made by the bundle build, never by hand.
+- `requirements.txt`: what the runtime needs, by hand, each at the version verified on the robot (36 packages).
+- `requirements-lock.txt`: every package the robot box gets, at its exact version: those 36 and everything they pull
+  in (127 in all). It is made by the bundle build, never by hand.
 
 `pyproject.toml` exists for project metadata and lightweight tooling; it is not a deployment source. All packages come
 from PyPI, the custom Source Robotics ones too (`release/extra-wheels.txt` lists any that cannot; none since

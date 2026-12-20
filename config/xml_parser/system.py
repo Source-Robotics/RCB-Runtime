@@ -44,7 +44,8 @@ STOP_KIND_PERCENT = {"smooth": 0.0, "quick": 100.0}
 def stop_kind_percent(kind) -> float:
     """A stop kind as a percent from smooth (0) to quick (100): "smooth" / "quick" (letter case and spaces around do not
     matter), or a number 0-100 — an int, a float, or its text ("50"). A ValueError for anything else: another word, a
-    bool, NaN / infinity, a number outside 0-100."""
+    bool, NaN / infinity, a number outside 0-100 (an int too big for a float too, review V5 2026-12-20: it raised
+    OverflowError)."""
     if isinstance(kind, bool):
         raise ValueError(f"the stop kind must be 'smooth', 'quick' or a number 0-100, got {kind!r}")
     if isinstance(kind, str):
@@ -58,7 +59,7 @@ def stop_kind_percent(kind) -> float:
     else:
         try:
             value = float(kind)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):     # OverflowError: an int too big for a float (review V5)
             raise ValueError(f"the stop kind must be 'smooth', 'quick' or a number 0-100, got {kind!r}") from None
     if not (math.isfinite(value) and 0.0 <= value <= 100.0):
         raise ValueError(f"the stop kind must be 'smooth', 'quick' or a number 0-100, got {kind!r}")

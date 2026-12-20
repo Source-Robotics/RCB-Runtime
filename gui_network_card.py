@@ -96,6 +96,13 @@ def conflict_text(st: dict) -> str:
             f"address as soon as no other device has it.")
 
 
+def _sentence(text: str) -> str:
+    """A check's message (utility/ethernet.py) as the dialog shows it: the first letter upper case, the rest exactly as
+    written, and a full stop. (2026-12-20: str.capitalize() made the rest lower case — "wi-fi", "dns", and the address
+    or server name the user typed.)"""
+    return text[:1].upper() + text[1:] + "."
+
+
 def address_help(name_url: str, mac: str) -> list[tuple[str, str]]:
     """The (?) next to the Ethernet setting: (heading, text) pairs."""
     return [
@@ -323,7 +330,7 @@ def add_network_card(is_visible=lambda: True):
             async def go():
                 err, name = eth.check_name(n_in.value)
                 if err:
-                    msg.set_text(err.capitalize() + ".")
+                    msg.set_text(_sentence(err))
                     return
                 dlg.close()
                 if name == old:
@@ -361,7 +368,7 @@ def add_network_card(is_visible=lambda: True):
                             value=lv.get("gateway", "")).classes("w-full")
             d_in = ui.input("DNS servers (usually the router's address; empty: none)",
                             value=", ".join(lv.get("dns") or [])).classes("w-full")
-            ui.label("Gateway and DNS are needed only to reach the internet (updates 'From the internet'). The box "
+            ui.label("Gateway and DNS are needed only to reach the internet (the Update card's 'Check online'). The box "
                      "first checks that no other device answers on the address. It uses the address at once and "
                      "goes back by itself after 2 minutes unless you press Keep from the new address."
                      + (" If the address changes, this page stops answering at the old one: open the new one."
@@ -373,7 +380,7 @@ def add_network_card(is_visible=lambda: True):
             async def go():
                 err, checked = eth.check_fixed(a_in.value, m_in.value, g_in.value, d_in.value)
                 if err:
-                    msg.set_text(err.capitalize() + ".")
+                    msg.set_text(_sentence(err))
                     return
                 dlg.close()
                 res = await guarded(eth.try_fixed, checked)

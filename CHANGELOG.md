@@ -20,6 +20,42 @@ What changed in each version of the RCB runtime. The newest version is at the to
   Joint Torque or External Wrench charts, which have neither. Such samples are now left out of the locked range.
   **Snapshot** in joint or TCP units opened nothing; it now shows every chart of those units, named Jerk, External
   Torque and External Wrench (World / Tool).
+- Safety monitor, overspeed and swing set to **stop**: a joint that had already been warned about (in freedrive, in PD
+  mode, or while the check was on warn) was not stopped when the reaction became stop with the excursion still going
+  on. Its warning now ends at that moment and the joint is judged again under stop (logged).
+- **Clear Errors** while the arm was still braking after an error cleared the drives during the brake, and a fault that
+  came before the brake ended was cleared with the old ones. The clear now waits for the brake to end and clears only
+  the errors there were when it was asked for.
+- **Enable** is refused while an encoder table is being written to a drive; the message says to enable once the write
+  has ended.
+- A `stop` whose argument the robot could not read (an object, or a number too big) was answered `BAD_ARGS` and the arm
+  did NOT stop. Every stop now goes out; the answer is still `BAD_ARGS`.
+- `rti_disconnect` left the joints in PD mode: gravity compensation could not be switched off, and PD could not be
+  switched back to PID, until the next `rti_connect`. Unpairing now switches back to PID.
+- A program's `subscribe_telemetry`: the robot's re-send of the reader's address could follow the reader leaving or a
+  `set_telemetry_destination`, and the packets went on to a reader that had gone. The re-send is now checked again at
+  the moment it goes out.
+- Taking control just after another program gave it up: that program's end reset the motion settings after the new
+  owner's first setting (its speed went back to 100 %). Control is now taken once that reset has finished.
+- A queued command with the same id as one still queued or running (`7` and `"7"` count as the same) is refused
+  (`REJECTED`, naming the id): the first one's completion removed the second's record, and if the program then
+  disconnected, its remaining move was not stopped. `robotclient` gives every command an id of its own.
+- Drive parameters tab, **Save to the XML**: parameters 15-17 are written as whole numbers, and a value that rounded
+  to 0 was saved (15 / 16: RTI then refused to start; 17: 0 means no voltage limit). It is now refused. The saved file
+  is checked as RTI checks it at start, and put back if that finds a new error, or if anything after the write fails
+  (before, a failure to read the file back left the new value in it). Backups made in the same second no longer
+  overwrite each other (system.xml's too).
+- `robotclient`: a command sent while the program reconnected could be written to the NEW connection, and a status
+  line the old connection read late replaced the new one's. Nothing of an old connection reaches the new one now.
+- `robotclient`: `latest_status()`, `wait_status()` and `on_status_change` hand out deep copies; changing a list or a
+  dict in one changed the client's own status. A command whose arguments JSON cannot hold raises `TypeError` as
+  before, but no longer leaves a pending entry behind.
+- `TelemetryClient` over TCP: after `close()` and `connect()` the first packet was made from a packet half read on the
+  old connection. `close()` now drops it.
+- Dashboard, Versions card: **Description package** says "not installed" when the models package is missing (it
+  showed only "—").
+- Dashboard, Network card: the name and address dialogs showed "wi-fi", "dns" and the typed address in lower case.
+  The address dialog now names the Update card's real button, **Check online**.
 
 ## [5.2.0] - 2026-12-19
 

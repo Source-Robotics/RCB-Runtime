@@ -1165,10 +1165,14 @@ class RTIModeHandler:
         return self.sub_state != 'control_active' and not self._ramp_on
 
     def disconnect(self):
-        """TCP rti_disconnect: drop the pairing entirely."""
+        """TCP rti_disconnect: drop the pairing entirely. PD control ends with the session (review V6, 2026-12-20): left
+        on, it refused the robot-wide gravity compensation off ("a PC's position commands are set to PD") and its own
+        switch back to PID ("no PC is connected") until the next rti_connect."""
         self.sub_state = None
         self.pc_addr = None
         self.stopping_counter = 0
+        if self.control_mode != "pid":
+            self._apply_control_mode("pid")
         logger.info("Unpaired")
 
     # ------------------------------------------------------------------ #

@@ -256,6 +256,47 @@ def tick_clear_countdown(
 # The keys latched when Clear Errors was pressed (review C3): set by note_clear (the dashboard's signal, RTI's
 # clear_errors command), wiped by tick_clear_countdown. None = wipe every key.
 _clear_snapshot = None
+# A Clear Errors that came while the arm still brakes (review V2, 2026-12-20): its keys are noted (_clear_snapshot), its
+# CAN clear and settle wait until the brake is over — then the error pass carries it out (take_pending_clear). `rearm`:
+# RTI's clear_errors command asked for it, whose clear also arms the drives' fault captures again.
+_clear_pending = False
+_clear_pending_rearm = False
+
+
+def request_clear(latched_errors, waits: bool = False, rearm: bool = False) -> bool:
+    """A Clear Errors came — RTI's clear_errors command or the dashboard's signal (review V2, 2026-12-20). What is latched
+    NOW is noted (note_clear: only that is wiped after the settle; a fault that latches later stays); latched_errors
+    None = every key, as before. -> True: carry it out now (the CAN clear, the settle). False while the arm still brakes
+    (`waits`): it waits, and the error pass carries it out once the brake is over, with the keys noted here.
+
+    Before, the command started its settle at once — it could wipe the latch in the middle of the brake, leaving the
+    robot DISABLED in the old mode without ever reaching ACTIVE_ERROR — and the signal, left set until the brake was
+    over, noted the keys only then: a fault that latched during the brake was wiped with the others."""
+    global _clear_snapshot, _clear_pending, _clear_pending_rearm
+    if latched_errors is None:
+        _clear_snapshot = None
+    else:
+        note_clear(latched_errors)
+    if waits:
+        if not _clear_pending:
+            logger.info("Clear Errors waits until the arm has braked; it clears what is latched now: %s",
+                        ", ".join(sorted(_clear_snapshot)) if _clear_snapshot else "every error")
+        _clear_pending = True
+        _clear_pending_rearm = _clear_pending_rearm or rearm
+        return False
+    _clear_pending = _clear_pending_rearm = False   # carried out now: a clear that waited goes with it
+    return True
+
+
+def take_pending_clear(waits: bool):
+    """The error pass, every tick: None, or — once, when the brake is over (not `waits`) — whether the Clear Errors that
+    waited asked for the fault captures to be armed again (bool). Cold: one test while none waits."""
+    global _clear_pending, _clear_pending_rearm
+    if not _clear_pending or waits:
+        return None
+    rearm = _clear_pending_rearm
+    _clear_pending = _clear_pending_rearm = False
+    return rearm
 
 
 def note_clear(latched_errors):
@@ -711,30 +752,39 @@ def check_errors(
 # ---------------------------------------------------------------------------
 
 def _handle_clear_signal(shared_data, Motor, Motor_errors_data, joint_num, clear_error_countdown,
-                         Gripper_data, active_CAN_gripper, latched_errors=None, quiet_bus=False):
-    """The clear-error signal: send the CAN clear to the errored motors, remember what is latched now (review C3: only
-    that is wiped after the settle) and start the settle countdown. Returns the countdown (unchanged when there was no
-    signal). quiet_bus (review C4, 2026-11-20: a maintenance mode — FLASHING): the latch only, no CAN clear."""
-    global _clear_snapshot
-    # ── Clear-error signal: send CAN clear to errored motors, start settle countdown ──
+                         Gripper_data, active_CAN_gripper, latched_errors=None, quiet_bus=False, waits=False,
+                         on_clear=None):
+    """The clear-error signal: remember what is latched now (review C3: only that is wiped after the settle), send the
+    CAN clear to the errored motors and start the settle countdown. Returns the countdown (unchanged when nothing was
+    carried out). quiet_bus (review C4, 2026-11-20: a maintenance mode — FLASHING): the latch only, no CAN clear.
+    waits (review V2, 2026-12-20): the arm still brakes — the signal is taken and its keys noted now, the CAN clear and
+    the settle wait (request_clear); a Clear Errors that waited (this signal or RTI's command) is carried out here on
+    the first tick the brake is over. on_clear(rearm): called when one is carried out (RTI: the command's clear arms the
+    drives' fault captures again)."""
+    # ── Clear-error signal: note the latch now; CAN clear + settle now, or once the brake is over ──
     if shared_data.clear_error_signal.get() == "1":
-        if latched_errors is not None:
-            note_clear(latched_errors)
-        else:
-            _clear_snapshot = None              # no latch passed: wipe every key, as before
-        if not quiet_bus:
-            send_clear_errors(
-                shared_data, Motor, Motor_errors_data, joint_num, CLEAR_ERROR_SEND_REPEATS,
-                Gripper_data=Gripper_data, active_CAN_gripper=active_CAN_gripper,
-            )
-        clear_error_countdown = CLEAR_ERROR_SETTLE_TICKS
         shared_data.clear_error_signal.set("0")
-        logger.info(
-            "the latch is cleared after the settle — no CAN clear sent: the bus stays quiet in a maintenance mode"
-            if quiet_bus else
-            f"CAN clear sent to errored motors. "
-            f"Settling for {CLEAR_ERROR_SETTLE_TICKS} ticks before wiping latch."
+        rearm = _clear_pending_rearm              # a command's clear that waited is carried out with this one
+        if not request_clear(latched_errors, waits):
+            return clear_error_countdown
+    else:
+        rearm = take_pending_clear(waits)
+        if rearm is None:
+            return clear_error_countdown
+    if not quiet_bus:
+        send_clear_errors(
+            shared_data, Motor, Motor_errors_data, joint_num, CLEAR_ERROR_SEND_REPEATS,
+            Gripper_data=Gripper_data, active_CAN_gripper=active_CAN_gripper,
         )
+    clear_error_countdown = CLEAR_ERROR_SETTLE_TICKS
+    logger.info(
+        "the latch is cleared after the settle — no CAN clear sent: the bus stays quiet in a maintenance mode"
+        if quiet_bus else
+        f"CAN clear sent to errored motors. "
+        f"Settling for {CLEAR_ERROR_SETTLE_TICKS} ticks before wiping latch."
+    )
+    if on_clear is not None:
+        on_clear(rearm)
     return clear_error_countdown
 
 
@@ -1020,6 +1070,7 @@ def process_errors_tick(
     process_hung: tuple = (),
     brake_first=None,
     clear_waits: bool = False,
+    on_clear=None,
 ) -> tuple:
     """Run one tick of error processing in the RTI superloop.
 
@@ -1050,16 +1101,21 @@ def process_errors_tick(
         brake_first:            (mode, latched_errors) -> bool, or None (2026-12-12): asked while a hard error is
                                 latched outside ACTIVE_ERROR; True keeps the mode this tick, its handler braking before
                                 the hold (RTI passes brake_before_hold). None: ACTIVE_ERROR at once.
-        clear_waits:            True while that brake runs: a Clear Errors waits (its signal stays set) until the brake
-                                has ended in ACTIVE_ERROR, so a stopped program never stays behind in its mode.
+        clear_waits:            True while that brake runs: a Clear Errors waits until the brake has ended in
+                                ACTIVE_ERROR, so a stopped program never stays behind in its mode. Since review V2
+                                (2026-12-20) the signal is taken at once and what is latched then is noted (a fault
+                                that latches during the brake stays); RTI's clear_errors command waits the same way
+                                (request_clear). The one that waited is carried out the first tick the brake is over.
+        on_clear:               on_clear(rearm), or None: called when a Clear Errors is carried out here — rearm =
+                                RTI's command asked for the drives' fault captures to be armed again (RTI.py).
 
     Returns:
         (clear_error_countdown, latched_errors, error_metadata, current_mode)
     """
-    if not clear_waits:
-        clear_error_countdown = _handle_clear_signal(shared_data, Motor, Motor_errors_data, joint_num,
-                                                     clear_error_countdown, Gripper_data, active_CAN_gripper,
-                                                     latched_errors, quiet_bus=current_mode in MAINTENANCE_MODES)
+    clear_error_countdown = _handle_clear_signal(shared_data, Motor, Motor_errors_data, joint_num,
+                                                 clear_error_countdown, Gripper_data, active_CAN_gripper,
+                                                 latched_errors, quiet_bus=current_mode in MAINTENANCE_MODES,
+                                                 waits=clear_waits, on_clear=on_clear)
 
     # ── Settle countdown: wipe latch only after N clean verification ticks ──
     clear_error_countdown, latched_errors = tick_clear_countdown(
