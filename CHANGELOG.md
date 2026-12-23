@@ -13,6 +13,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+## [5.2.2] - 2026-12-23
+
 ### Fixed
 
 - PD gains tab: a hold no longer sets the robot's joint swing check from stop to warn for every program. In PD control the
