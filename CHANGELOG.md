@@ -27,6 +27,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
   recording with the drives' PD law.
 - Homing records how far each joint really moved when it backed off its endstop: in `RTI.log` and in
   `temp_data/homing_arms.json` (`backed_off`, motor ticks). Homing itself works as before.
+- `api_tests/76_external_torque.py --low / --high`: one joint moves between two angles instead of ± its amplitude, to
+  measure it near its top speed. With `--joints 5 --low -88 --high 83` J5 moves at up to about 340 deg/s (169 before).
+  A run whose moves take longer than the 60 s capture now says so and fails: its last moves were not recorded.
 
 ### Changed
 
