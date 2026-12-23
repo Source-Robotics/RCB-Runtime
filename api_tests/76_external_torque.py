@@ -28,6 +28,11 @@ THE ANALYSIS, per capture (the joint that moved, and every joint while it moved)
 
     .venv/bin/python api_tests/76_external_torque.py --go                        # every joint, 20/50/100 %
     .venv/bin/python api_tests/76_external_torque.py --go --joints 1,2 --push 15
+    .venv/bin/python api_tests/76_external_torque.py --go --joints 5 --low -88 --high 83 --speeds 10,50,100
+        ONE joint the long way, to HIGH, to LOW and back (deg) instead of +-its amplitude: its top speed. J5 reaches
+        ~340 deg/s there (the simulated arm, 2026-12-23: 344, 1.7 deg behind its target at most); +-25 deg reaches 169
+        of its 441, and friction at speed is not known above what was driven. A joint's moves have to fit into its
+        capture (60 s): J5's long way at 10,50,100 % takes ~40 s, at 5,50,100 % too long - it says so and exits 1
     .venv/bin/python api_tests/76_external_torque.py --reanalyse temp_data/external_torque/20261016_130000
     .venv/bin/python api_tests/76_external_torque.py --reanalyse FOLDER --recompute   # the estimate recomputed offline
         from the recorded inputs with today's code (when the robot ran an older one — e.g. before a fix)
@@ -62,6 +67,25 @@ STILL_RAD_S = math.radians(0.5)
 DOMINANT = 0.1
 GAINS = (25.0, 50.0, 100.0)
 OUT_DIR = os.path.join(ROOT, "temp_data", "external_torque")
+CAPTURE_S = 60.0               # one joint's capture; its moves must fit (a speed of 5 % takes 20 x the time of 100 %)
+
+
+def move_targets(start_deg, amp_deg, span=None):
+    """One joint's three targets (deg) at one speed: out, across, back to the start. span = (low, high): to HIGH, to
+    LOW and back instead of +-amp_deg around the start (--low / --high)."""
+    if span is None:
+        return [start_deg + amp_deg, start_deg - amp_deg, start_deg]
+    return [float(span[1]), float(span[0]), start_deg]
+
+
+def span_of(low, high, joints):
+    """(low, high) of --low / --high, None without them; ValueError unless both are given, low < high and --joints
+    names ONE joint (every joint has its own range)."""
+    if low is None and high is None:
+        return None
+    if low is None or high is None or not low < high or len(joints) != 1:
+        raise ValueError("--low and --high go together, LOW below HIGH, with ONE joint in --joints")
+    return float(low), float(high)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -286,22 +310,29 @@ def run_arm(args):
     os.makedirs(folder, exist_ok=True)
     joints = [int(x) for x in args.joints.split(",") if x.strip()]
     speeds = [float(x) for x in args.speeds.split(",") if x.strip()]
+    span = span_of(args.low, args.high, joints)
+    cut = []
     try:
         prepare_exec(robot, args)
         goto_start(robot, args)
         for j in joints:
             name = f"ext_j{j}"
             before = set(glob.glob(os.path.join(str(TEMP_DATA_DIR), "captures", f"*_{name}.npz")))
-            robot.capture_telemetry(60.0, name)
+            robot.capture_telemetry(CAPTURE_S, name)
+            started = time.monotonic()
             time.sleep(1.0)
             for sp in speeds:
                 target = list(START_POSE_DEG)
-                for sign in (+1.0, -1.0, 0.0):
-                    target[j - 1] = START_POSE_DEG[j - 1] + sign * AMP_DEG[j]
+                for angle in move_targets(START_POSE_DEG[j - 1], AMP_DEG[j], span):
+                    target[j - 1] = angle
                     print(f"  J{j} -> {target[j - 1]:.1f} deg at {sp:g} %")
                     robot.move_joints(list(target), speed=sp, timeout=args.timeout)
                     robot.wait_idle(timeout=args.timeout)
                     time.sleep(0.5)
+            if time.monotonic() - started > CAPTURE_S:
+                cut.append(j)
+                print(f"!!! J{j}: its moves took longer than the capture's {CAPTURE_S:g} s - their end is NOT recorded. "
+                      f"Fewer or faster --speeds.")
             robot.stop_capture()
             path = _capture_file(name, before)
             if path is None:
@@ -328,7 +359,7 @@ def run_arm(args):
         print(f"The robot is not DISABLED: the analysis waits (it replays the observer over every tick — CPU that "
               f"slows RTI on this Pi). Disable the arm, then:\n  .venv/bin/python api_tests/76_external_torque.py "
               f"--reanalyse {os.path.relpath(folder, ROOT)}")
-    return 0
+    return 1 if cut else 0
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -457,6 +488,19 @@ def selftest():
     check("a capture's pre-roll (another joint's own motion before it) is left out: J1 during J2's capture reads under "
           "0.05 Nm, where counting every moving tick reads its own missing friction (> 0.1)",
           r5["joints"]["J1"]["moving"]["p99"] < 0.05 and j1_all > 0.1, (r5["joints"]["J1"]["moving"], j1_all))
+    check("a joint's moves: +-its amplitude around the start and back; with --low / --high to HIGH, to LOW and back",
+          move_targets(-40.0, 25.0) == [-15.0, -65.0, -40.0] and move_targets(-40.0, 25.0, (-88.0, 83.0)) == [83.0, -88.0, -40.0])
+
+    def refused(low, high, joints):
+        try:
+            span_of(low, high, joints)
+        except ValueError:
+            return True
+        return False
+    check("--low / --high: both, LOW below HIGH, ONE joint - anything else is refused; without them the amplitudes",
+          span_of(-88.0, 83.0, [5]) == (-88.0, 83.0) and span_of(None, None, [1, 2, 3]) is None
+          and refused(-88.0, None, [5]) and refused(None, 83.0, [5]) and refused(83.0, -88.0, [5])
+          and refused(10.0, 10.0, [5]) and refused(-88.0, 83.0, [4, 5]) and refused(-88.0, 83.0, []))
     print(f"\n{len(fails)} failed" + (f": {fails}" if fails else " - all passed"))
     return 1 if fails else 0
 
@@ -467,6 +511,9 @@ def main():
     p = parser("76: the external torque estimate on the arm — its floor when nothing touches it")
     p.add_argument("--joints", default="1,2,3,4,5,6")
     p.add_argument("--speeds", default="20,50,100", help="joint speed percents")
+    p.add_argument("--low", type=float, help="with --high and ONE joint in --joints: it moves to HIGH, to LOW and "
+                                             "back (deg) instead of +-its amplitude - the long way, for its top speed")
+    p.add_argument("--high", type=float)
     p.add_argument("--push", type=float, default=0.0, help="seconds of a hand-push capture at the end (0 = none)")
     p.add_argument("--reanalyse", metavar="FOLDER", help="analyse saved captures (the arm DISABLED)")
     p.add_argument("--recompute", action="store_true",
@@ -481,8 +528,14 @@ def main():
             return 2
         analyse_folder(args.reanalyse, recompute=args.recompute)
         return 0
+    names = [x.strip() for x in args.joints.split(",") if x.strip()]
+    try:
+        span = span_of(args.low, args.high, names)
+    except ValueError as exc:
+        p.error(str(exc))
     if not args.go:
-        print("DRY RUN: would move each joint of --joints +-its amplitude at --speeds and back, capturing every tick. "
+        way = f"J{names[0]} to {span[1]:g}, to {span[0]:g} deg" if span else "each joint of --joints +-its amplitude"
+        print(f"DRY RUN: would move {way} at --speeds and back, capturing every tick. "
               "Re-run with --go (workspace clear, nothing touching the arm).")
         return 0
     return run_arm(args)

@@ -13,6 +13,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+### Added
+
+- `api_tests/76_external_torque.py --low / --high`: one joint moves between two angles instead of ± its amplitude, to
+  measure it near its top speed. With `--joints 5 --low -88 --high 83` J5 moves at up to about 340 deg/s (169 before).
+  A run whose moves take longer than the 60 s capture now says so and fails: its last moves were not recorded.
+
 ### Changed
 
 - PAR6's J5 friction is 0.120 Nm + 0.009 Nm·s/rad (was 0.104 + 0.041), measured on three arms up to 169 deg/s. The
