@@ -13,6 +13,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+### Changed
+
+- PAR6's J5 friction is 0.120 Nm + 0.009 Nm·s/rad (was 0.104 + 0.041), measured on three arms up to 169 deg/s. The
+  friction feedforward and the external torque estimate use it: at J5's top speed it now gives 0.19 Nm, before 0.42.
+  Freedrive's friction compensation for J5 stays zero.
+
 ## [5.2.2] - 2026-12-23
 
 ### Fixed
