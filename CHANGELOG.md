@@ -22,6 +22,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
   most 1.5 s.
 - Raw JSON clients: a command id used again after a stop or a disconnect had dropped its command. A late report of the
   dropped command completed the new one before it had run. `robotclient` never uses an id twice.
+- Test scripts 66, 68, 69, 73 and 74: reading a saved recording back (`--reanalyse`) lost every binary telemetry packet
+  that held a newline byte, a third to a half of the samples, so move durations and start delays came out wrong. A
+  recording now reads back whole, one saved before this fix too: a run's `.npz` written by the old reader is built
+  again from its `.raw`.
 
 ## [5.2.1] - 2026-12-20
 

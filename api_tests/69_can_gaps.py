@@ -84,7 +84,7 @@ import numpy as np
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _tracking_common import Capture, robot_enabled  # noqa: E402
+from _tracking_common import Capture, read_packets, robot_enabled  # noqa: E402
 from config.cpu_cores import GENERAL_CPU_CORES  # noqa: E402
 from utility.loop_delay import (CMD_DATA_PACK_1, CMD_DATA_PACK_PD, JOINT_NODES, RESP_DATA_PACK_1,  # noqa: E402
                                 _stats, candump_gaps, loop_delay_per_joint, node_frames, parse_candump,
@@ -1106,8 +1106,7 @@ def _clean(o):
 def analyse_saved(folder):
     with open(os.path.join(folder, "run.json")) as fh:
         run = json.load(fh)
-    with open(os.path.join(folder, "telemetry.raw"), "rb") as fh:
-        d = to_rows(fh.read().split(b"\n"))
+    d = to_rows(read_packets(os.path.join(folder, "telemetry.raw")))
     with open(os.path.join(folder, "can0.log")) as fh:
         c = parse_candump(fh)
     rep = analyse(run, d, c)

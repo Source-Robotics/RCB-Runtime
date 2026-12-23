@@ -407,10 +407,10 @@ def save_raw(stamp, case, raw, tick0, q0, target, a_lim, j_lim, kind, evt_tick):
 def reanalyse(path):
     """A saved case analysed again (no robot)."""
     import json
-    from _tracking_common import to_arrays
+    from _tracking_common import read_packets, to_arrays
     stem = path[:-5] if path.endswith(".json") else path[:-4] if path.endswith(".raw") else path
     meta = json.load(open(stem + ".json"))
-    d = to_arrays(open(stem + ".raw", "rb").read().split(b"\n"))
+    d = to_arrays(read_packets(stem + ".raw"))
     if meta["tick0"] is not None:
         keep = d["tick"] > meta["tick0"]
         d = {k: v[keep] for k, v in d.items()}

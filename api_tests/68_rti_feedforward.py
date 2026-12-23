@@ -79,7 +79,7 @@ import numpy as np
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
-from _tracking_common import Capture, to_arrays, best_delay, robot_enabled  # noqa: E402
+from _tracking_common import Capture, to_arrays, best_delay, robot_enabled, run_arrays  # noqa: E402
 
 RECIPE = "tracking"
 SENDERS = {                       # name: (lo Hz, hi Hz, soft, send times, robot-clocked)
@@ -609,15 +609,9 @@ def run_session(args, cfg, senders, set_order):
 def analyse_saved(json_path):
     run = json.load(open(json_path))
     stem = json_path[:-5]
-    if os.path.exists(stem + ".npz"):
-        raw = np.load(stem + ".npz")
-        d = {k: raw[k] for k in raw.files}
-    else:
-        with open(stem + ".raw", "rb") as fh:
-            d = to_arrays(fh.read().split(b"\n"))
-        np.savez_compressed(stem + ".npz", **d)
+    d = run_arrays(stem)
     moves = analyse(d, run["records"], float(run.get("delta_t", 0.004)))
-    senders = list(dict.fromkeys(r["sender"] for r in run["records"]))
+    senders =list(dict.fromkeys(r["sender"] for r in run["records"]))
     print_report(moves, senders, run["set_labels"], f"=== {json_path} ===")
     run.update({"moves": moves, "analysed": True})
     with open(stem + "_reanalysed.json", "w") as fh:

@@ -177,11 +177,11 @@ def run_cycle(robot, cap, q0_deg, target_deg, speed, hold_s):
 
 
 def reanalyse(run_dir):
-    from _tracking_common import to_arrays
+    from _tracking_common import read_packets, to_arrays
     meta = json.load(open(os.path.join(run_dir, "run.json")))
     rows = []
     for c in meta["cycles"]:
-        d = to_arrays(open(os.path.join(run_dir, c["file"]), "rb").read().split(b"\n"))
+        d = to_arrays(read_packets(os.path.join(run_dir, c["file"])))
         if c["tick0"] is not None:
             keep = d["tick"] > c["tick0"]
             d = {k: v[keep] for k, v in d.items()}

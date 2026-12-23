@@ -80,7 +80,7 @@ import numpy as np
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
 from _tracking_common import (Capture, to_arrays, best_delay, robot_enabled, TELEMETRY_PORT,  # noqa: E402,F401
-                              NEED, OPTIONAL, DELAY_MAX_S, DELAY_STEP_S, DELAY_COARSE_S)
+                              NEED, OPTIONAL, DELAY_MAX_S, DELAY_STEP_S, DELAY_COARSE_S, run_arrays)
 
 RECIPE = "tracking"
 GAIN_KEYS = ("KPP", "KPV", "KIV", "KIIQ", "KPIQ")
@@ -758,13 +758,7 @@ def analyse_saved(json_path):
     """Parse (.raw -> .npz once), analyse and report a saved run; the metrics go into <run>_reanalysed.json."""
     run = json.load(open(json_path))
     stem = json_path[:-5]
-    if os.path.exists(stem + ".npz"):
-        raw = np.load(stem + ".npz")
-        d = {k: raw[k] for k in raw.files}
-    else:
-        with open(stem + ".raw", "rb") as fh:
-            d = to_arrays(fh.read().split(b"\n"))
-        np.savez_compressed(stem + ".npz", **d)
+    d = run_arrays(stem)
     moves = analyse(d, run["records"], float(run.get("delta_t", 0.004)))
     summ = summarise(moves)
     names = [n for n in run["set_names"] if n in summ]
