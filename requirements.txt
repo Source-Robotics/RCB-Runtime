@@ -1,6 +1,8 @@
 # RCB Control Runtime Python dependencies
-# Created: 2026-06-29 UTC; last reviewed: 2026-12-19 UTC.
+# Created: 2026-06-29 UTC; last reviewed: 2026-12-24 UTC.
 #
+# 2026-12-24 — + fastapi 0.166.0 (it came with nicegui, same version as in requirements-lock.txt): the dashboard now
+#   imports it by name, to empty its route-function caches when a page closes (gui_page_lifecycle.py).
 # 2026-12-19 — + source-robotics-descriptions 3.1.0: the robot models (URDFs + meshes), installed with the rest and
 #   carried in the release bundle as a wheel, instead of scripts/get_description.py and the bundle's description
 #   folder (the last section). requirements-lock.txt pins it too (it has no dependencies).
@@ -80,6 +82,7 @@ pyzmq==27.0.0                                    # ZMQ IPC between processes
 
 # ── GUI ──────────────────────────────────────────────────────────────────────
 nicegui==3.3.1                                   # web dashboard on :8081
+fastapi==0.166.0                                 # nicegui's web framework; its route caches are emptied by name
 
 # ── CAN bus ──────────────────────────────────────────────────────────────────
 python-can==4.5.0                                # imports as `can`

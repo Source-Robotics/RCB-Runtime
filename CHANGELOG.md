@@ -50,6 +50,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
   before), and a pause or resume whose braking the acceleration check had to trim no longer loses half of it. Stopping
   distances are unchanged (within 0.003 deg in 29 of 30 measured cases; one smooth stop ends 0.3 deg later instead of
   being cut short).
+- The dashboard no longer keeps 12-14 MB of memory for every page load (a reload or a closed browser tab). A page with
+  an upload button stayed in the web library's caches for good, so a browser reloading the page every half minute
+  used up the robot computer's memory within hours; a closed page is now freed within about 30 s.
 
 ## [5.2.2] - 2026-12-23
 
