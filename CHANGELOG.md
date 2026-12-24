@@ -33,6 +33,16 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - PAR6's J5 friction is 0.120 Nm + 0.009 Nm·s/rad (was 0.104 + 0.041), measured on three arms up to 169 deg/s. The
   friction feedforward and the external torque estimate use it: at J5's top speed it now gives 0.19 Nm, before 0.42.
   Freedrive's friction compensation for J5 stays zero.
+- The signal filters the runtime ships with (`config/filters.xml`), measured on recorded moves of every joint: speed
+  `dema` 16 ms (was `butter2` 10.1 ms), acceleration `butter2` 32 ms (was `dema` 5.1 ms), jerk `ema2` 30 ms (was `ema`
+  135.1 ms), torque `ema` 8 ms (was `ema` 100.1 ms), tool acceleration no filter (was `ema` 24.6 ms). The filtered
+  speed no longer trails the real speed by 14 ms and the filtered torque no longer by 98 ms. The overspeed check, the
+  external torque estimate and freedrive's friction compensation read the filtered speed. At an update, a value
+  that was changed on the box stays as it is.
+- The dashboard's Tune Filters tab, and the notes a save writes beside each filter in `config/filters.xml`, no longer
+  say that acceleration needs no filter and that the tool's acceleration needs one of its own: with the measured
+  filters above it is the other way round. The file's header now names the reason for each shipped value and how
+  late the filtered acceleration (about 50 ms) and jerk (about 100 ms) are.
 
 ### Fixed
 

@@ -23,10 +23,10 @@ from utility.signal_filters import FILTER_KINDS
 # What each signal feeds, and how many filter poles it needs: signal -> (shared-memory field, why).
 SIGNAL_INFO = {
     'speed':         ('joint_speed_filtered',        'measured on CAN (0 diffs) — 1 pole is plenty'),
-    'accel':         ('joint_acceleration_filtered', '1 diff, but its filtered-speed input already supplies the pole — "none" is usually right'),
+    'accel':         ('joint_acceleration_filtered', '1 diff — its own 2-pole filter measured best on recorded moves (2026-12-23), whatever the speed filter'),
     'jerk':          ('joint_jerk_filtered',         '2 diffs — NEEDS 2 poles (ema2/butter2/savgol). A single ema cannot fix jerk at any tau'),
     'torque':        ('joint_torque_filtered',       'measured (0 diffs) — 1 pole. (torque_external has its own smoothing: the momentum observer)'),
-    'tcp_accel':     ('TCP_acceleration_filtered',   'Cartesian accel; its J̇·q̇ term is quadratic in velocity so it needs its own low-pass'),
+    'tcp_accel':     ('TCP_acceleration_filtered',   'Cartesian accel, built from the FILTERED joint values — once those are filtered, a filter here only adds delay'),
     'gripper_speed': ('gripper_joint_speed_filtered', 'measured (0 diffs) — 1 pole'),
 }
 KIND_INFO = {       # filter kind -> what it is and which parameters it needs
@@ -49,10 +49,10 @@ DEFAULT_TAU, DEFAULT_WINDOW, DEFAULT_POLY = 0.0246, 5, 2     # what a field show
 # kept untouched by the save, and remains the real documentation.
 XML_HINTS = {
     'speed':         'measured (0 diffs): 1 pole is plenty',
-    'accel':         'input already carries speed\'s pole; "none" measured BEST',
+    'accel':         '1 diff: its own 2-pole filter measured best on moves (2026-12-23), whatever the speed filter',
     'jerk':          '2 diffs: needs 2 POLES (ema2/butter2/savgol) - 1-pole ema cannot fix it at any tau',
     'torque':        'measured (0 diffs): 1 pole. torque_external is smoothed by its observer, not by this',
-    'tcp_accel':     'Cartesian accel; its Jdot*qdot term is quadratic in velocity',
+    'tcp_accel':     'Cartesian accel from the FILTERED joint values: once those are filtered, a filter here only adds delay',
     'gripper_speed': 'measured (0 diffs): 1 pole',
 }
 SAVED_STATUS = 'Saved and asked RTI to reload — no restart needed'

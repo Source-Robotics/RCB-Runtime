@@ -537,8 +537,8 @@ def setup(joints: int = 6, force_reinit: bool = False):
         ("TCP_speed_filtered",         np.float64, 6),
         # TCP spatial acceleration [ax,ay,az, alx,aly,alz], world frame. _raw from raw joint
         # inputs; _filtered = analytic J·q̈_f + J̇·q̇_f through the 'tcp_accel' filter (config/
-        # filters.xml) — the J̇·q̇ term is quadratic in velocity so it needs its own low-pass
-        # even on filtered joint inputs.
+        # filters.xml; 'none' as shipped: with the joint acceleration filtered, one more only
+        # made it later, measured 2026-12-23).
         ("TCP_acceleration_raw",       np.float64, 6),
         ("TCP_acceleration_filtered",  np.float64, 6),
         ("jacobian_sigma_min",         np.float64, 1),
