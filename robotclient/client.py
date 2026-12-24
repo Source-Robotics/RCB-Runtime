@@ -473,7 +473,8 @@ class RobotClient:
             latched), `errors` (the latched
             error keys) and `error_details` (as `errors()` returns them),
             `control_holder`, `exec_paused` and `exec_stopping` (1 while a program
-            is paused or brakes for a stop), `queue_depth` (queued moves not started
+            is paused or brakes for a stop), `speed_override` (the speed override,
+            in %), `queue_depth` (queued moves not started
             yet), `active_command`, `motion_aborted` (why new moves are refused, or
             `None`), `recipe`, `payload` (`mass` in kilograms, `com` in metres),
             `joint_test`, `free_joint` and `hall_check`. Every field, with its
@@ -3378,6 +3379,75 @@ class RobotClient:
             >>> robot.wait_idle()
         """
         self._state_change("resume", wait, lambda s: not s.get("exec_paused"))
+
+    def set_speed_override(self, percent: float) -> dict:
+        """Slow down every queued move, the one in progress included.
+
+        The speed override is a share of the speed each move was planned with. At
+        50 % a program takes twice as long along the same path, with half the speed
+        and a quarter of the acceleration: the same motion as if every move had been
+        sent with half its `speed`. 100 % is the program as written. The override
+        never makes a move faster than that.
+
+        It acts at once. While a move runs, the arm slows down or speeds up along its
+        path, within the robot's EXEC acceleration and jerk limits. It covers the
+        queued moves of every client: joint moves, straight lines, arcs, circles and
+        splines, blended or not. It leaves jogging, RTI and SOFT_RTI streaming, homing
+        and the gripper's own motion as they are, and a queued `delay()` keeps its
+        time. `pause()` and `stop()` brake as always; `resume()` returns to the
+        override, not to full speed.
+
+        The setting is the robot's, not this client's. It lasts until it is changed or
+        the robot's control loop restarts. Any client may lower it. Raising it is for
+        the client that holds control, or for any client while nobody holds it.
+
+        Args:
+            percent: The share of the planned speed, in %: from 1 to 100. To stand
+                still, use `pause()`.
+
+        Defaults:
+            100 %, set each time the robot's control loop starts.
+
+        Returns:
+            `{"speed_override": percent}`: the value the robot took, in %.
+
+        Raises:
+            CommandRejected: The robot refused it: `percent` is not from 1 to 100,
+                or it is higher than the value in force while another client holds
+                control. Or RTI refused it or did not answer within 1 s (`Errors:`).
+            RobotTimeout: The robot did not answer within 5 s.
+            RobotConnectionError: The client is not connected.
+            ValueError: `percent` cannot be read as a number, for example `"slow"`.
+                Nothing is sent.
+            TypeError: `percent` is `None` or another type that is no number.
+                Nothing is sent.
+
+        Errors:
+            BAD_ARGS: `percent` is not a number from 1 to 100. Nothing changes.
+            CONTROL_HELD: `percent` is higher than the value in force and another
+                client holds control. Lowering it is never refused for that.
+            RTI_REFUSED: RTI could not read the value it was sent: a fault, not
+                something a program causes. RTI.log has the details.
+            RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
+                responding. The command may still have taken effect.
+
+        Note:
+            A slowed move takes longer in real time: a `timeout` given to a move or
+            to `wait_idle()` must allow for it, and a move sent with `duration=2`
+            takes 2 s divided by the share. `get_status()` shows the value asked for
+            as `speed_override` and the rate in force as `exec_rate`.
+
+        See also:
+            `set_joint_speed()`, `pause()`, `resume()`, `get_status()`
+
+        Examples:
+            >>> robot.set_speed_override(10)
+            >>> robot.move_joints(90, -105, 165, 0, -30, 180)
+            >>> robot.set_speed_override(50)
+            >>> robot.wait_idle()
+            >>> robot.set_speed_override(100)
+        """
+        return self._immediate("set_speed_override", [float(percent)])
 
     def set_joint_speed(self, percent: float) -> Any:
         """Set the default speed of queued moves, as a share of the limits.
@@ -8216,6 +8286,11 @@ class RobotClient:
             `exec_paused`, `exec_settling`, `exec_stopping`: 1 while a program is
                 paused, waits for the arm to settle at the end of a move, or brakes
                 for a stop.
+            `speed_override`: the speed override asked for, in % (see
+                `set_speed_override()`).
+            `exec_rate`: the rate queued moves play at right now, from 0 (stopped)
+                to 1 (as planned): the override's share while a program plays,
+                lower while it brakes or speeds up, 0 in a pause.
             `exec_completion_policy`: `"commanded"`, `"settled"` or `"strict"`.
             `planner`: the planner's state: `queue_depth`, `active_command`,
                 `executing_seq`, `completed_seq`, `current_profile`, `last_error`,

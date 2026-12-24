@@ -64,10 +64,26 @@ the playhead advances by the new rate r'; the setpoint is the planned path inter
 planned velocity w (taken where the old rate would have put the playhead) times r'. r follows a jerk-limited
 S-curve to its target (_rate_step): |r'| <= R_a = min over the moving joints of a_j / |w_j|, |r''| <= R_j = min of
 j_j / |w_j| (the kind's limits braking, EXEC's resuming), recomputed every tick; the deceleration ramps in, holds,
-and ramps out to land at the target with zero rate velocity (an exact two-tick landing at the end). Then the exact
+and ramps out to land at the target with zero rate velocity (an exact two-tick landing at the end). The ramp-out is
+planned with the R_j the playhead will MEET on the way, the smallest over the samples it still crosses (_jerk_ahead,
+2026-12-23): where the path speeds up R_j falls under the rate, and planned at the tick's own value the rate arrived
+still moving and was cut at 0 / 1 (a resume early in a move: up to 11.6 x the jerk limit in one tick). Then the exact
 guard: on every joint the commanded velocity changes by at most a * dt per tick, |w * r' - v_last| <= a * dt —
 linear in r', one bound per joint (_accel_guard). At r = 1 on a whole sample the tick is the plain sample read,
 exactly as before.
+
+The speed override (2026-12-23, TODO/speed_override_plan.md): set_speed_override(f), 0.01 <= f <= 1, is the rate a
+program PLAYS at — the same playback rate, with a target between stopped and as planned. Every profile scales in time
+alike (speed x s, acceleration x s^2, jerk x s^3), so a program played at rate f is the program planned at f times its
+speeds, on the same path. A change of it ramps the rate at EXEC's own acceleration and jerk, both ways; resume()
+returns to it; it is kept across programs, pauses, stops and mode changes until it is set again (1.0 at every RTI
+start). At 1.0 nothing here differs from before it existed: the plain sample read. A delay()'s rows
+(BATCH_FLAG_DWELL) count time and are played one a tick whatever the override (a pause still freezes them).
+Two regimes move the rate, a pause / stop (the stop kind's limits) and play (a resume, a change of the override:
+EXEC's limits). While the rate still carries motion the OTHER one built, that motion is handled at the higher of the
+two limits (_rate_step): at the lower one the rate would run past where the motion being changed was planned to land.
+A target that moves closer than the rate can stop (the override changed again mid-ramp) is passed and come back to,
+within the same limits — never cut to.
 
 The drives follow a program in PID or in PD (set_control_mode, 2026-12-16, TODO/pd_mode_plan.md section 7; "pid" as
 shipped). PD has no integral: a joint rests off its target by friction / stiffness, so "settled" means the arm stands still
@@ -88,7 +104,7 @@ import zmq
 
 from utility.state_machine import RobotMode
 from utility.tick_types import CONTROL_MODES, ControlOutput, TickResult
-from communication.exec_channels import BATCH_FLAG_BLEND_CONTINUES, fence_epoch, unpack_batch
+from communication.exec_channels import BATCH_FLAG_BLEND_CONTINUES, BATCH_FLAG_DWELL, fence_epoch, unpack_batch
 from config.networking import ZMQ_EXEC_TRAJECTORY_SOCKET, ZMQ_EXEC_STATUS_SOCKET, background_zmq_context
 from config.xml_parser.system import STOP_KIND_PERCENT, stop_kind_percent
 
@@ -178,6 +194,16 @@ class ExecHandler:
     JUMP_MARGIN = 2.0
     _VEL_EPS = 1e-9            # rad/s: a joint the path does not move at the new playhead sets no bound on the rate
     _RATE_EPS = 1e-12          # a rate this close to its target is there
+    # The speed override (module docstring): the lowest value taken. Below it the arm all but stands still without
+    # being paused — that is what pause() is for.
+    OVERRIDE_MIN = 0.01
+    _BUILT_BRAKE = 1           # who built the rate's motion in its current direction (_rate_step): a pause / stop,
+    _BUILT_PLAY = 2            # or a resume / a change of the speed override
+    # The landing's look-ahead (_jerk_ahead): the most samples of the plan read ahead of the playhead in one tick (the
+    # longest ramp-down of the rate is ~160 ticks: a smooth stop from J1's top speed), and how often the reach is
+    # re-sized in a tick when the plan ahead turns out faster than the reach assumed.
+    _AHEAD_MAX = 256
+    _AHEAD_PASSES = 3
 
     def __init__(
             self,
@@ -226,12 +252,17 @@ class ExecHandler:
         # A reversal (a resume while a pause still brakes, a pause while a resume still speeds up) unwinds the rate's
         # motion the other way at the higher of the two jerks per joint (_rate_step).
         self._unwind_jerk = {k: np.maximum(self._kind_jerk[k], self._resume_jerk) for k in STOP_KIND_PERCENT}
+        # ... and, where the rate goes on TOWARD its new target at a speed the other regime built (a resume to a speed
+        # override below the rate while a pause still brakes; a pause while a lowered override still slows the rate),
+        # within the higher of the two accelerations: the lower one would cut the rate's speed in one tick.
+        self._unwind_accel = {k: np.maximum(self._kind_accel[k], self._resume_accel) for k in STOP_KIND_PERCENT}
         # A stop BETWEEN the kinds (2026-12-12, TODO/smooth_stop_plan.md §10): stop_limits_at, filled in place by
         # _set_brake_limits from the kinds' arrays as they are then.
         self._mix_accel = np.zeros(joint_num, dtype=np.float64)
         self._mix_jerk = np.zeros(joint_num, dtype=np.float64)
         self._mix_time = np.zeros(joint_num, dtype=np.float64)
         self._mix_unwind = np.zeros(joint_num, dtype=np.float64)
+        self._mix_unwind_accel = np.zeros(joint_num, dtype=np.float64)
         self._mix_out = (self._mix_accel, self._mix_jerk, self._mix_time)      # stop_limits_at fills these
         self._default_kind = default_percent           # a percent: 0 = smooth, 100 = quick
         # The kind the braking in progress (or the next) uses — a percent — and its arrays, never copied in the tick.
@@ -280,6 +311,12 @@ class ExecHandler:
         self._rate = 1.0
         self._rate_target = 1.0            # 0 = pause / stop asked for, 1 = play (resume)
         self._rate_vel = 0.0               # d(rate)/dt, 1/s: the S-curve's state (0 whenever the rate sits at its target)
+        self._override = 1.0               # the speed override: the rate a program plays at and a resume returns to
+        self._override_pct = 100.0         # ... as the percent shown (rounded: 0.29 x 100 is 28.999999999999996)
+        self._rate_built = 0               # _BUILT_* bits: what built the rate's motion since it last stood or turned
+        if shared_data is not None:        # readable before EXEC's first tick (step() mirrors them from then on)
+            shared_data.rti['exec_speed_override'][0] = 100.0
+            shared_data.rti['exec_rate'][0] = 1.0
         self._frac = 0.0
         self._stopping = False             # begin_stop(): brake, then hold (a stop) or IDLE once the arm is at rest
         self._stop_epoch = None            # a STOP's epoch (hold in EXEC); None = the stop ends in IDLE
@@ -305,6 +342,12 @@ class ExecHandler:
         self._ramp_abs = np.zeros(joint_num, dtype=np.float64)
         self._ramp_band = np.zeros(joint_num, dtype=np.float64)     # the acceleration guard's velocity band
         self._ramp_moving = np.zeros(joint_num, dtype=bool)
+        self._ramp_p = -1.0                                         # the candidate playhead _ramp_w was read at
+        # The landing's look-ahead (_jerk_ahead): |plan velocity| of the samples ahead, their largest per joint.
+        self._ahead_abs = np.zeros((self._AHEAD_MAX, joint_num), dtype=np.float64)
+        self._ahead_max = np.zeros(joint_num, dtype=np.float64)
+        self._ahead_run = np.zeros(joint_num, dtype=np.float64)
+        self._ahead_moving = np.zeros(joint_num, dtype=bool)
         self._tick_ok = TickResult()
         self._tick_to_idle = TickResult(pending_mode=RobotMode.IDLE)
 
@@ -370,10 +413,41 @@ class ExecHandler:
             self._rate_target = 0.0
 
     def resume(self):
-        """Speed back up along the same path, from exactly where pause() stopped it, at EXEC's acceleration and jerk.
-        Ignored while stopping."""
+        """Speed back up along the same path, from exactly where pause() stopped it, at EXEC's acceleration and jerk,
+        to the speed override (1.0 = as planned). Ignored while stopping."""
         if not self._stopping:
-            self._rate_target = 1.0
+            self._rate_target = self._override
+
+    @property
+    def speed_override(self):
+        """The speed override in force: the rate a program plays at, 0.01 .. 1.0."""
+        return self._override
+
+    def set_speed_override(self, fraction):
+        """The rate a program plays at from now on, OVERRIDE_MIN (0.01) <= fraction <= 1.0 (1.0 = as planned); a
+        ValueError for anything else, and nothing changes. While a program plays, the rate ramps there along the path
+        at EXEC's acceleration and jerk (module docstring). During a pause or a stop it is only kept: a resume, or the
+        next program, goes to it. Kept until it is set again."""
+        try:
+            f = float(fraction)
+        except (TypeError, ValueError):
+            raise ValueError(f"the speed override must be a number, got {fraction!r}") from None
+        if not (math.isfinite(f) and self.OVERRIDE_MIN <= f <= 1.0):
+            raise ValueError(f"the speed override must be {self.OVERRIDE_MIN:g} to 1 (1 % to 100 %), got {f!r}")
+        if f == self._override:
+            return
+        pct = round(f * 100.0, 9)
+        logger.info("speed override %g %% -> %g %%", self._override_pct, pct)
+        self._override = f
+        self._override_pct = pct
+        if self._rate_target != 0.0:           # not pausing / stopping: play goes there
+            self._rate_target = f
+            if self._current is None:
+                # Nothing plays (a hold, a settle): nothing to ramp. Without this a program whose first batch was
+                # taken in the very tick the value arrived started at the OLD rate and ramped (test_speed_override B).
+                self._rate_at_target()
+        if self._shared_data is not None:
+            self._shared_data.rti['exec_speed_override'][0] = pct
 
     def begin_stop(self, epoch=None, kind=None):
         """Brake along the planned path. epoch (a Stop): then drop the program up to that epoch's fence and hold, in
@@ -658,9 +732,10 @@ class ExecHandler:
     # ---- controlled pause / stop (module docstring) ------------------------------------------------------------
 
     def _reset_playback(self):
-        self._rate = 1.0
-        self._rate_target = 1.0
+        self._rate = self._override            # nothing moves where this runs: the next program starts at the override
+        self._rate_target = self._override
         self._rate_vel = 0.0
+        self._rate_built = 0
         self._frac = 0.0
         self._stopping = False
         self._stop_epoch = None
@@ -672,6 +747,7 @@ class ExecHandler:
         """The rate jumps to its target: nothing moves where this is called (a hold, a settle, the end of the path)."""
         self._rate = self._rate_target
         self._rate_vel = 0.0
+        self._rate_built = 0
 
     def _check_kind(self, kind):
         """The kind asked for as a percent, 0 = smooth .. 100 = quick (None = system.xml's default), or a ValueError —
@@ -699,13 +775,16 @@ class ExecHandler:
             self._brake_accel = self._kind_accel[word]
             self._brake_jerk = self._kind_jerk[word]
             self._brake_unwind = self._unwind_jerk[word]
+            self._brake_unwind_accel = self._unwind_accel[word]
             return
         stop_limits_at(percent, self._kind_accel["smooth"], self._kind_jerk["smooth"], self._kind_accel["quick"],
                        self._kind_jerk["quick"], out=self._mix_out)
         np.maximum(self._mix_jerk, self._resume_jerk, out=self._mix_unwind)
+        np.maximum(self._mix_accel, self._resume_accel, out=self._mix_unwind_accel)
         self._brake_accel = self._mix_accel
         self._brake_jerk = self._mix_jerk
         self._brake_unwind = self._mix_unwind
+        self._brake_unwind_accel = self._mix_unwind_accel
 
     def _tick_at_rest(self, ctx):
         """Paused or stopped at rest: hold. A stop then drops its program and holds (a Stop), or asks for IDLE once
@@ -907,30 +986,47 @@ class ExecHandler:
         return p
 
     def _rate_step(self, rate, dt):
-        """The new rate: one tick of a jerk-limited move of the rate to its target (0 = brake, 1 = resume), landing
-        there with no acceleration left (module docstring "How"). The limits on the rate come from the joints' at the
-        path velocity w (_ramp_w, at the candidate playhead): |d rate/dt| <= min over the moving joints of a_j / |w_j|,
-        |d2 rate/dt2| <= min of j_j / |w_j| — so the braking's share of each joint's acceleration and jerk stays within
-        that joint's. Braking: the stop kind's <stop_limits>; resuming: EXEC's acceleration and jerk; a reversal
-        unwinds at the higher jerk of the two (_unwind_jerk). Then the acceleration guard (_accel_guard). No joint
-        moves at the playhead: the rate jumps to the target (nothing moves).
-        Updates _rate_vel; scalar arithmetic and preallocated buffers only."""
+        """The new rate: one tick of a jerk-limited move of the rate to its target (0 = brake; play = the speed override,
+        1 unless set_speed_override lowered it), landing there with no acceleration left (module docstring "How"). The
+        limits on the rate come from the joints' at the path velocity w (_ramp_w, at the candidate playhead):
+        |d rate/dt| <= min over the moving joints of a_j / |w_j|, |d2 rate/dt2| <= min of j_j / |w_j| — so the rate
+        change's share of each joint's acceleration and jerk stays within that joint's. Braking: the stop kind's
+        <stop_limits>; play (a resume, a change of the override): EXEC's acceleration and jerk; motion of the rate
+        that the OTHER of the two built is handled at the higher limits of the two (_rate_built, below). The ramp-down
+        onto the target is planned with the jerk bound the playhead will meet on the way (_jerk_ahead: where the path
+        speeds up the bound falls), so the rate lands with no speed left. A rate that can no longer stop at a target
+        that moved closer — or beyond what the look-ahead reaches: a batch that arrived meanwhile — runs past it and
+        comes back (at 0 and 1 it is clamped: it never plays backwards or faster than planned). Then the acceleration
+        guard (_accel_guard): where it changes the step, the rate's speed becomes
+        the step's own, except that a trimmed step never undoes braking of the rate that was planned.
+        No joint moves at the playhead: the rate jumps to the target (nothing moves).
+        Updates _rate_vel and _rate_built; scalar arithmetic and preallocated buffers only."""
         target = self._rate_target
+        v0 = self._rate_vel
         if target == 0.0:
             acc, jerk = self._brake_accel, self._brake_jerk
-            away = self._rate_vel > 0.0
+            mine = self._BUILT_BRAKE
         else:
             acc, jerk = self._resume_accel, self._resume_jerk
-            away = self._rate_vel < 0.0
-        if away:
-            # Still running the other way (a resume while the pause brakes, a pause while the resume speeds up): that
-            # motion is unwound at the higher of the two jerks. At the lower one the rate could run on past 0 / 1 —
-            # the plan of the motion being reversed lands there at its own jerk — and be cut there (a jerk spike).
+            mine = self._BUILT_PLAY
+        # The rate's motion was built by the OTHER regime (a resume while the pause brakes, a pause while the resume
+        # speeds up or a lowered override still slows it down, a resume to an override below the rate while the pause
+        # brakes): it is handled at the higher of the two jerks. At the lower one the rate could run on past where the
+        # motion being changed was planned to land (0 / 1) and be cut there (a jerk spike). With the override at 1.0
+        # this is exactly "still running the other way", as before the override existed.
+        mixed = v0 != 0.0 and (self._rate_built & ~mine) != 0
+        toward = mixed and (target - rate) * v0 > 0.0
+        if mixed:
             jerk = self._brake_unwind
+            if toward:
+                # ... and it runs TOWARD the new target (only with an override below 1): within the higher of the two
+                # accelerations too. The lower one alone would cut the rate's speed to its own bound in one tick.
+                acc = self._brake_unwind_accel
         np.abs(self._ramp_w, out=self._ramp_abs)
         np.greater(self._ramp_abs, self._VEL_EPS, out=self._ramp_moving)
         if not self._ramp_moving.any():
             self._rate_vel = 0.0
+            self._rate_built = 0
             return target
         self._ramp_t1.fill(np.inf)
         np.divide(acc, self._ramp_abs, out=self._ramp_t1, where=self._ramp_moving)
@@ -948,10 +1044,20 @@ class ExecHandler:
         hi = u + jd
         if hi > ra:                                   # the acceleration limit (binding even against the jerk: it is
             hi = ra                                   # the safety bound, the jerk the comfort one)
+        # The jerk bound the ramp-down to the target will MEET, not this tick's: the playhead goes on while the rate
+        # ramps down, and where the path speeds up there rj = j / |w| falls under it. Planned at this tick's rj the
+        # rate arrived still moving — past an override below 100 % and back, CUT at 0 and 1 (2026-12-23, replayed with
+        # PAR6's limits: a raise to 100 % at 19 deg/s on a path gaining 2.8 % in the 20 ticks of the ramp-down arrived
+        # at 0.95 / s, a one-tick step of 3.9 % of J1's acceleration limit, 2.4 x its jerk). The ramp-down from u'
+        # takes u' / (rj dt) ticks, and the playhead advances by the rate each tick: at most the target rising to
+        # it, the target + a third of the way falling to it (the mean of a constant-jerk ramp-down).
+        land = rj
+        if hi > 0.0:
+            land = self._jerk_ahead(jerk, rj, hi, target if s > 0.0 else target + dist / 3.0, dt)
         # The fastest u' from which the rate can still ramp down to zero speed exactly at the target (trapezoidal
         # steps of the rate: the ramp-down from u' covers u'^2 / (2 rj)): u'^2 / (2 rj) + u' dt / 2 <= dist - u dt / 2.
-        disc = 0.25 * dt * dt + 2.0 * (dist - 0.5 * u * dt) / rj
-        un = rj * (math.sqrt(disc) - 0.5 * dt) if disc > 0.0 else lo
+        disc = 0.25 * dt * dt + 2.0 * (dist - 0.5 * u * dt) / land
+        un = land * (math.sqrt(disc) - 0.5 * dt) if disc > 0.0 else lo
         if un < lo:
             un = lo
         if un > hi:
@@ -963,10 +1069,15 @@ class ExecHandler:
         if lo <= two <= hi and -jd <= two <= jd:
             un = two
         left = dist - 0.5 * (u + un) * dt
-        if left <= self._RATE_EPS:                    # at the target: no rate speed left (the last step's remainder is
-            self._rate_vel = 0.0                      # below one tick of the jerk — nothing a joint notices)
+        if -self._RATE_EPS <= left <= self._RATE_EPS:   # at the target: no rate speed left (the last step's remainder
+            self._rate_vel = 0.0                        # is below one tick of the jerk — nothing a joint notices)
             new = target
         else:
+            # Short of the target — or PAST it (left < 0): the rate ran toward a target that then moved closer (the
+            # override changed again mid-ramp, a resume to an override the pause had not braked down to yet) and cannot
+            # stop there within the jerk. It runs past and comes back, within the same limits; cut to the target it
+            # was a jerk spike. Past 0 or 1 it is clamped below, as it always was (the only targets before the
+            # override existed: there this equals the old "at or past the target = there").
             self._rate_vel = s * un
             new = target - s * left
         if new < 0.0:
@@ -975,10 +1086,74 @@ class ExecHandler:
             new = 1.0
         guarded = self._accel_guard(new, acc, dt)
         if guarded != new:
-            self._rate_vel = (guarded - rate) / dt
+            # The guard changed the step: the rate's speed is what the tick really did (its mean) — unless the guard
+            # only made the step SMALLER while the rate's speed was being braked, and the speed planned for the end
+            # of the tick is slower still. Then the planned one stays. With the mean there, every tick the guard
+            # trimmed (by however little) kept half the braking only: the rate reached its target still moving and
+            # was cut there — raising the override back to 100 % on a path that accelerates near its limit: the
+            # rate's speed 0.99 / s cut to 0 in one tick, 31 % of the acceleration limit (test_speed_override D,
+            # 2026-12-23). A resume and a pause's landing ran through the same lines.
+            mean = (guarded - rate) / dt
+            planned = self._rate_vel
+            if not (planned * mean > 0.0 and abs(planned) < abs(mean) and abs(guarded - rate) < abs(new - rate)):
+                self._rate_vel = mean
         if guarded == target:                         # at the target (landed, or clamped there): nothing left to run
             self._rate_vel = 0.0
+        self._note_built(v0, mine, mixed, toward)
         return guarded
+
+    def _note_built(self, v0, mine, mixed, toward):
+        """_rate_step's last step, a function of its own only to keep _rate_step readable: who built the rate's
+        motion in the direction it now runs (_rate_built, what `mixed` reads on the next tick). Nobody at rest; this
+        regime (mine) alone once it starts or turns the rate; this regime too where it made the rate faster (its own
+        motion, or the other's it carries on toward its target); unchanged where it only slows the rate, or unwinds
+        the other regime's motion. v0: the rate's speed before the tick; mixed / toward: as _rate_step found them."""
+        v1 = self._rate_vel
+        if v1 == 0.0:
+            self._rate_built = 0
+        elif v0 == 0.0 or (v1 > 0.0) != (v0 > 0.0):
+            self._rate_built = mine
+        elif abs(v1) > abs(v0) and (toward or not mixed):
+            self._rate_built |= mine
+
+    def _jerk_ahead(self, jerk, rj, u_top, mean_rate, dt):
+        """The smallest bound on the rate's jerk, min over the joints of jerk_j / |w_j|, over the stretch of the plan
+        the playhead crosses while the rate ramps down from the speed u_top (1/s): from the candidate playhead
+        (_ramp_p; rj is the bound there) over u_top / (bound x dt) ticks x mean_rate samples a tick, + 2. The reach
+        grows when the plan ahead is faster than it assumed (at most _AHEAD_PASSES times, _AHEAD_MAX samples), and
+        ends where the playable path ends (_locate: a command's end at rest, a batch not there yet). A joint that
+        only starts to move ahead counts. One abs + max per batch crossed, into preallocated buffers."""
+        out = rj
+        np.copyto(self._ahead_run, self._ramp_abs)
+        first = math.floor(self._ramp_p) + 1               # the first sample ahead of the candidate playhead
+        done = 0
+        for _ in range(self._AHEAD_PASSES):
+            want = int(mean_rate * u_top / (out * dt)) + 2
+            if want > self._AHEAD_MAX:
+                want = self._AHEAD_MAX
+            if want <= done:
+                break
+            while done < want:
+                b, i = self._locate(first + done)
+                if b is None:                              # the end of the playable path: nothing beyond it to meet
+                    want = done
+                    break
+                m = b['num_points'] - i
+                if m > want - done:
+                    m = want - done
+                seg = self._ahead_abs[:m]
+                np.abs(b['joint_velocities'][i:i + m], out=seg)
+                seg.max(axis=0, out=self._ahead_max)
+                np.maximum(self._ahead_run, self._ahead_max, out=self._ahead_run)
+                done += m
+            np.greater(self._ahead_run, self._VEL_EPS, out=self._ahead_moving)
+            self._ramp_t1.fill(np.inf)
+            np.divide(jerk, self._ahead_run, out=self._ramp_t1, where=self._ahead_moving)
+            new = float(self._ramp_t1.min())
+            if new >= out:
+                break
+            out = new
+        return out
 
     def _accel_guard(self, new, acc, dt):
         """The acceleration bound, exact: on every joint the velocity sent, w * r', changes by at most band * dt from
@@ -1023,11 +1198,14 @@ class ExecHandler:
         # The path velocity where the CURRENT rate would put the playhead; the new rate scales it. That makes the
         # bound exact (the velocity sent is w * r', the very expression bounded) — the path velocity at the new
         # playhead differs from w only by the plan's acceleration over (rate - r') of a sample (< 0.002 rad/s).
-        self._path_point(last + rate, 'joint_velocities', self._ramp_w)
+        self._ramp_p = self._path_point(last + rate, 'joint_velocities', self._ramp_w)
         new = rate
         if self._rate_target != rate or self._rate_vel != 0.0:
             new = self._rate_step(rate, dt)
-        p = self._path_point(last + new, 'joint_positions', self._target_pos)
+        step = new
+        if new != 1.0 and self._rate_target != 0.0 and self._current.get('flags', 0) & BATCH_FLAG_DWELL:
+            step = 1.0                         # a delay()'s rows count time: the speed override does not stretch them
+        p = self._path_point(last + step, 'joint_positions', self._target_pos)
         self._path_point(p, 'torque_ff', self._target_trq_ff)
         np.multiply(self._ramp_w, new, out=self._target_vel)
         self._acc_from_velocity(dt)
@@ -1057,6 +1235,10 @@ class ExecHandler:
             ctx.shared_data.rti['exec_stop_seq'][0] = float(self._stop_done)
             ctx.shared_data.rti['exec_settling'][0] = 1.0 if self._settling else 0.0
             ctx.shared_data.rti['exec_completion_policy_idx'][0] = float(self._completion_policy)
+            # The speed override asked for (percent) and the rate in force this tick (0 = stopped .. 1 = as planned):
+            # they differ while the rate ramps, and during a pause or a stop.
+            ctx.shared_data.rti['exec_speed_override'][0] = self._override_pct
+            ctx.shared_data.rti['exec_rate'][0] = self._rate
             # Buffered runway (samples not yet consumed in current + prefetched next).
             # The planner reads this for the rolling-buffer deadline cross-check
             # (TODO/blending_design.md §6): when this drops below the planner's

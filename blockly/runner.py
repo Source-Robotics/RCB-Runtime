@@ -14,9 +14,10 @@ first block the robot would refuse.
 stdout: one JSON object per line — blockly/runtime.py's events, plus at the end
     {"type": "error", "block": "<id>" | null, "code": "JOINT_LIMIT", "message": "...", "arm": "holding" | "stopped"}
     {"type": "state", "state": "done" | "stopped" | "error"}
-stdin:  one word per line — pause | resume | step | stop. With --stop-on-eof (the editor's server passes it) the
-        end of stdin means stop: the process that started this one has gone. Without it EOF is ignored, so a
-        program started with no terminal keeps running.
+stdin:  one word per line — pause | resume | step | stop | override <percent> (the robot's speed override, sent
+        over this program's connection: raising it is the control holder's). With --stop-on-eof (the editor's
+        server passes it) the end of stdin means stop: the process that started this one has gone. Without it EOF
+        is ignored, so a program started with no terminal keeps running.
 SIGTERM / SIGINT: stop.
 Exit code: 0 done, 1 failed, 2 stopped, 3 refused before it began (another program running, a program that
 cannot run, a robot not ready).
@@ -157,9 +158,15 @@ def _read_program(path):
 def _control(stream, stop_on_eof):
     commands = {"pause": rt.pause, "resume": rt.resume, "step": rt.step, "stop": rt.stop}
     for line in stream:
-        fn = commands.get(line.strip())
+        word = line.strip()
+        fn = commands.get(word)
         if fn is not None:
             fn()
+        elif word.startswith("override "):
+            try:
+                rt.set_speed_override(float(word.split(None, 1)[1]))
+            except ValueError:
+                pass                                   # not a number: ignored, as an unknown word is
     if stop_on_eof:
         rt.stop()
 

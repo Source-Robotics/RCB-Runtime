@@ -5,6 +5,7 @@ protocol (blockly/runner.py). TODO/blockly_plan.md §4, §7.
     move_here(name, point) a one-block program the server builds: a joint move to the point at 10 %
     check(name, workspace, points)   a Check: the real planner, offline, from where the arm is (blockly/check.py)
     pause() / resume() / step()      a word on the runner's stdin
+    set_speed_override(percent)      "override <percent>" on the runner's stdin: the program's own connection sends it
     stop()                 robot.stop() on the SERVER's own connection FIRST — it works even if the runner is stuck
                            or dead — then "stop" on stdin, SIGTERM after 1 s, SIGKILL after 2 s
     events_since(seq)      what happened since `seq`, plus a snapshot (every open browser sees the same run)
@@ -174,6 +175,13 @@ def resume():
 
 def step():
     _send("step")
+
+
+def set_speed_override(percent):
+    """The robot's speed override through the RUNNING program's own connection (2026-12-23): the program holds
+    control, and raising the override is the holder's — the dashboard's connection would be refused. RunError when no
+    program runs (the caller then sends it itself)."""
+    _send(f"override {float(percent):g}")
 
 
 def stop():

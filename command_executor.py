@@ -1038,6 +1038,7 @@ RTI_ANSWER_CODES = {
     "subscribe_telemetry": ("RTI_REFUSED",),
     "unsubscribe_telemetry": ("RTI_REFUSED",),
     "set_sound": ("RTI_REFUSED",),
+    "set_speed_override": ("RTI_REFUSED",),     # a value RTI does not take (the executor checks it first)
     "stop": ("RTI_REFUSED",),
     "store_gripper_tool_id": ("RTI_REFUSED",),
     "suspend_joint_wall": ("RTI_REFUSED",),
@@ -1434,6 +1435,10 @@ def _handle_get_status(args, cid, conn):
         "exec_paused": int(shared_data.rti['exec_paused'][0]),
         "exec_settling": int(shared_data.rti['exec_settling'][0]),
         "exec_stopping": int(shared_data.rti['exec_stopping'][0]),
+        # The speed override asked for (percent, set_speed_override) and the rate programs play at right now (0 =
+        # stopped .. 1 = as planned): they differ while the rate ramps and during a pause or a stop.
+        "speed_override": _speed_override_now(),
+        "exec_rate": float(shared_data.rti['exec_rate'][0]),
         "exec_completion_policy": _COMPLETION_POLICY_NAMES[
             min(max(int(shared_data.rti['exec_completion_policy_idx'][0]), 0),
                 len(_COMPLETION_POLICY_NAMES) - 1)],
@@ -2830,6 +2835,47 @@ def _handle_pause(args, cid, conn):
               "exec_pause" if kind is None else f"exec_pause:{kind}")
 
 
+SPEED_OVERRIDE_MIN_PCT = 1.0        # ExecHandler.OVERRIDE_MIN: below it the arm all but stands still — that is pause()
+
+
+def _speed_override_now():
+    """The speed override in force, percent (RTI's value; 100 before RTI has written one)."""
+    pct = float(shared_data.rti["exec_speed_override"][0])
+    return pct if pct > 0.0 else 100.0
+
+
+def _handle_set_speed_override(args, cid, conn):
+    """set_speed_override <percent> -> exec_speed_override:<percent> (2026-12-23, TODO/speed_override_plan.md): the
+    rate programs play at, 1 to 100 % of what was planned; RTI's ExecHandler ramps to it along the path and keeps it
+    until it is set again. LOWERING it is open to every client, like pause(): slower is safer. RAISING it changes how
+    the control holder's program moves, so only the holder may (anyone while nobody holds control), like resume() —
+    which is why the command is in ALWAYS_OPEN and the rule is here: the gate sees a command's name, not its value."""
+    command = _fmt_command("set_speed_override", args)
+    if len(args) != 1:
+        return _bad_args(cid, conn, command, f"set_speed_override takes one value, the percent; got {len(args)}")
+    try:
+        if isinstance(args[0], (bool, str)):
+            raise ValueError
+        pct = float(args[0])
+        if not (math.isfinite(pct) and SPEED_OVERRIDE_MIN_PCT <= pct <= 100.0):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        return _bad_args(cid, conn, command,
+                         f"the speed override is a percent from {SPEED_OVERRIDE_MIN_PCT:g} to 100, got {args[0]!r} "
+                         f"(to stand still: pause())")
+    now = _speed_override_now()
+    if pct > now + 1e-6:                   # RTI's value went through a fraction and back: the same value is no raise
+        holder = control_holder()
+        if holder is not None and holder != _client_label(conn):
+            why = (f"cannot raise the speed override from {now:g} % to {pct:g} % while {holder} holds control. "
+                   f"Lowering it is always allowed; raising it is the holder's.")
+            _log_exec_reject(cid, "CONTROL_HELD", why, command=command)
+            return reply(conn, {"id": cid, "status": "error", "code": "CONTROL_HELD",
+                                "message": why, "holder": holder})
+    # The status watcher pushes the new value to every client (push-on-change).
+    _answered(conn, cid, command, f"exec_speed_override:{pct!r}", data={"speed_override": pct})
+
+
 def _stop_motion(cid, ask=False, kind=None):
     """stop()'s work: the queued motion dropped and failed STOPPED, the gripper held, the arm braked (EXEC: along the
     path, smooth, quick or a percent between — `kind`, None = system.xml's <stop_kind> —, then held; elsewhere IDLE).
@@ -4001,6 +4047,7 @@ IMMEDIATE_HANDLERS = {
     # "pause" RTI never actually handled.
     "pause":            _handle_pause,          # + an optional stop kind (2026-12-11)
     "resume":           _forward_to_rti("exec_resume", "resume"),
+    "set_speed_override": _handle_set_speed_override,   # the rate programs play at (2026-12-23)
     "set_digital_output": _handle_set_digital_output,
     "get_digital_input":  _handle_get_digital_input,
     # --- jog + live config (GUI migration Phase 1; see TODO/gui_executor_migration_plan.md) ---
@@ -4264,6 +4311,9 @@ def current_status():
         "exec_paused": int(shared_data.rti["exec_paused"][0]),
         "exec_settling": int(shared_data.rti["exec_settling"][0]),
         "exec_stopping": int(shared_data.rti["exec_stopping"][0]),
+        # The speed override asked for, percent. (The rate in force is in get_status: it changes every tick while it
+        # ramps, and this status is pushed on every change.)
+        "speed_override": _speed_override_now(),
         "exec_completion_policy": _COMPLETION_POLICY_NAMES[policy_idx],
         # Which telemetry recipe the state stream is carrying, and what else is available.
         # `set_recipe` refuses an unknown name, so a PC needs a way to discover the valid
@@ -4780,6 +4830,9 @@ def main():
         # to know when RTI is about to run dry and the tail MUST go out
         # (TODO/blending_design.md §6). Written every RTI tick by ExecHandler.
         read_exec_runway=lambda: float(shared_data.rti['exec_samples_remaining'][0]),
+        # The rate RTI plays a program at (0 in a pause, the speed override while one plays): the planner's wait
+        # for RTI to take a batch counts only the time in which it could. A stopped RTI: every second counts.
+        read_exec_rate=lambda: float(shared_data.rti['exec_rate'][0]) if _rti_alive() else 1.0,
         robot=ROBOT_MODEL,
         # Software joint limits from the robot XML — the same numbers RTI and JOG hold the arm
         # to. Passed explicitly so the check survives a robot model that failed to build.

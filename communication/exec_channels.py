@@ -45,6 +45,9 @@ _TRQ_DTYPE = np.float32
 
 # Batch flags. The wire field is uint32; unknown flags are ignored by older readers.
 BATCH_FLAG_BLEND_CONTINUES = 1 << 0
+# The rows of a delay(): the arm stands still and the rows count TIME. The speed override does not stretch them
+# (the EXEC handler plays them one a tick; a pause still freezes the countdown). On EVERY chunk of the delay.
+BATCH_FLAG_DWELL = 1 << 1
 
 # A FENCE (2026-10-14): a separate 12-byte message on the trajectory socket, b'RCBF' + uint64 epoch. The planner sends
 # one at every flush (a Stop); everything before it on the socket belongs to the stopped program, so RTI drops up to

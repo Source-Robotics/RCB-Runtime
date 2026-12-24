@@ -334,7 +334,8 @@ class _OfflineTrajectoryPlanner(TrajectoryPlanner):
         self._command_failed(command_id, code, message)
 
     def _send_range(self, pos, vel, torque_ff, range_start, range_end, command_id,
-                    flags=0, terminal=True):
+                    flags=0, terminal=True, every_flags=0):
+        # every_flags (a delay's rows count time at any speed override): nothing to record, the preview is at 100 %.
         if range_end <= range_start:
             return True
         command = self._commands[command_id]
@@ -671,6 +672,16 @@ class DryRunRobotClient(RobotClient):
     def resume(self, wait: bool | None = None) -> None:
         del wait
         return None
+
+    def set_speed_override(self, percent: float) -> dict:
+        # Checked as the robot checks it; a dry run's times stay the planned ones (the override is the operator's
+        # at run time, not a part of the program).
+        value = float(percent)
+        if not (math.isfinite(value) and 1.0 <= value <= 100.0):
+            raise _rejected("BAD_ARGS", f"the speed override is a percent from 1 to 100, got {percent!r} "
+                                        f"(to stand still: pause())")
+        self._record_immediate_event("set_speed_override", {"percent": value, "kind": "setup"})
+        return {"speed_override": value}
 
     def set_joint_speed(self, percent: float) -> Any:
         value = float(percent)

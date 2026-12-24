@@ -28,6 +28,7 @@ setup_logging(str(GUI_LOG), log_to_console=True)
 import gui_page_core as page_core    # this page's command channel, control ownership, browser-loss rules (no look)
 import gui_status_bar_core as status_bar_core   # what the status bar shows and does (no look)
 import gui_jog_core as jog_core      # the jog card: its settings, a press and a release, what it shows (no look)
+import gui_speed_override_core as speed_override_core   # the speed override: its readout and its command (no look)
 import gui_gripper_core as gripper_core     # the Gripper tab: what it shows, what its controls send (no look)
 import gui_motor_core as motor_core  # the Motor tab's values and every drive readout's texts (no look)
 import gui_rt_diagnostics_core as rt_diagnostics_core   # RT Diagnostics: loop, link, nodes, GUI timing (no look)
@@ -212,6 +213,23 @@ async def handle_take_control():
 
 def handle_release_control():
     status_bar_core.release_control(_page)
+
+
+def _speed_override_through_program(percent):
+    """Send the speed override through a RUNNING block program (blockly/runs.py: its runner sends it over the program's
+    own connection — the program holds control, a raise from this page would be refused). False when none runs, or
+    block programs are not available: the page then sends it itself."""
+    try:
+        from blockly import runs
+        runs.set_speed_override(percent)
+        return True
+    except Exception:   # noqa: BLE001 — RunError (no program runs), or no block programs on this robot
+        return False
+
+
+def handle_speed_override(value):
+    """The speed override's presets and slider: what is sent, and which way, is gui_speed_override_core's."""
+    speed_override_core.set_override(_page, value, through_program=_speed_override_through_program)
 
 
 # The top row's commands: each is gui_status_bar_core's (what it sends, and that Disable is never held back).
@@ -469,6 +487,24 @@ with ui.card().classes("w-full mb-2"):
         # The session motion settings every queued move starts from (review P8, 2026-11-22): robot-wide, reset when
         # control passes to another client or is released — shown so a slow (or fast) leftover is never a surprise.
         motion_settings_lbl = ui.label("").classes("text-xs text-gray-500")
+        # The speed override (2026-12-23, TODO/speed_override_plan.md): every queued move at a share of its planned
+        # speed, the one in progress included. On every tab, orange below 100 %. What it shows and sends is
+        # gui_speed_override_core; never greyed (slower is always allowed — a raise while another client holds control
+        # is refused by the robot, shown as a toast). The presets are sized for a finger; the slider sends on release.
+        with ui.button("SPEED: --- %", icon="speed").props("color=grey outline size=sm") as _override_btn:
+            _override_btn.tooltip("Speed override: slows every queued move, the one in progress included. "
+                                  "100 % = as programmed. Not jogging, RTI streaming or homing.")
+            with ui.menu():
+                with ui.column().classes("p-3 gap-3"):
+                    ui.label("Speed override — queued moves, the running one too").classes("text-sm text-gray-600")
+                    with ui.row().classes("gap-2"):
+                        for _preset in speed_override_core.PRESETS:
+                            ui.button(f"{_preset} %", on_click=lambda p=_preset: handle_speed_override(p)
+                                      ).props("size=lg outline color=primary")
+                    _override_slider = ui.slider(min=speed_override_core.MIN_PCT, max=speed_override_core.MAX_PCT,
+                                                 value=100).props("label-always").classes("w-72 mt-6")
+                    _override_slider.on("change", lambda e: handle_speed_override(e.args))
+                    _override_rate_lbl = ui.label("").classes("text-xs text-gray-500")
         _take_btn = ui.button("Take control", icon="pan_tool", on_click=handle_take_control) \
             .props("color=orange size=sm")
         _take_btn.set_visibility(False)
@@ -3444,8 +3480,23 @@ def _refresh_pid_config():
     gripper_pid_table.update()
 
 
+def _refresh_speed_override():
+    """The speed override's chip, on every tab: the robot's value (gui_speed_override_core.values), orange and filled
+    below 100 %. The widgets are touched only when the value changed; the slider follows the robot, so that a change
+    made by a program or another page shows here too."""
+    so = speed_override_core.values(shared_data)
+    _override_rate_lbl.text = f"playing at {so['rate_pct']:.0f} % right now"
+    if _override_btn.text == so["text"]:
+        return
+    _override_btn.set_text(so["text"])
+    _override_btn.props(f"color={_STATUS_COLOUR[so['status']] if so['reduced'] else 'grey'}")
+    _override_btn.props(remove="outline") if so["reduced"] else _override_btn.props(add="outline")
+    _override_slider.set_value(so["percent"])
+
+
 def update_tables():
     rt_diagnostics_core.tick_start(_gui_timing, time.monotonic())
+    _refresh_speed_override()
 
     # ── RTI process liveness, the status bar and the jog buttons' blocked directions: their own refreshes ──
     _status = _refresh_status_bar()
