@@ -79,8 +79,8 @@ import numpy as np
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
-from _tracking_common import (Capture, to_arrays, best_delay, fill_lost_ticks, load_arrays, robot_enabled,  # noqa: E402
-                              write_packets)
+from _tracking_common import (Capture, to_arrays, best_delay, fill_lost_ticks, robot_enabled,  # noqa: E402
+                              run_arrays)
 
 RECIPE = "tracking"
 SENDERS = {                       # name: (lo Hz, hi Hz, soft, send times, robot-clocked)
@@ -612,9 +612,9 @@ def run_session(args, cfg, senders, set_order):
 def analyse_saved(json_path):
     run = json.load(open(json_path))
     stem = json_path[:-5]
-    d = load_arrays(stem)
+    d = run_arrays(stem)
     moves = analyse(d, run["records"], float(run.get("delta_t", 0.004)))
-    senders = list(dict.fromkeys(r["sender"] for r in run["records"]))
+    senders =list(dict.fromkeys(r["sender"] for r in run["records"]))
     print_report(moves, senders, run["set_labels"], f"=== {json_path} ===")
     run.update({"moves": moves, "analysed": True})
     with open(stem + "_reanalysed.json", "w") as fh:
@@ -674,7 +674,8 @@ def main():
     out_dir = os.path.join(_ROOT, "temp_data", "rti_ff")
     os.makedirs(out_dir, exist_ok=True)
     base = os.path.join(out_dir, time.strftime("%Y%m%d_%H%M%S"))
-    write_packets(base + ".raw", packets)
+    with open(base + ".raw", "wb") as fh:
+        fh.write(b"\n".join(packets))
     with open(base + ".json", "w") as fh:
         json.dump({"set_labels": labels, "records": records, "args": vars(args),
                    "delta_t": float(cfg.get("delta_t", 0.004)), "analysed": False}, fh, indent=1)

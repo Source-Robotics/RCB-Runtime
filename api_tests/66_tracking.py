@@ -86,8 +86,8 @@ import numpy as np
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
-from _tracking_common import (Capture, to_arrays, best_delay, fill_lost_ticks, load_arrays, robot_enabled,  # noqa: E402,F401
-                              write_packets, TELEMETRY_PORT, NEED, OPTIONAL, DELAY_MAX_S, DELAY_STEP_S, DELAY_COARSE_S)
+from _tracking_common import (Capture, to_arrays, best_delay, fill_lost_ticks, robot_enabled, TELEMETRY_PORT,  # noqa: E402,F401
+                              NEED, OPTIONAL, DELAY_MAX_S, DELAY_STEP_S, DELAY_COARSE_S, run_arrays)
 
 RECIPE = "tracking"
 GAIN_KEYS = ("KPP", "KPV", "KIV", "KIIQ", "KPIQ")
@@ -859,7 +859,8 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     base = os.path.join(out_dir, stamp)
-    write_packets(base + ".raw", packets)                 # cheap: no parsing on the Pi while the arm may be enabled
+    with open(base + ".raw", "wb") as fh:                 # cheap: no parsing on the Pi while the arm may be enabled
+        fh.write(b"\n".join(packets))
     with open(base + ".json", "w") as fh:
         json.dump({"set_names": names, "settings": settings, "records": records, "gains": dict(gain_sets),
                    "pd_gains": [{"KP": float(p), "KD": float(d)} for p, d in zip(cfg["motor_KP"], cfg["motor_KD"])],
@@ -878,7 +879,7 @@ def analyse_saved(json_path):
     """Parse (.raw -> .npz once), analyse and report a saved run; the metrics go into <run>_reanalysed.json."""
     run = json.load(open(json_path))
     stem = json_path[:-5]
-    d = load_arrays(stem)
+    d = run_arrays(stem)
     moves = analyse(d, run["records"], float(run.get("delta_t", 0.004)))
     summ = summarise(moves)
     names = [n for n in run["set_names"] if n in summ]

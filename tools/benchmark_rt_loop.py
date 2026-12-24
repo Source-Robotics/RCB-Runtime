@@ -43,6 +43,28 @@ def _rd(name):
         return struct.unpack("<d", f.read(8))[0]
 
 
+def _signal(name):
+    """A SharedString (data/shared_data.py): a 4-byte length, then the text."""
+    with open(SHM / name, "rb") as f:
+        raw = f.read()
+    length = min(int.from_bytes(raw[:4], "little"), len(raw) - 4)
+    return raw[4:4 + length].decode("utf-8", "replace")
+
+
+def _reset_peaks() -> bool:
+    """Zero RTI's since-start peaks (the GUI's "Reset Loop Stats"); True when RTI took it. 2026-12-13: this wrote the
+    bare text "1" at offset 0, where the string's length goes (a length of 49), so RTI never saw it and every peak and
+    the overrun count were since RTI's start."""
+    with open(SHM / "loop_stats_reset_signal", "r+b") as f:
+        f.write((1).to_bytes(4, "little") + b"1")
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        if _signal("loop_stats_reset_signal") != "1":    # RTI sets it back to "0" when it has zeroed them
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def _rti_alive():
     a = _rd("loop_tick")
     time.sleep(0.25)
@@ -86,12 +108,15 @@ def measure(seconds, label, load):
         print(f"  spawned {load} load process(es) on the non-RTI cores")
 
     # Zero the since-start peaks so the window is clean (same signal the GUI button uses).
-    with open(SHM / "loop_stats_reset_signal", "r+b") as f:
-        f.write(b"1\x00")
+    reset = _reset_peaks()
+    if not reset:
+        print("  ⚠ RTI did not take the reset: the MAX values are since its start (overruns are counted for this "
+              "run alone either way)")
     time.sleep(0.5)
 
     t0 = time.time()
     tick0 = _rd("loop_tick")
+    overruns0 = _rd("overrun_count")
     execs, ages, jits = [], [], []
     print(f"  sampling for {seconds}s...")
     try:
@@ -110,12 +135,13 @@ def measure(seconds, label, load):
 
     elapsed = time.time() - t0
     ticks = _rd("loop_tick") - tick0
+    overruns = _rd("overrun_count") - overruns0
     execs.sort()
     res = {
         "label": label, "seconds": round(elapsed, 1), "load": load,
-        "ticks": int(ticks), "hz": round(ticks / elapsed, 2),
-        "overruns": int(_rd("overrun_count")),
-        "overrun_pct": round(_rd("overrun_count") / max(ticks, 1) * 100, 4),
+        "ticks": int(ticks), "hz": round(ticks / elapsed, 2), "peaks_reset": reset,
+        "overruns": int(overruns),
+        "overrun_pct": round(overruns / max(ticks, 1) * 100, 4),
         "exec_avg_ms": round(_rd("avg_loop_execution_time") * 1e3, 3),
         "exec_p99_ms": round(_rd("p99_loop_execution_time") * 1e3, 3),
         "exec_max_ms": round(_rd("max_loop_execution_time") * 1e3, 3),
@@ -145,6 +171,8 @@ def _print_one(r):
     print(f"\n  {r['label']}  ({r['seconds']}s, {r['ticks']:,} ticks, load={r['load']})")
     for key, name, _ in _FIELDS:
         print(f"    {name:18} {r[key]}")
+    if not r.get("peaks_reset", True):
+        print("    (the MAX values are since RTI's start: it did not take the reset)")
 
 
 def compare(a, b):

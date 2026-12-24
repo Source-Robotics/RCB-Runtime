@@ -393,10 +393,10 @@ def run_case(robot, cap, case, q0_deg, target_deg, speed, hold_s, kind=None):
 def save_raw(stamp, case, raw, tick0, q0, target, a_lim, j_lim, kind, evt_tick):
     """The case's raw packets + what analyse() needs, under temp_data/exec_brake/ (--reanalyse reads them back)."""
     import json
-    from _tracking_common import write_packets
     out = os.path.join(RAW_DIR, f"{stamp}_{case}")
     os.makedirs(RAW_DIR, exist_ok=True)
-    write_packets(out + ".raw", raw)
+    with open(out + ".raw", "wb") as fh:
+        fh.write(b"\n".join(raw))
     with open(out + ".json", "w") as fh:
         json.dump({"case": case, "tick0": tick0, "q0": list(map(float, q0)), "target": list(map(float, target)),
                    "a_lim": list(map(float, a_lim)), "j_lim": list(map(float, j_lim)), "kind": kind,
@@ -410,10 +410,7 @@ def reanalyse(path):
     from _tracking_common import read_packets, to_arrays
     stem = path[:-5] if path.endswith(".json") else path[:-4] if path.endswith(".raw") else path
     meta = json.load(open(stem + ".json"))
-    packets, problems = read_packets(stem + ".raw")
-    d = to_arrays(packets, problems=problems)
-    for what in problems:
-        print(f"  {os.path.basename(stem)}.raw: {what}")
+    d = to_arrays(read_packets(stem + ".raw"))
     if meta["tick0"] is not None:
         keep = d["tick"] > meta["tick0"]
         d = {k: v[keep] for k, v in d.items()}

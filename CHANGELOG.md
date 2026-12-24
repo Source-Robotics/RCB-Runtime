@@ -36,12 +36,6 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - PAR6's J5 friction is 0.120 Nm + 0.009 Nm·s/rad (was 0.104 + 0.041), measured on three arms up to 169 deg/s. The
   friction feedforward and the external torque estimate use it: at J5's top speed it now gives 0.19 Nm, before 0.42.
   Freedrive's friction compensation for J5 stays zero.
-- The robot models (URDFs and meshes) now come from the pip package `source-robotics-descriptions`, version 3.1.0,
-  which `requirements.txt` pins and the installer installs with the other packages. The folder `PAR6 Description` next
-  to the repository and `scripts/get_description.py` are no longer used. After updating, run
-  `.venv/bin/python -m pip install -r requirements.txt`. When the package is missing, the system check and the
-  Versions card say so, and `robot.get_versions()` reports the package's `path` as `None`. Only the dashboard's jaw
-  view and the self-collision geometry tool read the models; the arm moves without them.
 - For simulators: the drive model (`sim/actuator_model.py`) lets a joint's position setpoint run on at the commanded
   speed between two commands, as the drives do since firmware 111 (`<setpoint_run_on_ms>`). A replayed recording's
   torques (`tools/mujoco_arm.py replay`) were wrong at speed without it. The actuator file
@@ -64,9 +58,9 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - `api_tests/71_rti_brake.py` failed its clean stop: it expected J1 to stop as hard as on an error, but a clean stop has
   had its own, softer limits (`<stop_limits>`) since 5.0.0. It now reads each stop's limits from the robot XML. J1 turns up
   to about 50 deg in it; the test checks for the room first.
-- The recordings of `api_tests/66`, `68`, `69`, `73` and `74` lost about 40 % of their ticks when they were read back, and did
-  not say so, since the telemetry is binary (4.0.0). The files themselves are complete: `66_tracking.py --reanalyse` reads
-  an old one whole. The tests now also say how many ticks a recording lacks.
+- `api_tests/66_tracking.py` and `68_rti_feedforward.py`: a telemetry packet that never arrived made a move's measured
+  times shorter. Each move is now measured on every tick: the missing ones are filled in on straight lines, and the
+  test says how many there were.
 - `api_tests/71_rti_brake.py` went on after a failed case: it cleared the error, enabled the arm and moved it back. It now
   ends there and leaves everything as it is. It also notices a joint that turns back after its stop, or does not stay put.
 - `api_tests/66_tracking.py` could leave joints on other gains when it was interrupted, or a write was refused, while it
@@ -82,9 +76,144 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - For simulators: a joint loaded by `tools/mujoco_arm.py` sticks under a push smaller than its friction. With MuJoCo's
   own settings it crept instead, and J4 and J5 ran past their targets after a stop. `check` now pushes every joint to
   test it.
-- A new installation stopped at two packages of `requirements.txt`. `pinokin` is not on the Python package index and
+
   nothing uses it: it is no longer in the list. `ruckig`, at the same version, could not be built with the current build
   tools: it has the setting it needs. A robot that is already installed needs nothing.
+
+## [5.2.2] - 2026-12-23
+
+### Fixed
+
+- PD gains tab: a hold no longer sets the robot's joint swing check from stop to warn for every program. In PD control the
+  safety monitor only warns about a swing by itself, so a hold behaves as before.
+- Taking control by force (or from an idle holder) while a command of the old holder was still being carried out: its
+  setting could come after the reset and stay in force for the new holder. The takeover now waits for that command, at
+  most 1.5 s.
+- Raw JSON clients: a command id used again after a stop or a disconnect had dropped its command. A late report of the
+  dropped command completed the new one before it had run. `robotclient` never uses an id twice.
+- Test scripts 66, 68, 69, 73 and 74: reading a saved recording back (`--reanalyse`) lost every binary telemetry packet
+  that held a newline byte, a third to a half of the samples, so move durations and start delays came out wrong. A
+  recording now reads back whole, one saved before this fix too: a run's `.npz` written by the old reader is built
+  again from its `.raw`.
+
+## [5.2.1] - 2026-12-20
+
+### Fixed
+
+- Dashboard, Plots tab: the charts stopped updating when **Y: Lock** was on together with an overlay that had nothing
+  to draw — **CAN Sent** with a channel RTI does not command, or **Commanded** / **Target** on the Jerk, External
+  Joint Torque or External Wrench charts, which have neither. Such samples are now left out of the locked range.
+  **Snapshot** in joint or TCP units opened nothing; it now shows every chart of those units, named Jerk, External
+  Torque and External Wrench (World / Tool).
+- Safety monitor, overspeed and swing set to **stop**: a joint that had already been warned about (in freedrive, in PD
+  mode, or while the check was on warn) was not stopped when the reaction became stop with the excursion still going
+  on. Its warning now ends at that moment and the joint is judged again under stop (logged).
+- **Clear Errors** while the arm was still braking after an error cleared the drives during the brake, and a fault that
+  came before the brake ended was cleared with the old ones. The clear now waits for the brake to end and clears only
+  the errors there were when it was asked for.
+- **Enable** is refused while an encoder table is being written to a drive; the message says to enable once the write
+  has ended.
+- A `stop` whose argument the robot could not read (an object, or a number too big) was answered `BAD_ARGS` and the arm
+  did NOT stop. Every stop now goes out; the answer is still `BAD_ARGS`.
+- `rti_disconnect` left the joints in PD mode: gravity compensation could not be switched off, and PD could not be
+  switched back to PID, until the next `rti_connect`. Unpairing now switches back to PID.
+- A program's `subscribe_telemetry`: the robot's re-send of the reader's address could follow the reader leaving or a
+  `set_telemetry_destination`, and the packets went on to a reader that had gone. The re-send is now checked again at
+  the moment it goes out.
+- Taking control just after another program gave it up: that program's end reset the motion settings after the new
+  owner's first setting (its speed went back to 100 %). Control is now taken once that reset has finished.
+- A queued command with the same id as one still queued or running (`7` and `"7"` count as the same) is refused
+  (`REJECTED`, naming the id): the first one's completion removed the second's record, and if the program then
+  disconnected, its remaining move was not stopped. `robotclient` gives every command an id of its own.
+- Drive parameters tab, **Save to the XML**: parameters 15-17 are written as whole numbers, and a value that rounded
+  to 0 was saved (15 / 16: RTI then refused to start; 17: 0 means no voltage limit). It is now refused. The saved file
+  is checked as RTI checks it at start, and put back if that finds a new error, or if anything after the write fails
+  (before, a failure to read the file back left the new value in it). Backups made in the same second no longer
+  overwrite each other (system.xml's too).
+- `robotclient`: a command sent while the program reconnected could be written to the NEW connection, and a status
+  line the old connection read late replaced the new one's. Nothing of an old connection reaches the new one now.
+- `robotclient`: `latest_status()`, `wait_status()` and `on_status_change` hand out deep copies; changing a list or a
+  dict in one changed the client's own status. A command whose arguments JSON cannot hold raises `TypeError` as
+  before, but no longer leaves a pending entry behind.
+- `TelemetryClient` over TCP: after `close()` and `connect()` the first packet was made from a packet half read on the
+  old connection. `close()` now drops it.
+- Dashboard, Versions card: **Description package** says "not installed" when the models package is missing (it
+  showed only "—").
+- Dashboard, Network card: the name and address dialogs showed "wi-fi", "dns" and the typed address in lower case.
+  The address dialog now names the Update card's real button, **Check online**.
+
+## [5.2.0] - 2026-12-19
+
+### Changed
+
+- The robot models (URDFs and meshes) now come from the pip package `source-robotics-descriptions`, version 3.1.0,
+  which `requirements.txt` and `requirements-lock.txt` pin. It is installed with the other packages, and a release
+  bundle carries it as one of its wheels. The bundle no longer carries the folder `PAR6 Description`, so an update no
+  longer installs it, and `scripts/get_description.py` is removed: nothing reads that folder any more. On a git
+  checkout, run `.venv/bin/python -m pip install -r requirements.txt` after updating. When the package is missing, the
+  system check and the Versions card say so, and `robot.get_versions()` reports the package's `path` as `None`. Only
+  the dashboard's jaw view and the self-collision geometry tool read the models; the arm moves without them.
+
+## [5.1.0] - 2026-12-18
+
+### Added
+
+- **Updates from the dashboard.** A release is now one file, a bundle (`.rcb`): the runtime's code, every Python
+  package it needs as a ready-made wheel (126, at the versions in `requirements-lock.txt`) and the PAR6 description
+  package. GitHub builds it for every release tag, signs it and attaches it to the release. Dashboard, System Info,
+  **Update** card: **Check online** lists the releases on GitHub (no account needed) and **Download and prepare**
+  fetches one, or a bundle is uploaded from the computer. A signed bundle is installed without asking; an unsigned one
+  (a branch build, or anyone else's) only after **I trust this file**. The update is prepared while the robot runs
+  (its own Python environment, a few minutes) and installed by **Restart to apply…**, which restarts the whole service
+  and is refused while the arm is enabled. The first start of the new version is checked: when the dashboard does not
+  answer or RTI does not accept its configuration, the box goes back to the version from before by itself. **Go back
+  to the version from before…** does the same by hand. Each update writes a report and keeps the runtime folder from
+  before (`RCB-Runtime_BACKUP`, next to the runtime folder).
+- An update keeps what belongs to the box: calibration, recordings, programs, logs and notes are carried over. A
+  settings file the box changed (an XML file of the release) is merged: the box's own values are written onto the new
+  release's file, so the box keeps its changes and gets the release's new values everywhere else. The file from before
+  is kept in the update's folder.
+- **Save this box and restore a save.** Dashboard, System Info, **Save / restore this box** card: **Save this box**
+  makes one file with what belongs to this box and not to the release (calibration, settings it changed, programs,
+  measurements; not logs or caches), and **Download** takes it to the computer. After a new card, or on another box,
+  the save is uploaded and put back by **Restart to restore…**: settings are merged onto the installed release's files
+  as in an update, the start is checked, and **Undo the restore…** goes back. Only the data and settings folders
+  (`temp_data`, `programs`, `config`, `robots`, `grippers`, `data_recipe`) are written, never code, and only on a box
+  whose runtime came from a bundle (the card image or an update), not on a git checkout. A save first measures its
+  size and refuses, writing nothing, when it would leave less than 500 MB free on the box's disk; the message names
+  the largest folders.
+- Dashboard, the login password: while the box still has the factory password (every card image starts with the same
+  one, and SSH login with a password is on), every page shows a banner with **Change the password…**, and the **Login
+  password** card on System Info changes it.
+- Dashboard, System Info, **Network** card: the box's name on the network (`par6-xxxx.local`, **Change…**), its
+  Ethernet address, automatic (the router's, or a 169.254.x.x address when no router answers) or a fixed one, and the
+  box's own Wi-Fi hotspot (on and off, its name, password, address and the devices joined). A fixed address, or the
+  way back to automatic, is tried first: it is undone by itself after 2 minutes unless **Keep** is pressed from the
+  new address. Before a fixed address is tried, and at each start, the box asks whether another device answers on it;
+  if one does at a start, the box uses an automatic address for that start and the card says so. On the card image the
+  dashboard also answers on port 80: `http://par6-xxxx.local`, without `:8081`.
+- Front panel: **Wi-Fi hotspot** on and off, and **Ethernet to auto**, the way back from a fixed address that cuts the
+  box off its network. Both only on a box made from the card image.
+
+### Changed
+
+- The Python packages: `requirements-lock.txt` pins every package the robot box gets, also those `requirements.txt`
+  does not name (126 in all). The bundle build, the card image and `scripts/install.sh` (on Linux aarch64 with Python
+  3.11) install with it. `pinokin` is no longer installed: nothing imports it. How to upgrade a package is in the
+  README, "Dependency Policy".
+- The service's start script runs the updater's start step before the runtime starts: it installs a prepared update or
+  a restore, or goes back, and does nothing when nothing is prepared. A git checkout gets the step with its first
+  prepared update. The older way of staging an update (`RCB-Runtime_PENDING` with `ready_to_swap.txt`) still works.
+- A runtime installed from a bundle has no `.git`: the version, branch and commit the dashboard shows come from its
+  `RELEASE.json`.
+- The bundle carries the PAR6 description package 3.0.0; an update installs it next to the runtime folder when the box
+  has an older one, and keeps the old one in the update's folder.
+
+### Fixed
+
+- `tools/benchmark_rt_loop.py`: its reset of RTI's loop peaks never reached RTI, so the maximum times and overruns it
+  reported were since RTI's start. The peaks are now reset at the start of each run, and the overruns are counted for
+  the run alone.
 
 ## [5.0.0] - 2026-12-18
 

@@ -249,6 +249,17 @@ def _drain_actions():
                     continue
                 state.scripts_stopped = False          # a restart after "Stop all" brings the scripts back
                 restart_script(cmd[1], state.processes, SCRIPTS)
+            elif cmd[0] == "restart_service":
+                # 2026-12-09 (the updater): the whole service, so autorun.sh can install a prepared update before the
+                # runtime starts again. Never with the arm enabled, like a restart of RTI.
+                if _robot_enabled():
+                    logger.warning(f"Restart of the service refused ({cmd[1]}): the arm is ENABLED — disable it first")
+                    continue
+                log_process.info(f"Restarting the service, asked from {cmd[1]}: every script stops, then the "
+                                 f"supervisor exits and systemd starts the service again")
+                state.scripts_stopped = True
+                stop_scripts(state.processes)
+                state.exit_requested = True
             elif cmd[0] == "stop_all":
                 state.scripts_stopped = True           # the monitor leaves them stopped (review I1)
                 stop_scripts(state.processes)
@@ -299,8 +310,14 @@ def monitor_can_link():
 def _take_restart_request():
     """The dashboard's "Restart the runtime…" (2026-11-28, utility/runtime_restart.py): queued like the OLED menu's
     "Restart RTI", so _drain_actions refuses it the same way while the arm is ENABLED."""
-    who = runtime_restart.take()
-    if who:
+    got = runtime_restart.take_request()
+    if got is None:
+        return
+    target, who = got
+    if target == runtime_restart.SERVICE:
+        log_process.info(f"Restart of the service asked from {who}")
+        state.action_queue.put(("restart_service", who))
+    else:
         log_process.info(f"Restart RTI asked from {who}")
         state.action_queue.put(("restart", "RTI"))
 
@@ -405,7 +422,7 @@ def main():
 
     last_error = {"text": None, "at": 0.0}
     try:
-        while True:
+        while not state.exit_requested:
             start_time = time.perf_counter()
             try:
                 _main_pass()

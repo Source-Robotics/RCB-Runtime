@@ -1,0 +1,114 @@
+name: Release bundle
+# One release bundle of the runtime (release/build_bundle.sh): the file a robot box installs, from its image build or
+# from the dashboard's Update card (updater/rcb_update.py).
+#   a tag v*                 -> built, SIGNED and published as that tag's GitHub release
+#   a push that changes release/, updater/, the requirements files or this file -> built only, unsigned, kept as the
+#                               run's artifact (to try it)
+#   by hand (Actions tab)    -> built only, unsigned; "Packages to upgrade" lets those move past requirements-lock.txt,
+#                               and the artifact then holds the new lock to commit (README, "Dependency Policy")
+#
+# Signing (the user, 2026-12-09: "sign only release tags"). The private key is the secret RCB_RELEASE_SIGNING_KEY of
+# the GitHub environment "release", which only tags v* may use (its deployment rule), so a workflow changed on a branch
+# cannot read it either. The public key is release/keys/*.pem. A box installs a signed bundle without asking; an
+# unsigned one (every branch build, anyone else's) only after "I trust this file".
+on:
+  push:
+    # Both lists are needed: with tags alone a branch push never starts it. The paths apply to branch pushes only
+    # (GitHub does not look at paths for a tag).
+    branches: ['**']
+    tags: ['v*']
+    paths:
+      - 'release/**'
+      - 'updater/**'
+      - 'requirements.txt'
+      - 'requirements-lock.txt'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+    inputs:
+      lock_free:
+        description: 'Packages to upgrade, separated by spaces (or "all"); empty = exactly requirements-lock.txt'
+        required: false
+        default: ''
+
+jobs:
+  bundle:
+    # GitHub's arm64 machine with the robot box's OS (Ubuntu 24.04): the wheels are built for the box, not emulated.
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python 3.11, as on the robot box
+        run: |
+          # The deadsnakes package source with its key (release/apt/), so the build does not ask Launchpad for the
+          # key (it answered with HTTP 500 once, 2026-12-09).
+          sudo install -m 0644 release/apt/deadsnakes.sources /etc/apt/sources.list.d/deadsnakes.sources
+          sudo apt-get update
+          sudo apt-get install -y python3.11 python3.11-venv python3.11-dev build-essential
+
+      - name: The updater's tests
+        run: |
+          cd updater
+          python3 -B -m unittest -v test_rcb_update test_settings_merge
+
+      - name: Build the bundle (unsigned)
+        env:
+          RCB_LOCK_FREE: ${{ inputs.lock_free }}
+        run: release/build_bundle.sh out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcb-runtime-bundle
+          path: out/
+          compression-level: 0
+
+  release:
+    # Tags v* only: sign the bundle the job above built, check the signature with the updater itself against the
+    # public keys of this commit, then publish.
+    needs: bundle
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rcb-runtime-bundle
+          path: out/
+
+      - name: Sign the bundle
+        env:
+          KEY: ${{ secrets.RCB_RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::no RCB_RELEASE_SIGNING_KEY in the environment 'release': a release is never published unsigned"
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/signing.key"
+          for b in out/*.rcb; do release/sign_bundle.sh "$b" "$RUNNER_TEMP/signing.key"; done
+
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/signing.key"
+
+      - name: Check the signature as a box does
+        run: |
+          for b in out/*.rcb; do
+            python3 updater/rcb_update.py --json verify "$b" --keys release/keys | tail -1 > verify.json
+            cat verify.json
+            python3 -c "import json, sys; d = json.load(open('verify.json')); sys.exit(0 if d['ok'] and d['data']['signer'] else 1)" \
+              || { echo "::error::$b: no key in release/keys made its signature"; exit 1; }
+          done
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "Release $TAG."
+          gh release upload "$TAG" out/*.rcb out/*.rcb.sha256 --clobber

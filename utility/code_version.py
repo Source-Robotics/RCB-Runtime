@@ -17,7 +17,7 @@ def git_commit(repo_root):
         with open(os.path.join(git, "HEAD")) as fh:
             head = fh.read().strip()
     except OSError:
-        return None, None
+        return release_commit(repo_root)
     if not head.startswith("ref: "):
         return None, head or None                        # a detached HEAD holds the hash itself
     ref = head[5:].strip()
@@ -36,6 +36,18 @@ def git_commit(repo_root):
     except OSError:
         pass
     return branch, None
+
+
+def release_commit(repo_root):
+    """(tag or branch, commit) from RELEASE.json: a runtime installed from a release bundle has no .git (2026-12-09,
+    release/build_bundle.sh writes the file). (None, None) when there is none or it cannot be read."""
+    import json
+    try:
+        with open(os.path.join(repo_root, "RELEASE.json")) as fh:
+            data = json.load(fh)
+        return (data.get("ref") or None), (data.get("commit") or None)
+    except (OSError, ValueError, AttributeError):
+        return None, None
 
 
 def describe(repo_root):

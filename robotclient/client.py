@@ -359,9 +359,10 @@ class RobotClient:
         """Set a function to call each time the robot's status arrives.
 
         The function receives a copy of the latest status, the dict
-        `latest_status()` returns. The robot sends its status once when the
-        client connects, then whenever it changes, checking 50 times a second,
-        and at once after `take_control()`, `release_control()` and
+        `latest_status()` returns: its own, so changing it, or a list or dict
+        in it, changes nothing in the client. The robot sends its status once
+        when the client connects, then whenever it changes, checking 50 times a
+        second, and at once after `take_control()`, `release_control()` and
         `set_force_confirm()`. Set the function before `connect()` to receive the
         first status too. A client has one such function: a new call replaces it,
         and `None` removes it.
@@ -458,9 +459,11 @@ class RobotClient:
         The robot checks its state 50 times a second and sends the whole status to
         every connected client whenever a field changes, and once when a client
         connects. This returns a copy of the newest one, so it never waits and
-        sends nothing. It is empty until the first status arrives, and after a
-        disconnect it keeps the last values it had. Use `get_status()` to ask the
-        robot, and `wait()` to wait until a field changes.
+        sends nothing. The copy is the program's own, the lists and dicts in it
+        too: changing it changes nothing in the client. It is empty until the
+        first status arrives, and after a disconnect it keeps the last values it
+        had. Use `get_status()` to ask the robot, and `wait()` to wait until a
+        field changes.
 
         Returns:
             The status, a dict. The fields used most: `mode` (the robot mode, such
@@ -6600,9 +6603,10 @@ class RobotClient:
                 connection while waiting.
 
         Note:
-            `predicate` gets a copy of the status, and the client takes in no new
-            status until it returns: keep it short, and do not send commands from
-            it. An exception it raises ends the wait and reaches the caller.
+            `predicate` gets its own copy of the status, and the client takes in
+            no new status until it returns: keep it short, and do not send
+            commands from it. An exception it raises ends the wait and reaches
+            the caller.
 
         See also:
             `wait_mode()`, `latest_status()`, `on_status_change()`
@@ -7485,9 +7489,12 @@ class RobotClient:
         file has neither. The value is written into that joint's entry in the
         robot's XML file, or the gripper's file, changing only that number: every
         comment stays. A copy of the file is kept in `temp_data/xml_backups/`
-        first, and the file is read again to check that only that value
-        changed. The robot uses it from its next start; `set_pid_gains()`
-        applies a joint's value now. It works in any mode.
+        first, never over another copy. The file is then read again and checked
+        as the robot checks it at start: if more than that value changed, or the
+        check finds an error the file did not have before, or anything fails
+        after the write, the file is put back as it was. The robot uses it from
+        its next start; `set_pid_gains()` applies a joint's value now. It works
+        in any mode.
 
         Args:
             drive: 1 to the number of joints for a joint, one more for a CAN
@@ -7495,7 +7502,9 @@ class RobotClient:
             number: The parameter's number, 8 to 17, 50 or 51.
             value: Its new value, in the drive's own units as in the file. The
                 limits, the speed estimate and its kind are written as whole
-                numbers.
+                numbers: a velocity or current limit that rounds to 0 is
+                refused, and so is a voltage limit that rounds to 0 (0 means no
+                limit: give 0 for that).
 
         Returns:
             A dict: `file` (the file's name), `key` (the configuration key, for
@@ -7515,7 +7524,9 @@ class RobotClient:
             BAD_ARGS: No such drive, a parameter not sent from the file (50 and
                 51 for the gripper), or a value out of range.
             INTERNAL: The file could not be written, or reading it again found
-                another change; the file is then put back as it was.
+                another change or a new error, or failed; the file is then put
+                back as it was (if even that fails, the message names the backup
+                that holds it).
 
         Warning:
             A limit in the file is the most the robot ever asks of that joint.

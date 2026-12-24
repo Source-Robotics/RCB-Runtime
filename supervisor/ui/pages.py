@@ -49,7 +49,38 @@ def render_home(s):
 def _page_network(s):
     s.body(0, "IP", data.ip())
     s.body(1, "Host", data.hostname())
-    s.body(2, "Port", str(SERVER_PORT))
+    # the card image also sends the normal web port 80 to the dashboard, so no port is needed in the address
+    s.body(2, "Port", f"80, {SERVER_PORT}" if data.web_port80() else str(SERVER_PORT))
+    if data.ethernet_available():
+        # automatic or fixed (the dashboard's Network card; Settings > "Ethernet to auto" goes back), 2026-12-10
+        s.body(3, "Eth", data.ethernet_mode())
+
+
+def _page_wifi(s):
+    """The box's own Wi-Fi hotspot (2026-12-10): what a phone needs to join it and open the dashboard. Switched in
+    Settings > Wi-Fi hotspot, or in the dashboard's Network card (which also shows the password and makes a new one)."""
+    st = data.hotspot()
+    state_ = st.get("state")
+    if state_ == "on":
+        s.body(0, "Name", st.get("ssid", "—"))
+        s.body(1, "Pass", st.get("password", "—"))
+        # without ":8081" when the card image sends port 80 to the dashboard (2026-12-10)
+        s.body(2, "Open", st.get("address", "—") if data.web_port80() else f"{st.get('address', '—')}:{SERVER_PORT}")
+        if "clients" in st:
+            s.body(3, "Joined", st["clients"])
+    elif state_ in ("starting", "stopping"):
+        s.body(0, "Hotspot", "...")
+    elif state_ == "failed":
+        s.body(0, "Hotspot", "ERROR")
+        s.body(1, str(st.get("error", ""))[:22])
+    else:
+        s.body(0, "Hotspot", "OFF")
+        s.body(1, "Turn on: Settings,")
+        s.body(2, "Wi-Fi hotspot")
+
+
+if data.hotspot_available():
+    info_page("Wi-Fi")(_page_wifi)
 
 
 @info_page("System")

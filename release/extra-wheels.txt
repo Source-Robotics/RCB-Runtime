@@ -1,0 +1,6 @@
+# Wheels that are not on PyPI: "<sha256>  <url>". The build downloads each one and stops if the checksum differs.
+# A copy of each belongs on a release of Source-Robotics/RCB-rpi5-image, so a bundle does not depend on a file on
+# another account.
+#
+# None at the moment. pinokin 0.1.8 was the only one (our copy: the release python-pinokin-0.1.8 there); it was
+# removed from requirements.txt on 2026-12-11, nothing imports it.

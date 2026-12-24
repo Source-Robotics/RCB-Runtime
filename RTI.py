@@ -70,7 +70,7 @@ from config.xml_parser.system import stop_kind_percent
 from utility.selfcheck import run_selfcheck
 from utility.state_machine import RobotMode, request_mode_change, request_enable, MAINTENANCE_MODES
 from utility.error_checks import (
-    process_errors_tick, send_clear_errors, note_clear, ExecLinkWatchdog,
+    process_errors_tick, send_clear_errors, request_clear, ExecLinkWatchdog,
     LoopDegradationMonitor, brake_before_hold,
     CLEAR_ERROR_SETTLE_TICKS, CLEAR_ERROR_SEND_REPEATS, BOOT_CLEAR_TICK,
 )
@@ -1941,6 +1941,12 @@ def main():
             success, reason = False, "applying the gripper failed: restart the robot service"
         elif success and _gripper_change["on"]:    # the Change-gripper mode (P1, 2026-11-17)
             success, reason = False, "finish the gripper change first (end_gripper_change)"
+        elif success and table_job.active and table_job.writing:
+            # Review V3 (2026-12-20): a table is written only with the arm disabled, and the drive takes it in a later
+            # step (parameter 102), seconds after the write was accepted — its reported position steps by the table's
+            # value then. Enabled meanwhile, the arm would hold or move on a position that is about to jump.
+            success, reason = False, (f"an encoder table is being written to J{table_job.node + 1}'s drive: enable "
+                                      f"once it has ended (get_encoder_table)")
         _before = shared_data.robot_state.get()
         if success:
             shared_data.robot_state.set("ENABLED")
@@ -1976,6 +1982,13 @@ def main():
 
 
     def _handle_clear_errors(cmd_msg, cmd_dict):
+        # Only what is latched now is wiped after the settle (review C3, 2026-11-20). While an error's brake runs, the
+        # clear waits for it (review V2, 2026-12-20): the error pass carries it out once the brake is over and calls
+        # _after_clear — before, the settle started here at once and could wipe the latch mid-brake, leaving the robot
+        # DISABLED in its old mode without ever reaching ACTIVE_ERROR.
+        if not request_clear(st.latched_errors, _error_brake["ticks"] > 0 and st.current_mode == _error_brake["mode"],
+                             rearm=True):
+            return
         # Review C4 (2026-11-20): in FLASHING (a maintenance mode) the latch is cleared WITHOUT the drives' CAN clear —
         # the bus stays quiet while a drive is flashed; the documented thing to press there must not break the flash.
         quiet = st.current_mode in MAINTENANCE_MODES
@@ -1985,10 +1998,15 @@ def main():
         else:
             log_handler.info("clear_errors in %s: the latch only — no CAN clear to the drives (a quiet bus)",
                              st.current_mode)
-        note_clear(st.latched_errors)              # only these are wiped after the settle (review C3, 2026-11-20)
         st.clear_error_countdown = CLEAR_ERROR_SETTLE_TICKS
-        if not quiet and shared_data.rti["loop_tick"][0] > CAPTURE_ARM_TICK:   # the fault captures again (a drive
-            drive_capture.rearm(range(joint_num + (1 if active_CAN_gripper else 0)))   # that rebooted lost it)
+        _after_clear(True)
+
+    def _after_clear(rearm):
+        """A Clear Errors carried out — RTI's command at once, or the error pass once a brake is over (on_clear). The
+        command's clear arms the drives' fault captures again (a drive that rebooted lost it); the dashboard's signal
+        alone does not, as before (the dashboard sends the command too)."""
+        if rearm and st.current_mode not in MAINTENANCE_MODES and shared_data.rti["loop_tick"][0] > CAPTURE_ARM_TICK:
+            drive_capture.rearm(range(joint_num + (1 if active_CAN_gripper else 0)))
 
 
     def _handle_gravity_comp(cmd_msg, cmd_dict):
@@ -3877,6 +3895,7 @@ def main():
             # follows its command; a Clear Errors waits until that brake is over.
             brake_first=_brake_first,
             clear_waits=_error_brake["ticks"] > 0 and st.current_mode == _error_brake["mode"],
+            on_clear=_after_clear,                 # a Clear Errors that waited for the brake, carried out (review V2)
             detail_of=_fault_detail,
         )
         if st.homing_failures:

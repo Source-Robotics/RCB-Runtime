@@ -47,8 +47,12 @@ def hardware_text(rep: dict) -> str:
 
 
 def package_text(rep: dict) -> str:
-    """The description package's version, + the robot XML's minimum when the installed one is older (V4)."""
+    """The description package's version, + the robot XML's minimum when the installed one is older (V4). "not
+    installed" when the report says the pip package is missing (its `path` None; 2026-12-20: it showed only "—", while
+    5.2.0's notes and project_paths said the card reports it missing — the user 2026-12-19: "report it missing")."""
     pkg = rep.get("description_package") or {}
+    if "path" in pkg and pkg["path"] is None and pkg.get("version") is None:
+        return "not installed"
     text = _v(pkg.get("version"))
     if pkg.get("ok") is False:
         text += f" (older than the minimum {pkg.get('min')})"

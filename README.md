@@ -253,7 +253,7 @@ dashboard's view of the gripper's jaws and the self-collision geometry tool read
 them. The arm moves without them, and the system check says when they are
 missing. After an update of the runtime, `.venv/bin/python -m pip install -r
 requirements.txt` installs the version it names. Up to and including runtime
-5.0.0 the models were the folder `PAR6 Description` next to the repo, from
+5.1.0 the models were the folder `PAR6 Description` next to the repo, from
 `scripts/get_description.py`; nothing reads that folder any more.
 
 ### Python packages: which Python runs the robot
@@ -276,8 +276,14 @@ the system `python3` only when the repo has no `.venv` (an update that came with
 
 **The reference robot runs `autorun.service`** (in the repo since 2026-10-16: `systemd/autorun.service.in` and
 `systemd/autorun.sh.in`; `scripts/setup_system.sh` installs them). It starts `<repo>/../autorun.sh` as the robot's
-user, which starts `<repo>/.venv/bin/python3 supervisor.py` — and first, if an update was staged next to the repo (the folder
-`<repo>_PENDING` and the flag file `ready_to_swap.txt`), swaps it in, keeping the old folder as `<repo>_BACKUP`.
+user, which starts `<repo>/.venv/bin/python3 supervisor.py`. First the updater's start step runs (`rcb_update.py
+at-start`, the updater's own copy in `~/.local/share/rcb-runtime/bin/`, since 5.1.0): with an update prepared from the
+dashboard's Update card it puts the new version in place (`<repo>_PENDING` becomes `<repo>`, the old folder
+`<repo>_BACKUP`) and starts a watcher that goes back by itself if the new version does not start; with a "go back"
+asked for it swaps back; otherwise it does nothing, and a failure there never stops the runtime from starting
+(`updater/rcb_update.py` says what each step does). An update staged the older way by hand (the folder
+`<repo>_PENDING` and the flag file `ready_to_swap.txt` next to the repo) is still swapped in the same way; the updater
+never writes that flag.
 Drop-ins in `/etc/systemd/system/autorun.service.d/`: `memlock.conf` (`LimitMEMLOCK=infinity`: RTI locks its
 memory, so a memory shortage cannot stall the loop), `rtprio.conf` (`LimitRTPRIO=99`: RTI's real-time priority, also
 after a Python upgrade removed the capability — *Real-time priority*) and, optionally, `allowed-ips.conf` (`RCB_ALLOWED_IPS`; the
@@ -479,12 +485,35 @@ STM32F103 bootloader, with `tools/flash_motor_gui.py` as a web front-end on port
 
 ## Dependency Policy
 
-Use `requirements.txt` for deployment. It contains the pinned versions verified
-on the robot. `pyproject.toml` exists for project metadata and lightweight tooling;
-it is not the primary deployment lock source.
+Two files decide the robot's Python packages:
 
-Custom Source Robotics packages are installed from PyPI as part of
-`requirements.txt`.
+- `requirements.txt`: what the runtime needs, by hand, each at the version verified on the robot (36 packages).
+- `requirements-lock.txt`: every package the robot box gets, at its exact version: those 36 and everything they pull
+  in (127 in all). It is made by the bundle build, never by hand.
+
+`pyproject.toml` exists for project metadata and lightweight tooling; it is not a deployment source. All packages come
+from PyPI, the custom Source Robotics ones too (`release/extra-wheels.txt` lists any that cannot; none since
+2026-12-11).
+
+The bundle build (`release/build_bundle.sh`) holds pip to the lock and **stops** when the two files disagree: a package
+the lock does not pin, or a pin nothing needs. A box, the card image and `scripts/install.sh` (on the box: Linux
+aarch64, Python 3.11) install with the lock as a constraint, so a bundle built next month has the same packages as the
+one that was tested. A box that updates gets a new Python environment only when the bundle's packages changed.
+
+**Upgrading a package, or adding one.** Packages change on purpose, once per release at most, after reading their
+changelogs (the dashboard's web server — nicegui, fastapi, uvicorn — first: it is what the network sees).
+
+1. On a branch: change or add the pin in `requirements.txt` (to let a package the lock pins move, step 2 is enough).
+2. GitHub, Actions, "Release bundle", Run workflow on that branch, with "Packages to upgrade": their names separated
+   by spaces (`nicegui fastapi`), or `all`. Those move to the newest version that fits the rest of the lock; when one
+   needs a newer version of another, the build stops and names it: add it to the list.
+3. The run's artifact holds the bundle and the new `requirements-lock.txt`; its log lists what moved. Install the
+   bundle on the test box from the dashboard's Update card ("I trust this file", "…or upload a bundle (.rcb)",
+   "Restart to apply…") and test it with the arm.
+4. Good: commit the new `requirements-lock.txt` on the branch; the next bundle is built from it, exactly. Not good:
+   "Go back to the version from before…" on the test box, and nothing is committed.
+
+A release tag is always built from the committed lock.
 
 **If you add an import, add the pin and the import check in the same commit.** This has
 been missed twice — `ruckig` (2026-07-12) and `pinokin` (2026-08-08) were both imported by
@@ -492,9 +521,9 @@ running code while present only as hand-installed packages, so `requirements.txt
 an environment that could not actually run the robot. Both times the package was already
 installed on the development machine, which is exactly why nobody noticed.
 
-- pin it in `requirements.txt`
-- add it to `check_imports()` in `scripts/check_system.py`, marked `True` if the robot
-  cannot run without it
+- pin it in `requirements.txt`, then make the lock with it (steps 2 to 4 above)
+- add it to `scripts/required_modules.txt` (the one list `scripts/check_system.py` and `scripts/setup_system.sh`
+  check), with `optional` after the name if the robot can run without it
 
 Check versions with `.venv/bin/python -m pip list`. A bare `python3` reads the system
 environment, which carries different versions and is **not** what runs the robot.

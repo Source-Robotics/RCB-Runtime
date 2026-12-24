@@ -9,6 +9,7 @@ A queued motion command receives TWO replies: ``{"status":"queued"}`` (ack) then
 ``{"status":"complete"}``. Immediate commands receive one terminal reply (``ok``/``error``).
 """
 
+import copy
 import json
 import queue
 import socket
@@ -54,7 +55,12 @@ class Connection:
         self._connected = False
 
         self._pending = {}                     # id -> _Pending
-        self._lock = threading.Lock()          # guards _pending / _outstanding
+        self._lock = threading.Lock()          # guards _pending / _outstanding / _gen / _sock
+        # The connection's generation (review G3, 2026-12-20): +1 at every connect() and disconnect(). A command takes
+        # the socket and the generation together with its pending entry and writes only to that socket; a reply, a
+        # status line or a receiver's end from an older generation is dropped. Before, a request begun before a
+        # reconnect was written to the NEW socket, and an old receiver's late status line replaced the new one.
+        self._gen = 0
         self._send_lock = threading.Lock()     # serialize sendall
         self._outstanding = set()              # queued motion ids not yet complete
         self._idle_cv = threading.Condition()  # notified when _outstanding shrinks
@@ -63,6 +69,7 @@ class Connection:
         self.wire_names = {}                   # command ID -> the ID to send instead (an older robot, 2026-10-23)
         self._status = {}                      # latest {"type":"status",...} from the robot
         self._status_cv = threading.Condition()  # notified on every status event
+        self._status_gen = 0                   # the generation whose status _status is (under _status_cv)
 
         # Failures of commands that were already acked as "queued". In async mode
         # _queued() has long since returned, so nothing is waiting on their _Pending
@@ -145,17 +152,20 @@ class Connection:
         # Nothing of an earlier connection carries over (2026-10-24): its access-list refusal, its status (the version
         # check read another robot's after an IP change), its failures and its last gripper result.
         with self._lock:
+            self._gen += 1                     # a new generation (review G3): the old one's lines are dropped
+            gen = self._gen
             self._pending.clear()
             self._motion_errors = []
             self._last_gripper = None
             self._outstanding.clear()
+            self._sock = sock
         with self._status_cv:
             self._status = {}
+            self._status_gen = gen
         self._rejected = False
         self._closing = False
-        self._sock = sock
         self._connected = True
-        self._recv_thread = threading.Thread(target=self._receive_loop, args=(sock,), daemon=True,
+        self._recv_thread = threading.Thread(target=self._receive_loop, args=(sock, gen), daemon=True,
                                               name="RobotClientReceiver")
         self._recv_thread.start()
         # The TCP handshake succeeding does NOT mean we are allowed in: the executor accepts
@@ -177,8 +187,13 @@ class Connection:
 
     def disconnect(self):
         self._closing = True                   # the receiver, ending now, reports DISCONNECTED too (2026-10-24)
-        self._connected = False
-        sock, self._sock = self._sock, None
+        with self._lock:
+            self._gen += 1                     # its receiver's last lines and its end are an old generation's (G3)
+            gen = self._gen
+            self._connected = False
+            sock, self._sock = self._sock, None
+        with self._status_cv:
+            self._status_gen = gen
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -205,9 +220,6 @@ class Connection:
         """Register a pending entry and send {"id","cmd","args", optional "options"}."""
         if not self._connected:
             raise RobotConnectionError("not connected")
-        p = _Pending(cid, self)
-        with self._lock:
-            self._pending[cid] = p
         cmd = self.wire_names.get(cmd, cmd)      # a robot older than a rename gets the ID it knows (client.connect)
         # + this client's version and command protocol (2026-10-21, versioning V3): the executor logs them per
         # connection and lists them in get_versions; an older executor ignores both keys.
@@ -215,13 +227,22 @@ class Connection:
                "client_version": __version__, "protocol": PROTOCOL_VERSION}
         if options:
             msg["options"] = options
-        payload = json.dumps(msg) + "\n"
+        # Encoded BEFORE the pending entry (review G9, 2026-12-20): a value JSON cannot hold raised here and left the
+        # entry behind for ever.
+        payload = (json.dumps(msg) + "\n").encode()
+        p = _Pending(cid, self)
+        with self._lock:                         # the entry, the socket and the generation together (review G3)
+            sock = self._sock
+            if sock is None or not self._connected:
+                raise RobotConnectionError("not connected")
+            self._pending[cid] = p
         try:
             with self._send_lock:
-                self._sock.sendall(payload.encode())
-        except (OSError, AttributeError) as e:          # AttributeError: disconnect() ran meanwhile (no socket)
+                sock.sendall(payload)            # this generation's socket only: never a newer connection's
+        except OSError as e:
             with self._lock:
-                self._pending.pop(cid, None)
+                if self._pending.get(cid) is p:  # not a newer command's entry under the same id
+                    del self._pending[cid]
             raise RobotConnectionError(f"send failed: {e}")
         return p
 
@@ -229,7 +250,7 @@ class Connection:
     # Receiving / dispatch
     # ------------------------------------------------------------------ #
 
-    def _receive_loop(self, sock):
+    def _receive_loop(self, sock, gen=None):
         buf = b""
         try:
             while self._connected:
@@ -241,29 +262,40 @@ class Connection:
                     line, buf = buf.split(b"\n", 1)
                     line = line.strip()
                     if line:
-                        self._dispatch(line)
+                        self._dispatch(line, gen)
         except OSError:
             pass
         finally:
-            if self._sock is not None and self._sock is not sock:
-                # A newer connect() owns this Connection now (a fast disconnect() + connect()): this receiver's end is
-                # the OLD socket's, and its clean-up would mark the new connection lost and fail its commands (2026-11-22,
-                # found by the dry-run review). Nothing of the old connection is left to clean (disconnect() did).
+            # A newer connect() or a disconnect() owns this Connection now (a fast disconnect() + connect()): this
+            # receiver's end is the OLD socket's, and its clean-up would mark the new connection lost and fail its
+            # commands (2026-11-22, found by the dry-run review). Nothing of the old connection is left to clean
+            # (disconnect() did). By the generation since review G3 (2026-12-20), checked again in _fail_all, under
+            # the lock that a new connection's commands register under.
+            with self._lock:
+                if gen is not None:
+                    mine = gen == self._gen
+                else:                           # a call without a generation (the nets): the socket decides, as before
+                    mine = self._sock is None or self._sock is sock
+                if mine:
+                    self._connected = False
+            if not mine:
                 return
-            self._connected = False
             if self._closing:                   # our own disconnect(): it reports DISCONNECTED (2026-10-24)
-                self._fail_all("DISCONNECTED", "connection closed")
+                self._fail_all("DISCONNECTED", "connection closed", gen)
             else:
-                self._fail_all("CONNECTION_LOST", "receiver stopped")
+                self._fail_all("CONNECTION_LOST", "receiver stopped", gen)
             # The connection's last callbacks are queued (this thread queues every other one): the callback thread
             # ends after them, also when the connection was lost rather than closed (2026-11-22).
             self._end_callbacks()
 
-    def _dispatch(self, line):
+    def _dispatch(self, line, gen=None):
         try:
             msg = json.loads(line)
         except json.JSONDecodeError:
             return
+        with self._lock:
+            if gen is not None and gen != self._gen:
+                return                          # an older connection's line (review G3)
 
         cid = msg.get("id")
         if cid is None:
@@ -278,11 +310,13 @@ class Connection:
                 # An error with no command id — the access-list refusal, a line the robot could not read (BAD_JSON) —
                 # goes to on_error (2026-10-24: they carried no "type", so on_error never fired).
                 msg = {**msg, "type": "error"}
-            self._fire_event(msg)
+            self._fire_event(msg, gen)
             return
 
         status = msg.get("status")
         with self._lock:
+            if gen is not None and gen != self._gen:
+                return                          # a reconnect came between the check above and here (review G3)
             p = self._pending.get(cid)
             if p is None:
                 return
@@ -327,14 +361,19 @@ class Connection:
         p.ack.set()
         p.done.set()
 
-    def _fire_event(self, msg):
+    def _fire_event(self, msg, gen=None):
         mtype = msg.get("type")
         if mtype == "status":
             with self._status_cv:
+                if gen is not None and gen != self._status_gen:
+                    return                      # an older connection's status: never over the new one's (review G3)
                 self._status.update(msg)
                 self._status_cv.notify_all()
-            if self.on_status_change:
-                self._call_back("on_status_change", self.on_status_change, dict(self._status))
+                # A deep copy (review G8, 2026-12-20): dict() shared the nested values (lists, dicts) with the client's
+                # own status — a callback that changed one changed what every later reader saw.
+                snapshot = copy.deepcopy(self._status) if self.on_status_change else None
+            if snapshot is not None:
+                self._call_back("on_status_change", self.on_status_change, snapshot)
         elif mtype == "error":
             if self.on_error:
                 self._call_back("on_error", self.on_error, msg)
@@ -388,9 +427,13 @@ class Connection:
         with self._lock:
             self._motion_errors = [f for f in self._motion_errors if f.get("id") != cid]
 
-    def _fail_all(self, code, message):
-        """Wake every waiter with a connection error (on disconnect / socket loss)."""
+    def _fail_all(self, code, message, gen=None):
+        """Wake every waiter with a connection error (on disconnect / socket loss). `gen`: the generation that ended —
+        nothing is done once a newer connect() owns this Connection (review G3, 2026-12-20: checked under the lock its
+        commands register under, so an old receiver's end never fails the new connection's commands)."""
         with self._lock:
+            if gen is not None and gen != self._gen:
+                return
             pendings = list(self._pending.items())
             self._pending.clear()
             # Queued motion that never reached a terminal reply is a failure, not a
@@ -398,13 +441,13 @@ class Connection:
             # wait_idle() look like everything completed.
             lost = [{"id": cid, "code": code, "message": message} for cid, p in pendings if p.queued]
             self._motion_errors.extend(lost)
+            self._outstanding.clear()           # with the entries, under the same lock (review G3)
         for _, p in pendings:
             if p.error is None and p.data is None:
                 p.error = (code, message)
             p.ack.set()
             p.done.set()
         with self._idle_cv:
-            self._outstanding.clear()
             self._idle_cv.notify_all()
         with self._status_cv:
             self._status_cv.notify_all()   # wake status waiters so they don't hang
@@ -443,17 +486,18 @@ class Connection:
 
         Returns the status dict, or None on timeout / disconnect.
         """
-        # The predicate gets a copy (2026-10-24): it was handed the client's own dict, which it could change.
+        # The predicate gets a copy (2026-10-24): it was handed the client's own dict, which it could change. A DEEP
+        # copy since review G8 (2026-12-20): dict() shared the nested values, which it could change all the same.
         with self._status_cv:
             self._status_cv.wait_for(
-                lambda: predicate(dict(self._status)) or not self._connected, timeout=timeout)
-            if not self._connected or not predicate(dict(self._status)):
+                lambda: predicate(copy.deepcopy(self._status)) or not self._connected, timeout=timeout)
+            if not self._connected or not predicate(copy.deepcopy(self._status)):
                 return None
-            return dict(self._status)
+            return copy.deepcopy(self._status)
 
     def latest_status(self):
         with self._status_cv:
-            return dict(self._status)
+            return copy.deepcopy(self._status)      # nothing shared with the client's own (review G8)
 
     @staticmethod
     def wait_ack(p, timeout):
