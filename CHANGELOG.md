@@ -15,6 +15,15 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Added
 
+- `set_speed_override(percent)`: slows a running program without changing it. Every queued move, the one in progress
+  included, follows the same path at 1 to 100 % of its planned speed (at 50 %: half the speed, a quarter of the
+  acceleration, twice the time). A change acts at once: the arm slows down or speeds up along its path, within its EXEC
+  acceleration and jerk. A queued `delay()` keeps its time; jogging, RTI / SOFT_RTI streaming, homing and the gripper
+  are not slowed; `resume()` returns to the override, not to full speed. It is 100 % at every start of the control
+  loop. Any client may lower it; raising it is for the client that holds control (any client while nobody holds it),
+  otherwise `CONTROL_HELD`. `get_status()` shows `speed_override` and `exec_rate`. The dashboard has a SPEED chip on
+  every tab (10 / 25 / 50 / 100 % and a slider); while a block program runs, the chip changes it through the program.
+  `api_tests/85_speed_override.py` checks it on the arm or in the simulator.
 - `api_tests/76_external_torque.py --low / --high`: one joint moves between two angles instead of ± its amplitude, to
   measure it near its top speed. With `--joints 5 --low -88 --high 83` J5 moves at up to about 340 deg/s (169 before).
   A run whose moves take longer than the 60 s capture now says so and fails: its last moves were not recorded.
@@ -24,6 +33,13 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - PAR6's J5 friction is 0.120 Nm + 0.009 Nm·s/rad (was 0.104 + 0.041), measured on three arms up to 169 deg/s. The
   friction feedforward and the external torque estimate use it: at J5's top speed it now gives 0.19 Nm, before 0.42.
   Freedrive's friction compensation for J5 stays zero.
+
+### Fixed
+
+- EXEC `resume()` early in a move no longer ends its speed-up with a jerk far above the limit (up to 11.6 times it
+  before), and a pause or resume whose braking the acceleration check had to trim no longer loses half of it. Stopping
+  distances are unchanged (within 0.003 deg in 29 of 30 measured cases; one smooth stop ends 0.3 deg later instead of
+  being cut short).
 
 ## [5.2.2] - 2026-12-23
 
