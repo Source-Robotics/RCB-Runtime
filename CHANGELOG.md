@@ -13,6 +13,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+## [5.3.0] - 2026-12-25
+
 ### Added
 
 - `set_speed_override(percent)`: slows a running program without changing it. Every queued move, the one in progress
