@@ -54,6 +54,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- RTI ended with an exception when about 28 or more errors and warnings were active at once, for example when every
+  drive lost its connection: the list of them no longer fitted the shared memory it is published in. The list is now cut
+  to fit: hard errors before warnings, the oldest first, and `RTI.log` says how many are left out. Every error still
+  latches, stops the robot and is written to the activity log.
 - Block programs: Check failed with "the Check ended unexpectedly (exit 2)" whenever joint 1 stood at a negative angle.
 - `api_tests/71_rti_brake.py` failed its clean stop: it expected J1 to stop as hard as on an error, but a clean stop has
   had its own, softer limits (`<stop_limits>`) since 5.0.0. It now reads each stop's limits from the robot XML. J1 turns up
@@ -76,9 +80,6 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - For simulators: a joint loaded by `tools/mujoco_arm.py` sticks under a push smaller than its friction. With MuJoCo's
   own settings it crept instead, and J4 and J5 ran past their targets after a stop. `check` now pushes every joint to
   test it.
-
-  nothing uses it: it is no longer in the list. `ruckig`, at the same version, could not be built with the current build
-  tools: it has the setting it needs. A robot that is already installed needs nothing.
 
 ## [5.2.2] - 2026-12-23
 
