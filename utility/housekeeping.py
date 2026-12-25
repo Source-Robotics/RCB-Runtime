@@ -47,6 +47,7 @@ KEPT_DIRS = {"calibration": "the arms' calibration-screw readings (api_tests/65)
              "drive_captures": "utility/drive_capture.py: a drive's own recording of its fault, newest 30, ~10 KB each",
              "support": "gui_logs_tab.py: newest 3 bundles",
              "first_run": "tools/first_run.py: the first-run check's reports, a few KB each, newest 50",
+             "cartesian_limits": "tools/cartesian_limits_map.py: the workspace map's reports, one small pair per run",
              "nets": "tools/run_nets.py: one log per net, overwritten each run",
              "quality": "tools/quality.py: baselines, overwritten",
              "coverage": "tools/quality.py: the last coverage report, overwritten"}
