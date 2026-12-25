@@ -13,6 +13,15 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+### Changed
+
+- The speed filter the runtime ships with (`config/filters.xml`) is a plain `ema` 7 ms (was `dema` 16 ms, in 5.3.0
+  only). At the end of a stop the `dema` filter read up to 2 deg/s in the wrong direction for about 60 ms, and the
+  external torque estimate follows the direction of the speed: its false reading after a stop rose (J4 in a recorded
+  run: 90 % of the contact warning's threshold, 72 % with the new filter, 71 % before 5.3.0). The filtered speed is now
+  about 5 ms late on a ramp (14 ms before 5.3.0), and the filtered acceleration about 55 ms (50 in 5.3.0). At an
+  update, a value that was changed on the box stays as it is.
+
 ## [5.3.0] - 2026-12-25
 
 ### Added

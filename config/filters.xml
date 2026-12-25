@@ -49,6 +49,8 @@
     ema2      needs tau.       2-pole (two ema stages). The jerk fix.
     dema      needs tau.       Lag-REDUCED ema. NOT a 2-pole low-pass, will
                                NOT clean jerk. Use when lag hurts, not noise.
+                               It OVERSHOOTS: at the end of a stop it reads the
+                               wrong direction for a moment (see section 5).
     sma       needs window.    Moving average. Linear (constant) phase.
     butter2   needs tau.       2-pole Butterworth. Flatter passband than ema2
                                for the same lag; cutoff = 1/(2*pi*tau) Hz.
@@ -150,12 +152,21 @@
   joint at 20 / 50 / 100 % of its speed: every filter type over a fine grid, and
   the setting with the lowest error wins (being late and being noisy both count),
   one setting for all joints. Speed and torque were compared with a zero-delay
-  fit of the measurement, acceleration with the commanded acceleration.
+  fit of the measurement, acceleration with the commanded acceleration. Speed is
+  the one value that is NOT the lowest error (2026-12-25, its line says why).
 
-    speed          dema 16 ms     no delay on a ramp: a plain low-pass's delay
-                                  cost more error than its smoothing saved
-    accel          butter2 32 ms  about 5 Hz, about 50 ms late on a move; a
-                                  faster one was noisier on slow moves
+    speed          ema 7 ms       the best 1-pole setting, about 5 ms late. The
+                                  lowest error was dema 16 ms (no delay), but
+                                  at the end of a stop it read up to 2 deg/s
+                                  the WRONG WAY for about 60 ms. The external
+                                  torque estimate follows the speed's sign: a
+                                  false push after a stop (J4: 90 % of its
+                                  contact threshold, 72 % with this filter).
+                                  Freedrive's friction compensation reads the
+                                  same sign
+    accel          butter2 32 ms  about 5 Hz, about 55 ms late on a move (5 of
+                                  them the speed filter's); a faster one was
+                                  noisier on slow moves
     jerk           ema2 30 ms     a readable trace only, about 100 ms late: no
                                   setting makes jerk a measurement on this arm
     torque         ema 8 ms       light: a heavy one was further from the real
@@ -171,7 +182,7 @@
   ============================================================================
 -->
 <filters>
-    <speed type="dema" tau="0.016"/>   <!-- measured (0 diffs): 1 pole is plenty -->
+    <speed type="ema" tau="0.007"/>   <!-- measured (0 diffs): 1 pole is plenty -->
     <accel type="butter2" tau="0.032"/>   <!-- 1 diff: its own 2-pole filter measured best on moves (2026-12-23), whatever the speed filter -->
     <jerk type="ema2" tau="0.03"/>   <!-- 2 diffs: needs 2 POLES (ema2/butter2/savgol) - 1-pole ema cannot fix it at any tau -->
     <torque type="ema" tau="0.008"/>   <!-- measured (0 diffs): 1 pole. torque_external is smoothed by its observer, not by this -->
