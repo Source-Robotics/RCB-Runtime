@@ -29,6 +29,7 @@ import gui_page_core as page_core    # this page's command channel, control owne
 import gui_status_bar_core as status_bar_core   # what the status bar shows and does (no look)
 import gui_jog_core as jog_core      # the jog card: its settings, a press and a release, what it shows (no look)
 import gui_speed_override_core as speed_override_core   # the speed override: its readout and its command (no look)
+import gui_cart_step_core as cart_step_core   # the Cartesian step jog: what a press sends, and when (no look)
 import gui_gripper_core as gripper_core     # the Gripper tab: what it shows, what its controls send (no look)
 import gui_motor_core as motor_core  # the Motor tab's values and every drive readout's texts (no look)
 import gui_rt_diagnostics_core as rt_diagnostics_core   # RT Diagnostics: loop, link, nodes, GUI timing (no look)
@@ -224,6 +225,15 @@ def _speed_override_through_program(percent):
         runs.set_speed_override(percent)
         return True
     except Exception:   # noqa: BLE001 — RunError (no program runs), or no block programs on this robot
+        return False
+
+
+def _block_program_running():
+    """A block program runs right now (blockly/runs.py); False when block programs are not available."""
+    try:
+        from blockly import runs
+        return bool(runs.running())
+    except Exception:   # noqa: BLE001 — no block programs on this robot
         return False
 
 
@@ -802,6 +812,50 @@ with ui.card().classes("w-full mb-2") as _jog_card:
                     throttle=0.05,
                 ).style("width:90px; height:90px;").classes("rcb-jog")
                 ui.label("← speed →").classes("text-xs text-gray-400")
+
+    # The Cartesian step jog (2026-12-25, gui_cart_step_core.py, TODO/cartesian_step_jog_and_limits_plan.md): one
+    # press = ONE small straight-line step of the tool through EXEC (move_linear_rel_world / _rel_tool), refused while
+    # the last one has not finished. A click, not a hold: these buttons do NOT carry rcb-jog (there is no jog to keep
+    # alive or to stop; Stop is the page's own). They are owned buttons: greyed while another client holds control.
+    _cart_step = cart_step_core.new_step()
+
+    def _cart_step_press(axis, sign, turn):
+        cart_step_core.press(_page, _cart_step, shared_data, axis, sign, turn,
+                             program_running=_block_program_running())
+
+    def _on_cart_step_speed(e):
+        got = cart_step_core.set_speed(_cart_step, e.args)
+        if got is not None:
+            _cart_step_speed_lbl.set_text(f"{got:g}%")
+
+    ui.separator()
+    with ui.row().classes("items-center gap-3 flex-wrap px-3 pt-2"):
+        ui.label("Cartesian step").classes("font-bold text-sm text-gray-500 uppercase tracking-wide")
+        ui.toggle(list(cart_step_core.FRAMES), value=_cart_step["frame"],
+                  on_change=lambda e: cart_step_core.set_frame(_cart_step, e.value)).props("size=sm")
+        ui.separator().props("vertical")
+        ui.toggle({_s: f"{_s:g} mm" for _s in cart_step_core.STEPS_MM}, value=_cart_step["mm"],
+                  on_change=lambda e: cart_step_core.set_size(_cart_step, False, e.value)).props("size=sm")
+        ui.toggle({_s: f"{_s:g} deg" for _s in cart_step_core.STEPS_DEG}, value=_cart_step["deg"],
+                  on_change=lambda e: cart_step_core.set_size(_cart_step, True, e.value)).props("size=sm")
+        ui.separator().props("vertical")
+        ui.label("Speed:").classes("text-sm text-gray-500")
+        _cart_step_speed = ui.slider(min=cart_step_core.MIN_SPEED_PCT, max=cart_step_core.MAX_SPEED_PCT,
+                                     value=_cart_step["speed"]).classes("w-28")
+        _cart_step_speed_lbl = ui.label(f"{_cart_step['speed']:g}%").classes("text-sm font-mono w-8")
+        _cart_step_speed.on('update:model-value', _on_cart_step_speed)
+        ui.label("one press = one step, through EXEC mode (entered by itself)").classes("text-xs text-gray-400")
+    with ui.row().classes("items-center gap-4 px-3 pb-3 flex-wrap"):
+        for _turn in (False, True):
+            for _ai, _axis in enumerate(cart_step_core.AXES):
+                _name = f"R{_axis.lower()}" if _turn else _axis
+                with ui.row().classes("items-center gap-1"):
+                    for _sign, _mark in ((-1, "-"), (+1, "+")):
+                        _owned_btns.append(
+                            ui.button(f"{_name}{_mark}",
+                                      on_click=lambda a=_ai, g=_sign, t=_turn: _cart_step_press(a, g, t)
+                                      ).props("outline size=md no-caps"))
+        _cart_step_last = ui.label("").classes("text-xs font-mono text-gray-500")
 
 # Another arm plugged in than the one RTI started with (2026-11-28, gui_runtime_restart.py): a banner on every page with
 # "Restart the runtime…" — RTI loads each drive's Kt and runs its start-up checks only at start. In a try (review G8).
@@ -3494,9 +3548,16 @@ def _refresh_speed_override():
     _override_slider.set_value(so["percent"])
 
 
+def _refresh_cart_step():
+    """The Cartesian step's result line (gui_cart_step_core: moving / done / why not), touched only when it changed."""
+    if _cart_step_last.text != _cart_step["last"]:
+        _cart_step_last.set_text(_cart_step["last"])
+
+
 def update_tables():
     rt_diagnostics_core.tick_start(_gui_timing, time.monotonic())
     _refresh_speed_override()
+    _refresh_cart_step()
 
     # ── RTI process liveness, the status bar and the jog buttons' blocked directions: their own refreshes ──
     _status = _refresh_status_bar()

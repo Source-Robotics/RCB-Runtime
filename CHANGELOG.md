@@ -13,6 +13,17 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+### Added
+
+- The dashboard's Jog card has a **Cartesian step**: one press moves the tool ONE small step in a straight line, along
+  X, Y or Z (0.1, 1, 5 or 10 mm) or turning about them (0.1, 1 or 5 degrees), in the base frame or the tool's own
+  frame. The step is an ordinary `move_linear_rel_world` / `move_linear_rel_tool` in EXEC mode: the dashboard enters
+  EXEC by itself, the planner checks the step like any move (joint limits, zones, self-collision, singularities), and
+  a step that cannot be made is refused with the reason in words, with the arm where it was. The speed is 1 to 20 % (the
+  cap on every linear move). One step at a time: a press while the last step has not finished is refused, as is a
+  press while a block program runs, another client holds control, or the robot is not enabled and homed. Holding a
+  button does not repeat the step. Joint jogging is unchanged.
+
 ### Changed
 
 - The speed filter the runtime ships with (`config/filters.xml`) is a plain `ema` 7 ms (was `dema` 16 ms, in 5.3.0
