@@ -61,13 +61,13 @@ def main() -> int:
     setup_process(GENERAL_CPU_CORES)                     # normal scheduling, never RTI's or the CAN core
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGINT, _on_term)
-    from data.shared_data import SharedString
+    from data.shared_data import ERROR_STATE_BYTES, SharedString
     from utility.activity_log import get_rec_activity_logger, log_activity
     from utility import recorder_settings
     from utility.trace_recorder import Recorder
     from utility.trace_ring import TraceReader
 
-    error_state = SharedString("error_state", 4096)
+    error_state = SharedString("error_state", ERROR_STATE_BYTES)
     capture_request = SharedString("capture_request", 1024)
     status_str = SharedString("recorder_status", 2048)
     act_logger = get_rec_activity_logger()

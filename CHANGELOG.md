@@ -55,9 +55,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
 ### Fixed
 
 - RTI ended with an exception when about 28 or more errors and warnings were active at once, for example when every
-  drive lost its connection: the list of them no longer fitted the shared memory it is published in. The list is now cut
-  to fit: hard errors before warnings, the oldest first, and `RTI.log` says how many are left out. Every error still
-  latches, stops the robot and is written to the activity log.
+  drive lost its connection: the list of them no longer fitted the shared memory it is published in. That memory is
+  now four times as large (about 110 entries), and a list that is longer still is cut to fit: hard errors before
+  warnings, the oldest first, and `RTI.log` says how many are left out. Every error still latches, stops the robot and
+  is written to the activity log. The shared memory grows, so the whole robot service must restart together.
 - Block programs: Check failed with "the Check ended unexpectedly (exit 2)" whenever joint 1 stood at a negative angle.
 - `api_tests/71_rti_brake.py` failed its clean stop: it expected J1 to stop as hard as on an error, but a clean stop has
   had its own, softer limits (`<stop_limits>`) since 5.0.0. It now reads each stop's limits from the robot XML. J1 turns up

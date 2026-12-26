@@ -1030,11 +1030,12 @@ def _where(key):
 def _publish_error_list(shared_data, error_metadata):
     """Write the rich error list to shared memory (sorted by timestamp), "NONE" when empty.
 
-    The list has to fit error_state's block (4096 bytes: about 28 entries). One that does not is CUT to fit
-    (_cut_error_list), never raised on: when every drive is lost at once, about 27 errors and warnings latch
-    together, and SharedString.set's "String too long for shared memory block" ended RTI from inside the tick (seen
-    2026-12-25 in a simulator run whose drives were held up). Only this list is cut: the latch, rti['error_active'],
-    the mode and the activity log still carry every key."""
+    The list has to fit error_state's block (data/shared_data.ERROR_STATE_BYTES, 16384 bytes: about 110 entries). One
+    that does not is CUT to fit (_cut_error_list), never raised on: in the 4096-byte block it had until 2026-12-26,
+    every drive lost at once (29 errors and warnings together) was too long, and SharedString.set's "String too long
+    for shared memory block" ended RTI from inside the tick (seen 2026-12-25 in a simulator run whose drives were
+    held up). Only this list is cut: the latch, rti['error_active'], the mode and the activity log still carry every
+    key."""
     # ── Publish rich error list to shared memory (sorted by timestamp) ────────
     # SharedString.set() zero-fills the whole shared-memory block, so only publish
     # on edge changes instead of every RT tick.
