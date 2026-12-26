@@ -13,7 +13,8 @@ HOLD_REPEAT_AFTER_S and its keep-alives are no older than HOLD_ALIVE_S — the n
 The keep-alives come from the BROWSER, not from a server timer, as the held joint jog's do (gui_jog_keepalive.py): a
 lost release or a lost connection ends the repeating. Pointer events, so a touch screen holds a button the same way;
 a long press's context menu is suppressed on these buttons (it would end the hold), and the buttons take no scroll
-or text-selection gesture.
+or text-selection gesture. A disabled button (the page greys the twelve while another client holds control) starts
+nothing: the script looks, because a browser may deliver the pointer events of a disabled button.
 
 Not run in a browser by any net (the robot's Pi has none): `test_gui_cart_step_core` checks the text of the script
 against the names used here and in the core.
@@ -46,7 +47,10 @@ JS = """<style>
   };
   document.addEventListener('pointerdown', (e) => {
     const el = e.button === 0 && e.target.closest ? e.target.closest('.rcb-cart-step') : null;
-    const button = el ? which(el) : null;
+    // a greyed button (another client holds control) does nothing: some browsers still deliver pointer events
+    // for a disabled button, and a click on it was ignored before the hold
+    const off = el && (el.disabled || el.classList.contains('disabled'));
+    const button = el && !off ? which(el) : null;
     if (!button) return;
     stop();
     held = el;
