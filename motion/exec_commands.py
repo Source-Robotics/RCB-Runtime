@@ -182,6 +182,10 @@ def blend_problem(cmd: str, options: "MotionOptions") -> str | None:
     return None
 
 
+# The moves along a Cartesian path, and their relative forms (prefix match): the ones a tool speed applies to.
+CARTESIAN_PATH_COMMANDS = ("move_linear", "move_arc", "move_circle", "move_spline")
+
+
 # The profiles whose moves can carry a corner speed into the next move (planner_pipeline: supports_boundary_velocity).
 EXACT_VELOCITY_PROFILES = ("ruckig", "trapezoid")
 BLEND_CHAIN_MODES = ("zone", "tolerance", "ruckig_corner")
@@ -195,14 +199,20 @@ def option_notes(cmd: str, options: "MotionOptions", own: dict | None = None) ->
     - an exact_velocity `blend` above 0 on a move that cannot carry a corner speed: only move_joints with profile
       'ruckig' or 'trapezoid' does (the other profiles and every other move end at rest; review blend finding 12);
     - a `duration` on a move that joins a chain of blended moves: it sets the speed at which that move alone would
-      take that long, so inside the chain its time is approximate (decision 2a; the user kept it, 2026-11-22).
+      take that long, so inside the chain its time is approximate (decision 2a; the user kept it, 2026-11-22);
+    - a `tcp_speed` on a move of the arm that follows no Cartesian path (move_joints, move_pose): it caps nothing
+      there (2026-12-26). A pause and the gripper commands take every setting without a word, this one too.
 
     `own`: the options the move itself passed. The blend note needs `blend` among them — a session blend
     (set_blending) is not the move's own ask, and every move_pose after set_blending(50) would carry it (blend_problem
     leaves session defaults alone the same way). None = judge every option (a caller without the move's own)."""
-    if not cmd.startswith("move_") or not options.blend or float(options.blend) <= 0.0:
-        return []
     notes = []
+    if (options.tcp_speed is not None and cmd.startswith("move_") and cmd != "move_gripper"
+            and not cmd.startswith(CARTESIAN_PATH_COMMANDS)):
+        notes.append(f"tcp_speed {float(options.tcp_speed):g} mm/s has no effect on {cmd}: it caps the tool's speed "
+                     f"on moves along a Cartesian path (move_linear, the arcs, circles and splines)")
+    if not cmd.startswith("move_") or not options.blend or float(options.blend) <= 0.0:
+        return notes
     mode = options.blend_mode or "exact_velocity"
     profile = normalize_profile_name(options.profile or DEFAULT_PROFILE)
     if (mode == "exact_velocity" and (own is None or "blend" in own)
@@ -268,6 +278,7 @@ _ALLOWED_OPTION_KEYS = {
     "speed",
     "accel",
     "duration",
+    "tcp_speed",
     "blend",
     "blend_mode",
     "blend_continuity",
@@ -339,6 +350,14 @@ class MotionOptions:
              (speed, accel, duration) joint move). Lower = gentler ramps = a longer move.
       duration: force the move to take exactly this many seconds (the `t`). OVERRIDES
              `speed`. Cannot override physics: too short => DURATION_INFEASIBLE.
+      tcp_speed: MOVES ALONG A CARTESIAN PATH ONLY (move_linear, the arcs, circles, splines and
+             their relative forms). The most the TOOL travels during this move, in mm/s, above 0.
+             A ceiling, not a promise: the move is slower where `speed`, the Cartesian 20 % or a
+             joint limit hold it lower. A preference under the robot XML's
+             <exec_tool_limits><speed>: it can lower that cap for one move, never raise it. A
+             `duration` shorter than the capped move is refused (DURATION_INFEASIBLE). It does not
+             limit how fast the tool TURNS (that is the XML's <turning_speed>). On a joint move
+             it has no effect, said in the reply's note (option_notes).
       samples: explicit sample count override, reserved for dry-run/path tools
       dry_run: validate/diagnose a queued motion without sending hardware trajectory
     """
@@ -347,6 +366,7 @@ class MotionOptions:
     speed: Optional[float] = None
     accel: Optional[float] = None
     duration: Optional[float] = None
+    tcp_speed: Optional[float] = None
     blend: Optional[float] = None
     blend_mode: str = "exact_velocity"
     blend_continuity: str = "c1"
@@ -386,6 +406,11 @@ class MotionOptions:
                 updates[key] = _percent(key, value)
             elif key == "duration":
                 updates[key] = float(value)            # its rule is the planner's: INVALID_DURATION, one code for all
+            elif key == "tcp_speed":
+                v = float(value)
+                if not (math.isfinite(v) and v > 0.0):
+                    raise ValueError(f"tcp_speed must be a tool speed in mm/s above 0; got {value!r}")
+                updates[key] = v
             elif key == "blend":
                 b = float(value)
                 if not (math.isfinite(b) and b >= 0.0):

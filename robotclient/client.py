@@ -4832,11 +4832,11 @@ class RobotClient:
                 `None` (the default) waits as long as the move takes.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
-                `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (mm/s), `profile`,
+                `ramp_fraction`, `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
-                takes its default. `ik_solver`, `singularity_strategy` and `samples`
-                have no effect on a joint move. See Per-move settings.
+                takes its default. `ik_solver`, `singularity_strategy`, `samples` and
+                `tcp_speed` have no effect on a joint move. See Per-move settings.
 
         Returns:
             The command id. The call returns once the robot has accepted the move;
@@ -4894,11 +4894,11 @@ class RobotClient:
                 `None` (the default) waits as long as the move takes.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
-                `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (mm/s), `profile`,
+                `ramp_fraction`, `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
-                takes its default. `ik_solver`, `singularity_strategy` and `samples`
-                have no effect on a joint move. See Per-move settings.
+                takes its default. `ik_solver`, `singularity_strategy`, `samples` and
+                `tcp_speed` have no effect on a joint move. See Per-move settings.
 
         Returns:
             The command id. The call returns once the robot has accepted the move;
@@ -4964,10 +4964,11 @@ class RobotClient:
             angle_unit: `"rad"` or `"deg"`: the unit of every angle in this call.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
-                `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (mm/s), `profile`,
+                `ramp_fraction`, `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
-                takes its default. See Per-move settings.
+                takes its default. `tcp_speed` has no effect on this move: the tool
+                follows no Cartesian path. See Per-move settings.
 
         Returns:
             The command id. The call returns once the robot has accepted the move;
@@ -5040,7 +5041,8 @@ class RobotClient:
             angle_unit: `"rad"` or `"deg"`: the unit of every angle in this call.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (the most the tool
+                travels, in mm/s), `profile`, `ramp_fraction`,
                 `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
                 takes its default. See Per-move settings.
@@ -5069,7 +5071,8 @@ class RobotClient:
             IK_POSE_ERROR: The joint solution misses a pose on the path.
             CARTESIAN_PATH_DEVIATION: The tool would stray from the straight line,
                 usually near a singularity.
-            DURATION_INFEASIBLE: `duration` is shorter than the limits allow.
+            DURATION_INFEASIBLE: `duration` is shorter than the limits allow, the
+                tool's speed limits and `tcp_speed` included.
             INVALID_DURATION: `duration` is not a finite number of seconds above 0.
             TOPPRA_UNAVAILABLE: `profile="toppra"`, but that planner is missing.
             TOPPRA_INFEASIBLE: `profile="toppra"` found no timing within the
@@ -5087,6 +5090,8 @@ class RobotClient:
         Note:
             Moves along a Cartesian path run at no more than 20 % of the speed
             limit; a higher `speed` has no further effect.
+            `tcp_speed` and the robot's own tool speed limits are ceilings: the
+            tool goes slower where `speed` or a joint limit holds it lower.
 
         See also:
             `move_linear_rel_world()`, `move_linear_rel_tool()`, `move_pose()`
@@ -5118,7 +5123,8 @@ class RobotClient:
             angle_unit: `"rad"` or `"deg"`: the unit of every angle in this call.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (the most the tool
+                travels, in mm/s), `profile`, `ramp_fraction`,
                 `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
                 takes its default. See Per-move settings.
@@ -5147,7 +5153,8 @@ class RobotClient:
             IK_POSE_ERROR: The joint solution misses a pose on the path.
             CARTESIAN_PATH_DEVIATION: The tool would stray from the straight line,
                 usually near a singularity.
-            DURATION_INFEASIBLE: `duration` is shorter than the limits allow.
+            DURATION_INFEASIBLE: `duration` is shorter than the limits allow, the
+                tool's speed limits and `tcp_speed` included.
             INVALID_DURATION: `duration` is not a finite number of seconds above 0.
             TOPPRA_UNAVAILABLE: `profile="toppra"`, but that planner is missing.
             TOPPRA_INFEASIBLE: `profile="toppra"` found no timing within the
@@ -5165,6 +5172,8 @@ class RobotClient:
         Note:
             Moves along a Cartesian path run at no more than 20 % of the speed
             limit; a higher `speed` has no further effect.
+            `tcp_speed` and the robot's own tool speed limits are ceilings: the
+            tool goes slower where `speed` or a joint limit holds it lower.
 
         See also:
             `move_linear_rel_tool()`, `move_linear()`
@@ -5197,7 +5206,8 @@ class RobotClient:
             angle_unit: `"rad"` or `"deg"`: the unit of every angle in this call.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (the most the tool
+                travels, in mm/s), `profile`, `ramp_fraction`,
                 `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
                 takes its default. See Per-move settings.
@@ -5226,7 +5236,8 @@ class RobotClient:
             IK_POSE_ERROR: The joint solution misses a pose on the path.
             CARTESIAN_PATH_DEVIATION: The tool would stray from the straight line,
                 usually near a singularity.
-            DURATION_INFEASIBLE: `duration` is shorter than the limits allow.
+            DURATION_INFEASIBLE: `duration` is shorter than the limits allow, the
+                tool's speed limits and `tcp_speed` included.
             INVALID_DURATION: `duration` is not a finite number of seconds above 0.
             TOPPRA_UNAVAILABLE: `profile="toppra"`, but that planner is missing.
             TOPPRA_INFEASIBLE: `profile="toppra"` found no timing within the
@@ -5244,6 +5255,8 @@ class RobotClient:
         Note:
             Moves along a Cartesian path run at no more than 20 % of the speed
             limit; a higher `speed` has no further effect.
+            `tcp_speed` and the robot's own tool speed limits are ceilings: the
+            tool goes slower where `speed` or a joint limit holds it lower.
 
         See also:
             `move_linear_rel_world()`, `move_linear()`
@@ -5280,7 +5293,8 @@ class RobotClient:
             angle_unit: `"rad"` or `"deg"`: the unit of every angle in this call.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (the most the tool
+                travels, in mm/s), `profile`, `ramp_fraction`,
                 `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
                 takes its default. See Per-move settings.
@@ -5314,7 +5328,8 @@ class RobotClient:
             IK_POSE_ERROR: The joint solution misses a pose on the path.
             CARTESIAN_PATH_DEVIATION: The tool would stray from the curve, usually
                 near a singularity.
-            DURATION_INFEASIBLE: `duration` is shorter than the limits allow.
+            DURATION_INFEASIBLE: `duration` is shorter than the limits allow, the
+                tool's speed limits and `tcp_speed` included.
             INVALID_DURATION: `duration` is not a finite number of seconds above 0.
             TOPPRA_UNAVAILABLE: `profile="toppra"`, but that planner is missing.
             TOPPRA_INFEASIBLE: `profile="toppra"` found no timing within the
@@ -5335,6 +5350,8 @@ class RobotClient:
             A curve that would exceed an acceleration limit is slowed down, to
             25 % of `speed` at most, before it fails; with `duration` set it is
             not slowed.
+            `tcp_speed` and the robot's own tool speed limits are ceilings: the
+            tool goes slower where `speed` or a joint limit holds it lower.
 
         See also:
             `move_arc_rel_world()`, `move_arc_rel_tool()`, `move_circle()`
@@ -5364,7 +5381,8 @@ class RobotClient:
             angle_unit: `"rad"` or `"deg"`: the unit of every angle in this call.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (the most the tool
+                travels, in mm/s), `profile`, `ramp_fraction`,
                 `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
                 takes its default. See Per-move settings.
@@ -5398,7 +5416,8 @@ class RobotClient:
             IK_POSE_ERROR: The joint solution misses a pose on the path.
             CARTESIAN_PATH_DEVIATION: The tool would stray from the curve, usually
                 near a singularity.
-            DURATION_INFEASIBLE: `duration` is shorter than the limits allow.
+            DURATION_INFEASIBLE: `duration` is shorter than the limits allow, the
+                tool's speed limits and `tcp_speed` included.
             INVALID_DURATION: `duration` is not a finite number of seconds above 0.
             TOPPRA_UNAVAILABLE: `profile="toppra"`, but that planner is missing.
             TOPPRA_INFEASIBLE: `profile="toppra"` found no timing within the
@@ -5419,6 +5438,8 @@ class RobotClient:
             A curve that would exceed an acceleration limit is slowed down, to
             25 % of `speed` at most, before it fails; with `duration` set it is
             not slowed.
+            `tcp_speed` and the robot's own tool speed limits are ceilings: the
+            tool goes slower where `speed` or a joint limit holds it lower.
 
         See also:
             `move_arc_rel_tool()`, `move_arc()`
@@ -5446,7 +5467,8 @@ class RobotClient:
             angle_unit: `"rad"` or `"deg"`: the unit of every angle in this call.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (the most the tool
+                travels, in mm/s), `profile`, `ramp_fraction`,
                 `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
                 takes its default. See Per-move settings.
@@ -5480,7 +5502,8 @@ class RobotClient:
             IK_POSE_ERROR: The joint solution misses a pose on the path.
             CARTESIAN_PATH_DEVIATION: The tool would stray from the curve, usually
                 near a singularity.
-            DURATION_INFEASIBLE: `duration` is shorter than the limits allow.
+            DURATION_INFEASIBLE: `duration` is shorter than the limits allow, the
+                tool's speed limits and `tcp_speed` included.
             INVALID_DURATION: `duration` is not a finite number of seconds above 0.
             TOPPRA_UNAVAILABLE: `profile="toppra"`, but that planner is missing.
             TOPPRA_INFEASIBLE: `profile="toppra"` found no timing within the
@@ -5501,6 +5524,8 @@ class RobotClient:
             A curve that would exceed an acceleration limit is slowed down, to
             25 % of `speed` at most, before it fails; with `duration` set it is
             not slowed.
+            `tcp_speed` and the robot's own tool speed limits are ceilings: the
+            tool goes slower where `speed` or a joint limit holds it lower.
 
         See also:
             `move_arc_rel_world()`, `move_arc()`
@@ -5532,7 +5557,8 @@ class RobotClient:
                 `None` (the default) waits as long as the move takes.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (the most the tool
+                travels, in mm/s), `profile`, `ramp_fraction`,
                 `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
                 takes its default. See Per-move settings.
@@ -5566,7 +5592,8 @@ class RobotClient:
             IK_POSE_ERROR: The joint solution misses a pose on the path.
             CARTESIAN_PATH_DEVIATION: The tool would stray from the curve, usually
                 near a singularity.
-            DURATION_INFEASIBLE: `duration` is shorter than the limits allow.
+            DURATION_INFEASIBLE: `duration` is shorter than the limits allow, the
+                tool's speed limits and `tcp_speed` included.
             INVALID_DURATION: `duration` is not a finite number of seconds above 0.
             TOPPRA_UNAVAILABLE: `profile="toppra"`, but that planner is missing.
             TOPPRA_INFEASIBLE: `profile="toppra"` found no timing within the
@@ -5587,6 +5614,8 @@ class RobotClient:
             A curve that would exceed an acceleration limit is slowed down, to
             25 % of `speed` at most, before it fails; with `duration` set it is
             not slowed.
+            `tcp_speed` and the robot's own tool speed limits are ceilings: the
+            tool goes slower where `speed` or a joint limit holds it lower.
 
         See also:
             `move_circle_rel_world()`, `move_circle_rel_tool()`, `move_arc()`
@@ -5620,7 +5649,8 @@ class RobotClient:
                 `None` (the default) waits as long as the move takes.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (the most the tool
+                travels, in mm/s), `profile`, `ramp_fraction`,
                 `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
                 takes its default. See Per-move settings.
@@ -5654,7 +5684,8 @@ class RobotClient:
             IK_POSE_ERROR: The joint solution misses a pose on the path.
             CARTESIAN_PATH_DEVIATION: The tool would stray from the curve, usually
                 near a singularity.
-            DURATION_INFEASIBLE: `duration` is shorter than the limits allow.
+            DURATION_INFEASIBLE: `duration` is shorter than the limits allow, the
+                tool's speed limits and `tcp_speed` included.
             INVALID_DURATION: `duration` is not a finite number of seconds above 0.
             TOPPRA_UNAVAILABLE: `profile="toppra"`, but that planner is missing.
             TOPPRA_INFEASIBLE: `profile="toppra"` found no timing within the
@@ -5675,6 +5706,8 @@ class RobotClient:
             A curve that would exceed an acceleration limit is slowed down, to
             25 % of `speed` at most, before it fails; with `duration` set it is
             not slowed.
+            `tcp_speed` and the robot's own tool speed limits are ceilings: the
+            tool goes slower where `speed` or a joint limit holds it lower.
 
         See also:
             `move_circle_rel_tool()`, `move_circle()`
@@ -5707,7 +5740,8 @@ class RobotClient:
                 `None` (the default) waits as long as the move takes.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (the most the tool
+                travels, in mm/s), `profile`, `ramp_fraction`,
                 `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
                 takes its default. See Per-move settings.
@@ -5741,7 +5775,8 @@ class RobotClient:
             IK_POSE_ERROR: The joint solution misses a pose on the path.
             CARTESIAN_PATH_DEVIATION: The tool would stray from the curve, usually
                 near a singularity.
-            DURATION_INFEASIBLE: `duration` is shorter than the limits allow.
+            DURATION_INFEASIBLE: `duration` is shorter than the limits allow, the
+                tool's speed limits and `tcp_speed` included.
             INVALID_DURATION: `duration` is not a finite number of seconds above 0.
             TOPPRA_UNAVAILABLE: `profile="toppra"`, but that planner is missing.
             TOPPRA_INFEASIBLE: `profile="toppra"` found no timing within the
@@ -5762,6 +5797,8 @@ class RobotClient:
             A curve that would exceed an acceleration limit is slowed down, to
             25 % of `speed` at most, before it fails; with `duration` set it is
             not slowed.
+            `tcp_speed` and the robot's own tool speed limits are ceilings: the
+            tool goes slower where `speed` or a joint limit holds it lower.
 
         See also:
             `move_circle_rel_world()`, `move_circle()`
@@ -5791,7 +5828,8 @@ class RobotClient:
             angle_unit: `"rad"` or `"deg"`: the unit of every angle in this call.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (the most the tool
+                travels, in mm/s), `profile`, `ramp_fraction`,
                 `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
                 takes its default. See Per-move settings.
@@ -5825,7 +5863,8 @@ class RobotClient:
             IK_POSE_ERROR: The joint solution misses a pose on the path.
             CARTESIAN_PATH_DEVIATION: The tool would stray from the curve, usually
                 near a singularity.
-            DURATION_INFEASIBLE: `duration` is shorter than the limits allow.
+            DURATION_INFEASIBLE: `duration` is shorter than the limits allow, the
+                tool's speed limits and `tcp_speed` included.
             INVALID_DURATION: `duration` is not a finite number of seconds above 0.
             TOPPRA_UNAVAILABLE: `profile="toppra"`, but that planner is missing.
             TOPPRA_INFEASIBLE: `profile="toppra"` found no timing within the
@@ -5846,6 +5885,8 @@ class RobotClient:
             A curve that would exceed an acceleration limit is slowed down, to
             25 % of `speed` at most, before it fails; with `duration` set it is
             not slowed.
+            `tcp_speed` and the robot's own tool speed limits are ceilings: the
+            tool goes slower where `speed` or a joint limit holds it lower.
 
         See also:
             `move_spline_rel_world()`, `move_spline_rel_tool()`, `move_linear()`
@@ -5879,7 +5920,8 @@ class RobotClient:
             angle_unit: `"rad"` or `"deg"`: the unit of every angle in this call.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (the most the tool
+                travels, in mm/s), `profile`, `ramp_fraction`,
                 `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
                 takes its default. See Per-move settings.
@@ -5913,7 +5955,8 @@ class RobotClient:
             IK_POSE_ERROR: The joint solution misses a pose on the path.
             CARTESIAN_PATH_DEVIATION: The tool would stray from the curve, usually
                 near a singularity.
-            DURATION_INFEASIBLE: `duration` is shorter than the limits allow.
+            DURATION_INFEASIBLE: `duration` is shorter than the limits allow, the
+                tool's speed limits and `tcp_speed` included.
             INVALID_DURATION: `duration` is not a finite number of seconds above 0.
             TOPPRA_UNAVAILABLE: `profile="toppra"`, but that planner is missing.
             TOPPRA_INFEASIBLE: `profile="toppra"` found no timing within the
@@ -5934,6 +5977,8 @@ class RobotClient:
             A curve that would exceed an acceleration limit is slowed down, to
             25 % of `speed` at most, before it fails; with `duration` set it is
             not slowed.
+            `tcp_speed` and the robot's own tool speed limits are ceilings: the
+            tool goes slower where `speed` or a joint limit holds it lower.
 
         See also:
             `move_spline_rel_tool()`, `move_spline()`
@@ -5966,7 +6011,8 @@ class RobotClient:
             angle_unit: `"rad"` or `"deg"`: the unit of every angle in this call.
             **options: Settings for this move only, overriding the defaults:
                 `speed`, `accel` and `jerk` (percent of the limit, above 0 and at most
-                100: 1 means 1 %), `duration` (seconds), `profile`, `ramp_fraction`,
+                100: 1 means 1 %), `duration` (seconds), `tcp_speed` (the most the tool
+                travels, in mm/s), `profile`, `ramp_fraction`,
                 `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. A setting left out
                 takes its default. See Per-move settings.
@@ -6000,7 +6046,8 @@ class RobotClient:
             IK_POSE_ERROR: The joint solution misses a pose on the path.
             CARTESIAN_PATH_DEVIATION: The tool would stray from the curve, usually
                 near a singularity.
-            DURATION_INFEASIBLE: `duration` is shorter than the limits allow.
+            DURATION_INFEASIBLE: `duration` is shorter than the limits allow, the
+                tool's speed limits and `tcp_speed` included.
             INVALID_DURATION: `duration` is not a finite number of seconds above 0.
             TOPPRA_UNAVAILABLE: `profile="toppra"`, but that planner is missing.
             TOPPRA_INFEASIBLE: `profile="toppra"` found no timing within the
@@ -6021,6 +6068,8 @@ class RobotClient:
             A curve that would exceed an acceleration limit is slowed down, to
             25 % of `speed` at most, before it fails; with `duration` set it is
             not slowed.
+            `tcp_speed` and the robot's own tool speed limits are ceilings: the
+            tool goes slower where `speed` or a joint limit holds it lower.
 
         See also:
             `move_spline_rel_world()`, `move_spline()`
@@ -6061,8 +6110,8 @@ class RobotClient:
             timeout: Seconds to wait for the move to finish, in sync mode only;
                 `None` (the default) waits as long as the move takes.
             **options: Settings for this pause only, the same as a move's: `speed`,
-                `accel`, `duration` (seconds), `profile`, `jerk`, `ramp_fraction`,
-                `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
+                `accel`, `duration` (seconds), `tcp_speed`, `profile`, `jerk`,
+                `ramp_fraction`, `blend`, `blend_mode`, `blend_continuity`, `ik_solver`,
                 `singularity_strategy`, `samples` and `dry_run`. Only `duration`
                 changes a pause: it replaces `seconds`. See Per-move settings.
 
@@ -6158,7 +6207,7 @@ class RobotClient:
             timeout: Seconds to wait for the jaws to settle, in sync mode only;
                 `None` (the default) waits as long as they take.
             **options: Accepted as on a move: `speed`, `accel`, `duration`,
-                `profile`, `jerk`, `ramp_fraction`, `blend`, `blend_mode`,
+                `tcp_speed`, `profile`, `jerk`, `ramp_fraction`, `blend`, `blend_mode`,
                 `blend_continuity`, `ik_solver`, `singularity_strategy`, `samples`
                 and `dry_run`. Only `dry_run` changes a gripper command: the robot
                 checks it and moves nothing. An unknown setting or a bad value is
@@ -6229,7 +6278,7 @@ class RobotClient:
             timeout: Seconds to wait for the jaws to settle, in sync mode only;
                 `None` (the default) waits as long as they take.
             **options: Accepted as on a move: `speed`, `accel`, `duration`,
-                `profile`, `jerk`, `ramp_fraction`, `blend`, `blend_mode`,
+                `tcp_speed`, `profile`, `jerk`, `ramp_fraction`, `blend`, `blend_mode`,
                 `blend_continuity`, `ik_solver`, `singularity_strategy`, `samples`
                 and `dry_run`. Only `dry_run` changes a gripper command: the robot
                 checks it and moves nothing. An unknown setting or a bad value is
@@ -6344,8 +6393,8 @@ class RobotClient:
                 configuration.
             timeout: Seconds to wait for the jaws to settle, in sync mode only;
                 `None` (the default) waits as long as they take.
-            **options: Accepted as on a move: `accel`, `duration`, `profile`,
-                `jerk`, `ramp_fraction`, `blend`, `blend_mode`,
+            **options: Accepted as on a move: `accel`, `duration`, `tcp_speed`,
+                `profile`, `jerk`, `ramp_fraction`, `blend`, `blend_mode`,
                 `blend_continuity`, `ik_solver`, `singularity_strategy`, `samples`
                 and `dry_run` (`speed` is this command's own argument above). Only
                 `dry_run` changes a gripper command: the robot checks it and moves

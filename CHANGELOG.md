@@ -23,9 +23,28 @@ What changed in each version of the RCB runtime. The newest version is at the to
   cap on every linear move). One step at a time: a press while the last step has not finished is refused, as is a
   press while a block program runs, another client holds control, or the robot is not enabled and homed. Holding a
   button does not repeat the step. Joint jogging is unchanged.
+- Tool speed limits for the moves along a Cartesian path (`move_linear` and its relative forms, the arcs, circles
+  and splines, blended chains of them, the dashboard's Cartesian step). The robot XML has `<exec_tool_limits>`:
+  `<speed>` (m/s) and `<turning_speed>` (rad/s), the most the tool travels and turns; 0 = no cap. A cap is a ceiling:
+  where the joints cannot supply it, the move is slower. `<safety><max_tcp_velocity>` stays the ceiling for the whole
+  machine and a cap above it is clamped with a warning. A move's `speed` in percent and the speed override work under
+  the cap; a `duration` shorter than the capped move is refused (`DURATION_INFEASIBLE`). Joint moves are not capped. A
+  single move with the `ruckig`, `trapezoid`, `quintic` or `s_curve` profile holds a cap exactly; a `toppra` move and
+  blended chains hold it to within about 2 %. Read at the command executor's start; the offline dry run plans with
+  the same values.
+- `tcp_speed`, a new per-move setting on the moves along a Cartesian path: the most the tool travels during that
+  move, in mm/s (`robot.move_linear(..., tcp_speed=50)`). It can lower the robot's cap for one move, never raise it,
+  and like the cap it is a ceiling: the move is slower where `speed`, the 20 % of the Cartesian moves or a joint
+  limit hold it lower. In a chain of blended moves each move keeps its own, and a corner takes the lower of the two
+  it joins. On a joint move it has no effect, which the reply's note says. A robot older than this release refuses
+  the setting as unknown (`BAD_OPTIONS`).
 
 ### Changed
 
+- PAR6's tool is held to 250 mm/s and 150 deg/s on the moves along a Cartesian path (`robots/PAR6.xml`
+  `<exec_tool_limits>`, see Added). At the 20 % these moves run at today the joints rarely supply that much, so most
+  programs do not change; a move with a `duration` that needs the tool faster is now refused
+  (`DURATION_INFEASIBLE`). The two values arrive with the update; write 0 for no cap.
 - The speed filter the runtime ships with (`config/filters.xml`) is a plain `ema` 7 ms (was `dema` 16 ms, in 5.3.0
   only). At the end of a stop the `dema` filter read up to 2 deg/s in the wrong direction for about 60 ms, and the
   external torque estimate follows the direction of the speed: its false reading after a stop rose (J4 in a recorded

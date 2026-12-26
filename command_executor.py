@@ -4839,6 +4839,9 @@ def main():
         joint_limits=(cfg['software_joint_limit_negative'], cfg['software_joint_limit_positive']),
         zones=_zone_setup["zones"], tool_spheres=_zone_setup["tool_spheres"],
         gripper_current_limit_ma=cfg.get('gripper_Ilim'),    # the gripper XML's <Ilim>: no gripper command above it
+        # The tool's caps on the straight-line moves, from the robot XML's <exec_tool_limits> (0 = no cap).
+        tool_speed_limit=cfg['exec_tool_limits']['speed'],
+        tool_turning_speed_limit=cfg['exec_tool_limits']['turning_speed'],
     )
     _planner.set_self_collision(_self_collision_model)
     _planner.start()
@@ -4848,7 +4851,9 @@ def main():
     threading.Thread(target=executor_heartbeat, daemon=True).start()
     logger.info(f"command hub ready — {JOINT_NUM} joints, "
                  f"vmax={np.round(MAX_VEL, 2).tolist()} rad/s, "
-                 f"amax={np.round(MAX_ACCEL, 2).tolist()} rad/s^2 (from robot XML)")
+                 f"amax={np.round(MAX_ACCEL, 2).tolist()} rad/s^2 (from robot XML); "
+                 f"linear moves' tool caps: {cfg['exec_tool_limits']['speed']:g} m/s, "
+                 f"{cfg['exec_tool_limits']['turning_speed']:g} rad/s (0 = none)")
     tcp_server()
 
 

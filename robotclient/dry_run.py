@@ -198,7 +198,8 @@ class _OfflineTrajectoryPlanner(TrajectoryPlanner):
     """TrajectoryPlanner with its live output boundary replaced by memory."""
 
     def __init__(self, initial_joints_rad, joint_num, max_vel, max_accel, dt, robot,
-                 max_jerk=None, joint_limits=None, gripper_current_limit_ma=None):
+                 max_jerk=None, joint_limits=None, gripper_current_limit_ma=None,
+                 tool_speed_limit=0.0, tool_turning_speed_limit=0.0):
         self._initial_joints = np.asarray(initial_joints_rad, dtype=np.float64).copy()
         self._commands = {}
         self._segments = []
@@ -214,6 +215,8 @@ class _OfflineTrajectoryPlanner(TrajectoryPlanner):
             max_jerk=max_jerk,
             joint_limits=joint_limits,
             gripper_current_limit_ma=gripper_current_limit_ma,
+            tool_speed_limit=tool_speed_limit,
+            tool_turning_speed_limit=tool_turning_speed_limit,
         )
 
     @property
@@ -476,7 +479,10 @@ class DryRunRobotClient(RobotClient):
             joint_limits=(config["software_joint_limit_negative"],
                           config["software_joint_limit_positive"]),
             # the gripper XML's <Ilim>, as command_executor passes it: a gripper current above it is BAD_ARGUMENTS
-            gripper_current_limit_ma=config.get("gripper_Ilim"))
+            gripper_current_limit_ma=config.get("gripper_Ilim"),
+            # the tool's caps on the straight-line moves, as command_executor passes them (<exec_tool_limits>)
+            tool_speed_limit=config["exec_tool_limits"]["speed"],
+            tool_turning_speed_limit=config["exec_tool_limits"]["turning_speed"])
         can = config.get("gripper_CAN_gripper", 0)          # as command_executor reads it (NaN = none): NO_GRIPPER
         self._has_can_gripper = not (isinstance(can, float) and np.isnan(can)) and int(can) == 1
         # The same safety zones command_executor checks, so a preview refuses what the robot would.

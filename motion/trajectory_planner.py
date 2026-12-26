@@ -345,13 +345,22 @@ class TrajectoryPlanner(Thread):
     GRIPPER_POSITION_TOLERANCE = 5   # raw 0-255 units; "close enough" counts as arrived
     GRIPPER_DEBOUNCE_TICKS = 3       # consecutive nonzero polls before a code is believed
     CARTESIAN_MOVE_MAX_SPEED_SCALE = 0.20  # first hardware linear moves stay deliberately slow
+    # The tool's caps on the path-follower lanes (a toppra linear move, the blended Cartesian chains): the share of a
+    # cap the per-waypoint speed scale asks for. The follower holds a speed limit at its grid points, the cap's scale
+    # is an estimate per segment, and in a blend corner the timing is set by the corner itself, so without a margin
+    # the planned tool speed came out 0.3-4.7 % ABOVE the cap (measured 2026-12-26: single moves, zone and tolerance
+    # chains, a turning chain, a spliced stream). With it the same cases reach 93-102 % of the cap: the worst is a
+    # tight corner that also turns (1.8 % over). Measuring the result and solving again was tried and taken out: in
+    # that corner a lower scale gave MORE excess (1.6 % -> 2.8 %). The arc-length lanes hold a cap exactly (their
+    # path speed is the tool's) and take no margin.
+    TOOL_CAP_FOLLOWER_MARGIN = 0.95
 
     def __init__(self, motion_queue, joint_num, max_vel, max_accel, dt,
                  read_current_joints, speed_scale=1.0, read_gripper_status=None,
                  read_gripper_position=None,
                  robot=None, read_exec_runway=None, offline_output=False,
                  max_jerk=None, joint_limits=None, zones=(), tool_spheres=(), gripper_current_limit_ma=None,
-                 read_exec_rate=None):
+                 read_exec_rate=None, tool_speed_limit=0.0, tool_turning_speed_limit=0.0):
         """
         Args:
             motion_queue:        queue.Queue of QueuedCommand records (legacy dicts
@@ -392,6 +401,11 @@ class TrajectoryPlanner(Thread):
                                  Every planned trajectory is checked against them before it
                                  is sent (JOINT_LIMIT). None falls back to the robot model's
                                  qlim (itself read from the same XML); with neither, no check.
+            tool_speed_limit:    the most the TOOL may travel on a straight-line (Cartesian) move, m/s,
+                                 from the robot XML's <exec_tool_limits><speed>. 0 = no cap: only the
+                                 joint limits slow such a move, as before the cap existed.
+            tool_turning_speed_limit: the most the tool may TURN on such a move, rad/s
+                                 (<exec_tool_limits><turning_speed>). 0 = no cap.
         """
         super().__init__(daemon=True, name="TrajectoryPlanner")
         self._queue = motion_queue
@@ -404,6 +418,10 @@ class TrajectoryPlanner(Thread):
         # and ruckig_corner blending read this; no other profile bounds jerk at all.
         self._max_jerk = None if max_jerk is None else np.asarray(max_jerk, dtype=np.float64)
         self._dt = dt
+        # The tool's caps on the Cartesian moves (_tool_cap_times). A ceiling, never a promise: the joint limits
+        # still slow a move wherever a direction is weak. Not finite or below 0 -> no cap.
+        self._tool_speed_limit = self._cap_or_off(tool_speed_limit)
+        self._tool_turn_limit = self._cap_or_off(tool_turning_speed_limit)
         self._read_current_joints = read_current_joints
         self._read_gripper_status = read_gripper_status
         self._gripper_current_limit_ma = gripper_current_limit_ma   # the gripper XML's <Ilim> (2026-10-24)
@@ -1536,8 +1554,9 @@ class TrajectoryPlanner(Thread):
                 sd0 = path_velocity_from_joint_velocity(prefix, split_qd, s=0.0)
                 # The chain's own timing along the prefix (blends done right: it was the last command's speed and
                 # the unscaled acceleration).
-                self._parameterize_chain(prefix, dict(timing, vel_scale=self._vel_scale_along(
-                    geometry, timing["vel_scale"], float(timed_arc[candidate]), prefix)), sd_start=sd0)
+                member, cap = self._prefix_scales(timing, geometry, float(timed_arc[candidate]), prefix, split_qd)
+                self._parameterize_chain(prefix, dict(
+                    timing, vel_scale=member if cap is None else np.minimum(member, cap)), sd_start=sd0)
                 return candidate
             except TOPPRAInfeasible:
                 continue
@@ -1956,14 +1975,38 @@ class TrajectoryPlanner(Thread):
         prefix_rows = layout["prefix_rows"]
         vs = np.empty(geom.shape[0], dtype=np.float64)
         split_arc = float(self._cumulative_arclength(held["sample"].positions)[held["split"]])
-        vs[:prefix_rows] = self._vel_scale_along(held["geometry"], old["vel_scale"], split_arc, geom[:prefix_rows])
+        vs[:prefix_rows], cap_prefix = self._prefix_scales(
+            old, held["geometry"], split_arc, geom[:prefix_rows], held["sample"].velocities[held["split"]])
         vs[off:] = self._chain_vel_scale(rest.shape[0], layout["rest_bounds"], layout["rest_zones"], new_speeds)
         vs[prefix_rows - 1:layout["handoff"]] = min(held_speeds[-1], new_speeds[0])
+        # The tool's caps on a Cartesian stream: estimated for the NEW rows; the reused prefix keeps the batch's
+        # (_prefix_scales: recomputing those could come out a hair tighter than the speed the split is taken at).
+        tool_cap_scale, tool_speeds = None, None
+        if held["splice"]["family"] != "joint":
+            # Each move its own travel cap (`tcp_speed`), laid out as the speeds are above: the new moves on their
+            # rows, the new corner the lower of the held chain's last move and the first new one.
+            new_caps = [self._tool_speed_cap_for(self._cmd_options(c)) for c in cmds]
+            held_caps = list((old.get("tool_speeds") or [self._tool_speed_limit] * len(old["speeds"]))
+                             [held["sent_cmds"]:])
+            tool_speeds = held_caps + new_caps
+            first = prefix_rows - 1
+            row_caps = np.empty(geom.shape[0] - first, dtype=np.float64)
+            row_caps[off - first:] = self._chain_tool_speed_caps(
+                rest.shape[0], layout["rest_bounds"], layout["rest_zones"], new_caps)
+            row_caps[:layout["handoff"] - first] = min(c if c > 0.0 else np.inf for c in (held_caps[-1], new_caps[0]))
+            cap_scale = self._tool_cap_scale(geom[first:], row_caps)
+            if cap_scale is not None:
+                tool_cap_scale = np.ones(geom.shape[0], dtype=np.float64)
+                tool_cap_scale[prefix_rows - 1:] = cap_scale
+                if cap_prefix is not None:        # the reused rows keep the scale the batch ran them with
+                    tool_cap_scale[:prefix_rows - 1] = cap_prefix[:prefix_rows - 1]
+                    tool_cap_scale[prefix_rows - 1] = min(tool_cap_scale[prefix_rows - 1], cap_prefix[prefix_rows - 1])
         return {"speeds": held_speeds + new_speeds,
                 "accel_scale": min([old["accel_scale"]]
                                    + [self._accel_scale_for(self._cmd_options(c)) for c in cmds]),
                 "time_scale": max([old["time_scale"]] + new_speeds),
-                "vel_scale": vs}
+                "vel_scale": vs if tool_cap_scale is None else np.minimum(vs, tool_cap_scale),
+                "member_scale": vs, "tool_cap_scale": tool_cap_scale, "tool_speeds": tool_speeds}
 
     def _build_joint_continuation(self, held, cmds, split_q):
         """Reuse the planned geometry from the split; build the new corner + the WHOLE
@@ -2225,10 +2268,22 @@ class TrajectoryPlanner(Thread):
         slowest's, one slow move made a fast one take tens of seconds to reach its speed) and `vel_scale` (one per
         geometry row, _chain_vel_scale)."""
         speeds = self._member_speeds(chain, geometry, boundaries, cartesian=cartesian)
+        member_scale = vel_scale = self._chain_vel_scale(geometry.shape[0], boundaries, zones, speeds)
+        # A Cartesian chain keeps the tool's caps too (<exec_tool_limits>, and each move its own `tcp_speed`; none
+        # set = nothing changes). A member's `duration` is the approximate one it already was in a chain: the cap
+        # wins over it.
+        tool_speeds = [self._tool_speed_cap_for(self._cmd_options(c)) for c in chain] if cartesian else None
+        cap_scale = (self._tool_cap_scale(geometry, self._chain_tool_speed_caps(
+            geometry.shape[0], boundaries, zones, tool_speeds)) if cartesian else None)
+        if cap_scale is not None:
+            vel_scale = np.minimum(member_scale, cap_scale)
         return {"speeds": speeds,
                 "accel_scale": min(self._accel_scale_for(self._cmd_options(c)) for c in chain),
                 "time_scale": max(speeds),
-                "vel_scale": self._chain_vel_scale(geometry.shape[0], boundaries, zones, speeds)}
+                "vel_scale": vel_scale,
+                # The two parts of vel_scale, kept apart for a splice's reused prefix (_prefix_scales), and each
+                # member's travel cap (m/s, 0 = none; None for a joint chain) for the corner a splice adds:
+                "member_scale": member_scale, "tool_cap_scale": cap_scale, "tool_speeds": tool_speeds}
 
     def _parameterize_chain(self, geometry, timing, sd_start=0.0):
         """TOPPRA over a chain's (or a splice continuation's) joint geometry with its timing (_chain_timing), to rest."""
@@ -3606,6 +3661,12 @@ class TrajectoryPlanner(Thread):
         alim = self._max_accel * self._accel_scale_for(options)
         sdot_max = float(np.min(vlim / worst))
         sddot_max = float(np.min(alim / worst))
+        # The tool's own caps (<exec_tool_limits> and the move's `tcp_speed`; none set = nothing changes): the path
+        # runs no faster than its slowest segment allows. Applied BEFORE the duration probe, so a `duration` shorter
+        # than the capped move is refused by name (DURATION_INFEASIBLE) instead of breaking the cap.
+        cap_t = self._tool_cap_times(waypoints, self._tool_speed_cap_for(options))
+        if cap_t is not None:
+            sdot_max = min(sdot_max, float(np.min(np.diff(ss) / np.maximum(cap_t, 1e-12))))
 
         # The path's jerk limit, mapped from the joints' as sdot / sddot are (review M7, 2026-11-22): the six joint
         # limits went into this one-axis problem as they were, and the solver used the first — J1's 28.8 rad/s^3 where
@@ -3722,15 +3783,33 @@ class TrajectoryPlanner(Thread):
             # `accel` and `duration` were ignored on THIS branch even after they were wired
             # into the scalar one — the branch returns early, so it needs them explicitly.
             max_accel = self._max_accel * self._accel_scale_for(options)
+            # The tool's own caps (<exec_tool_limits> and the move's `tcp_speed`; none set = None = exactly the
+            # calls as they were): one speed scale per waypoint, the lower of the move's speed and what the cap
+            # allows there.
+            cap_scale = self._tool_cap_scale(waypoints, self._tool_speed_cap_for(options))
+            if cap_scale is not None and np.all(cap_scale >= 1.0):
+                cap_scale = None           # the joint limits keep the tool under its caps on the whole path
+            vel_scale = None if cap_scale is None else np.minimum(speed_scale, cap_scale)
+
             # The same codes as the joint moves for the same failures (2026-10-23 review: they escaped as PLAN_FAIL).
             try:
-                if options.duration is not None:
+                if options.duration is not None and cap_scale is None:
                     probe = self._toppra_path_parameterizer.parameterize_path(
                         waypoints, self._max_vel, max_accel, self._dt, speed_scale=speed_scale)
                     speed_scale = self._scale_for_duration(
                         options, probe.num_points * self._dt, speed_scale)
+                elif options.duration is not None:
+                    # Under a cap the move's time no longer scales as 1 / speed (the capped part does not speed up),
+                    # so the fastest legal move is planned itself: the joints at their limits, the tool at its caps.
+                    # A shorter `duration` is refused; a longer one slows that whole profile by one factor (the
+                    # joints' speed and the tool's with it, the acceleration by its square), which meets the time
+                    # and stays under the caps.
+                    probe = self._toppra_path_parameterizer.parameterize_path(
+                        waypoints, self._max_vel, max_accel, self._dt, speed_scale=1.0, vel_scale=cap_scale)
+                    speed_scale = self._scale_for_duration(options, probe.num_points * self._dt, 1.0)
+                    vel_scale = cap_scale * speed_scale
                 timed = self._toppra_path_parameterizer.parameterize_path(
-                    waypoints, self._max_vel, max_accel, self._dt, speed_scale=speed_scale)
+                    waypoints, self._max_vel, max_accel, self._dt, speed_scale=speed_scale, vel_scale=vel_scale)
             except TOPPRAUnavailable as e:
                 raise PlannerError("TOPPRA_UNAVAILABLE", str(e)) from e
             except TOPPRAInfeasible as e:
@@ -3971,6 +4050,119 @@ class TrajectoryPlanner(Thread):
         result = self._solve_curve_path(ctype, start, args, cid, options, dry_run=bool(options.dry_run))
         return self._retime_curve_path(result, options)
 
+    @staticmethod
+    def _cap_or_off(value):
+        """A tool cap as the planner uses it: the value, or 0.0 (no cap) for anything that is no finite number above 0."""
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        return v if np.isfinite(v) and v > 0.0 else 0.0
+
+    def _tool_steps(self, waypoints):
+        """What the TOOL does between consecutive joint samples: (travel in metres, turn in radians), one value per
+        segment, from the planner's own forward kinematics."""
+        poses = [calculate_forward_kinematics(self._robot, q) for q in waypoints]
+        xyz = np.array([T.t for T in poses], dtype=np.float64)
+        d_trans = np.linalg.norm(np.diff(xyz, axis=0), axis=1)
+        d_turn = np.zeros_like(d_trans)
+        for i in range(len(poses) - 1):
+            rel = poses[i].R.T @ poses[i + 1].R
+            cos = float(np.clip((np.trace(rel) - 1.0) / 2.0, -1.0, 1.0))
+            d_turn[i] = np.arccos(cos)
+        return d_trans, d_turn
+
+    def _tool_speed_cap_for(self, options):
+        """The travel cap of ONE move, in m/s (0.0 = none): the lower of the robot XML's <exec_tool_limits><speed> and
+        the move's own `tcp_speed` (mm/s on the wire). A preference: it can lower the robot's cap, never raise it."""
+        own = self._cap_or_off(getattr(options, "tcp_speed", None)) / 1000.0
+        if own <= 0.0:
+            return self._tool_speed_limit
+        return own if self._tool_speed_limit <= 0.0 else min(own, self._tool_speed_limit)
+
+    def _chain_tool_speed_caps(self, n_rows, boundaries, zones, caps):
+        """A chain's travel caps per geometry row, from one cap per member (_tool_speed_cap_for; 0 = none): each row
+        its member's, a corner zone the lower of the two moves it joins — as their speeds are (_chain_vel_scale)."""
+        return self._chain_vel_scale(n_rows, boundaries, zones, [c if c > 0.0 else np.inf for c in caps])
+
+    def _tool_cap_times(self, rows, speed_cap=None):
+        """The SHORTEST time each segment of `rows` (joint samples along a Cartesian path) may take for the tool to
+        stay within its caps: the tool's travel / the speed cap or its turn / the turning cap, whichever is longer.
+        Seconds, one value per segment; None when no cap is set, so a caller then changes nothing.
+
+        `speed_cap`: the travel cap in m/s — one value for the whole path (a single move: _tool_speed_cap_for) or
+        one per row (a chain, each move its own: _chain_tool_speed_caps; a segment takes the lower of its two
+        rows'); 0 or infinity = none there. None = the robot XML's <exec_tool_limits><speed>. The turning cap is
+        always the XML's <turning_speed>."""
+        w_cap = self._tool_turn_limit
+        if self._robot is None or len(rows) < 2:
+            return None
+        v = np.asarray(self._tool_speed_limit if speed_cap is None else speed_cap, dtype=np.float64)
+        if v.ndim == 0:
+            v_seg = float(v) if np.isfinite(v) and v > 0.0 else None
+        else:
+            v = np.where(np.isfinite(v) & (v > 0.0), v, np.inf)
+            v_seg = np.minimum(v[:-1], v[1:])
+            if not np.any(np.isfinite(v_seg)):
+                v_seg = None
+        if v_seg is None and w_cap <= 0.0:
+            return None
+        d_trans, d_turn = self._tool_steps(rows)
+        t = np.zeros_like(d_trans)
+        if v_seg is not None:
+            t = np.maximum(t, d_trans / v_seg)
+        if w_cap > 0.0:
+            t = np.maximum(t, d_turn / w_cap)
+        return t
+
+    def _tool_cap_scale(self, rows, speed_cap=None):
+        """The tool's caps as a speed scale per row of `rows`, for the path follower (TOPPRA's per-waypoint
+        `vel_scale`): the share of the joint speed limits at which the segments around a row take at least their
+        _tool_cap_times (`speed_cap` as there). 1.0 where the joint limits already keep the tool under its caps;
+        None when no cap is set.
+
+        Why a share of the JOINT limits: the path follower bounds the path speed by `joint limit x scale / |dq/ds|`,
+        so a segment that needs t_joint seconds at the full joint limits takes t_joint / scale; the scale
+        t_joint / t_cap makes it take the cap's time (x TOOL_CAP_FOLLOWER_MARGIN, for what the follower lets through
+        between its grid points)."""
+        cap_t = self._tool_cap_times(rows, speed_cap)
+        if cap_t is None:
+            return None
+        rows = np.asarray(rows, dtype=np.float64)
+        t_joint = np.max(np.abs(np.diff(rows, axis=0)) / (self._max_vel[None, :] + 1e-12), axis=1)
+        share = self.TOOL_CAP_FOLLOWER_MARGIN * t_joint
+        seg = np.ones_like(cap_t)
+        slow = cap_t > share
+        seg[slow] = np.maximum(share[slow] / cap_t[slow], 1e-3)
+        scale = np.ones(rows.shape[0], dtype=np.float64)
+        scale[:-1] = seg
+        scale[1:] = np.minimum(scale[1:], seg)
+        return scale
+
+    def _prefix_scales(self, timing, geometry, start_arc, rows, start_qd):
+        """The speed scales of a reused prefix (`rows`, a path along `geometry` from its arc length `start_arc`, on
+        which the arm already moves with the joint velocity `start_qd`), from the batch's timing: (the moves' part,
+        the tool caps' part or None when no cap is set).
+
+        The moves' part is _vel_scale_along's, as before the caps existed. The caps' part changes from row to row
+        (the tool's speed per joint speed changes along a path), so it is mapped EXACTLY: each row takes the value of
+        the geometry row at or before it, which gives the follower the same limit between two rows as the batch had
+        there (the slower-of-two rule of _vel_scale_along, applied on top of the follower's own, made the limit at
+        the start lower than the speed the arm was running at, and no capped move could hold its tail). The first
+        two rows are lifted to the share of the joint limits the arm is using right now: the batch may sit a hair
+        over its limit between two grid points, and a start above the limit is a start the follower refuses."""
+        member = self._vel_scale_along(geometry, timing.get("member_scale", timing["vel_scale"]), start_arc, rows)
+        cap = timing.get("tool_cap_scale")
+        if cap is None:
+            return member, None
+        ga = self._cumulative_arclength(geometry)
+        ra = float(start_arc) + self._cumulative_arclength(np.asarray(rows, dtype=np.float64))
+        i = np.clip(np.searchsorted(ga, ra + 1e-9, side="right") - 1, 0, len(ga) - 1)
+        cap_rows = np.asarray(cap, dtype=np.float64)[i].copy()
+        share = float(np.max(np.abs(np.asarray(start_qd, dtype=np.float64)) / (self._max_vel + 1e-12)))
+        cap_rows[:2] = np.maximum(cap_rows[:2], min(1.0, share * 1.002))
+        return member, cap_rows
+
     def _cartesian_arclength(self, waypoints):
         """Cumulative distance TRAVELLED BY THE TOOL along an IK'd joint path, in metres.
 
@@ -3986,15 +4178,8 @@ class TrajectoryPlanner(Thread):
         motion/cartesian_paths.py already uses to make a pure-rotation move commensurable
         with a pure-translation one.
         """
-        poses = [calculate_forward_kinematics(self._robot, q) for q in waypoints]
-        xyz = np.array([T.t for T in poses], dtype=np.float64)
-        d_trans = np.linalg.norm(np.diff(xyz, axis=0), axis=1)
-        d_rot = np.zeros_like(d_trans)
-        for i in range(len(poses) - 1):
-            rel = poses[i].R.T @ poses[i + 1].R
-            cos = float(np.clip((np.trace(rel) - 1.0) / 2.0, -1.0, 1.0))
-            d_rot[i] = np.arccos(cos) * CART_ROTATION_RADIUS_M
-        step = np.hypot(d_trans, d_rot)
+        d_trans, d_turn = self._tool_steps(waypoints)
+        step = np.hypot(d_trans, d_turn * CART_ROTATION_RADIUS_M)
         return np.concatenate(([0.0], np.cumsum(step)))
 
     def _report_complete(self, cid):

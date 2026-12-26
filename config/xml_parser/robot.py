@@ -82,6 +82,40 @@ _DERIVED_JERK_FACTOR = 50.0   # accel reaches full scale in ~20 ms; see robots/P
 _DERIVED_TRQ_RATE_PER_TAU = 11.5   # torque-rate-to-peak-torque ratio; a motion-smoothness limit, well below the electrical ceiling
 
 
+def _exec_tool_limits(root: ET.Element, max_tcp_velocity: float) -> dict:
+    """Read <exec_tool_limits>: what the TOOL may do on EXEC's straight-line (Cartesian) moves.
+
+    The per-mode tier of the tool's limits, as <exec_limits> is of a joint's: <safety><max_tcp_velocity> is the
+    ceiling for the whole machine, this block is what EXEC's linear moves ask for within it. Returns
+
+        speed          m/s    the most the tool travels   (<speed>)
+        turning_speed  rad/s  the most the tool turns     (<turning_speed>)
+
+    0 = no cap: only the joint limits slow a linear move, as before the block existed. The rules of the per-mode
+    tier (_fill_mode_limit_defaults): a missing block or value takes the ceiling when one is set (so a set
+    <max_tcp_velocity> also caps the linear moves), a speed above the ceiling is clamped with a warning, and a value
+    that is no number or below 0 counts as missing, with a warning. The turning speed has no ceiling key.
+    """
+    block = root.find("exec_tool_limits")
+    out = {}
+    for tag in ("speed", "turning_speed"):
+        value = get_child_float(block, tag, 0.0)
+        if not (math.isfinite(value) and value >= 0.0):
+            logger.warning("robot XML <exec_tool_limits><%s> is %r, no number at or above 0 — read as not set.",
+                           tag, value)
+            value = 0.0
+        out[tag] = value
+    ceiling = float(max_tcp_velocity) if math.isfinite(max_tcp_velocity) and max_tcp_velocity > 0.0 else 0.0
+    if ceiling > 0.0:
+        if out["speed"] > ceiling:
+            logger.warning("robot XML <exec_tool_limits><speed> is %.4g m/s, above the ceiling "
+                           "<safety><max_tcp_velocity>=%.4g — clamped. A per-mode block can lower a limit, never "
+                           "raise it.", out["speed"], ceiling)
+        if out["speed"] <= 0.0 or out["speed"] > ceiling:
+            out["speed"] = ceiling
+    return out
+
+
 def _fill_motion_limit_defaults(cfg: dict) -> dict:
     """Fill any NaN acceleration / jerk / torque-rate limit with a derived value.
 
@@ -933,4 +967,5 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
     # would make every comparison False and silently let a mode limit through unclamped.
     _fill_mode_limit_defaults(cfg)
     _fill_stop_limit_defaults(cfg)          # after both: its fallbacks are EXEC's resolved values
+    cfg['exec_tool_limits'] = _exec_tool_limits(root, cfg['safety']['max_tcp_velocity'])
     return cfg

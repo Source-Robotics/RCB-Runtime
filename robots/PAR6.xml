@@ -697,6 +697,32 @@
              at a ~14 cm lever + the gripper's ~0.25 of their ~1.5 Nm); 150 g was fine. -->
     </safety>
 
+    <!-- What the TOOL may do on EXEC's straight-line (Cartesian) moves: move_linear and its relative forms, the curve
+         moves, blended chains of them, the dashboard's Cartesian step. The per-mode tier of the tool's limits, as
+         <exec_limits> is of a joint's: <safety><max_tcp_velocity> above is the ceiling for the whole machine, this
+         block is what EXEC's linear moves ask for within it.
+           <speed>          m/s    the most the tool travels
+           <turning_speed>  rad/s  the most the tool turns
+         Shipped: 0.25 m/s (250 mm/s) and 2.618 rad/s (150 deg/s) — the user, 2026-12-26: the manual-mode speed of
+         the robot safety standard; the joints supply it in the arm's good directions in 95 % of the workspace or
+         more (tools/cartesian_limits_map.py; the worst direction reaches about 150 mm/s in half of it).
+         0 = NO CAP: only the joint limits slow a linear move, as before this block existed. A cap is a
+         CEILING, not a promise: where the joints cannot supply it in a direction, the move is slower (the joint
+         limits always hold). How closely it is held: exactly by a single move with the ruckig, trapezoid, quintic or
+         s_curve profile; by a toppra move and by blended chains to within about 2 % (planned 93-102 % of the cap,
+         the most in a tight blend corner that also turns). A missing value takes the ceiling when one is set; a
+         speed above the ceiling is clamped
+         with a warning. A move's `speed` in percent and the speed override work as before, under the cap; a
+         move's own `tcp_speed` (mm/s) can lower the speed cap for that move, never raise it; a `duration` shorter
+         than the capped move is refused (DURATION_INFEASIBLE). Joint moves (move_joints, move_pose) are not capped
+         by it. What the joint limits allow at the tool across the workspace:
+         tools/cartesian_limits_map.py. Read by command_executor at its start (config/xml_parser/robot.py
+         _exec_tool_limits -> motion/trajectory_planner.py _tool_cap_times). -->
+    <exec_tool_limits>
+        <speed>0.25</speed>
+        <turning_speed>2.618</turning_speed>
+    </exec_tool_limits>
+
     <!-- Self-collision geometry (2026-10-06; refitted 2026-10-07 from Source Robotics' PAR6 description package 2.0 —
          ~/Desktop/PAR6 Description): the arm's convex pieces, fitted from the CAD meshes by
          tools/self_collision_capsules.py (export), in robots/PAR6_collision.json. Frames: 0 = base, 1-5 = the links
