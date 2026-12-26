@@ -542,8 +542,8 @@ def setup(joints: int = 6, force_reinit: bool = False):
         ("TCP_speed_filtered",         np.float64, 6),
         # TCP spatial acceleration [ax,ay,az, alx,aly,alz], world frame. _raw from raw joint
         # inputs; _filtered = analytic J·q̈_f + J̇·q̇_f through the 'tcp_accel' filter (config/
-        # filters.xml) — the J̇·q̇ term is quadratic in velocity so it needs its own low-pass
-        # even on filtered joint inputs.
+        # filters.xml; 'none' as shipped: with the joint acceleration filtered, one more only
+        # made it later, measured 2026-12-23).
         ("TCP_acceleration_raw",       np.float64, 6),
         ("TCP_acceleration_filtered",  np.float64, 6),
         ("jacobian_sigma_min",         np.float64, 1),
@@ -793,6 +793,10 @@ def setup(joints: int = 6, force_reinit: bool = False):
         "exec_stopping",            # 1.0 = a stop is braking / dropping the program (2026-10-14)
         "exec_stop_seq",            # the stop epoch of the last COMPLETED stop (command_executor waits for it)
         "exec_completion_policy_idx", # 0=commanded, 1=settled, 2=strict
+        "exec_speed_override",      # the speed override asked for, percent 1-100 (ExecHandler.set_speed_override;
+                                    # 100 at every RTI start)
+        "exec_rate",                # the playback rate in force this tick: 0 = stopped .. 1 = as planned (the
+                                    # override while a program plays; ramping, 0 in a pause)
         "exec_samples_remaining",   # samples RTI still has buffered (current+next), for the
                                     # planner's rolling-buffer deadline cross-check
                                     # (TODO/blending_design.md §6). 0.0 when idle/held.

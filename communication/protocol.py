@@ -97,6 +97,10 @@ ALWAYS_OPEN = frozenset({
     "identify_arm",
     # make-it-safer — anyone, always, no exceptions
     "stop", "pause", "disable", "safety_stop", "clear_errors",
+    # The speed override (2026-12-23): LOWERING it is make-it-safer, open to everyone. RAISING it changes how the
+    # holder's program moves and is the holder's alone — that half is refused in the command's own handler
+    # (command_executor._handle_set_speed_override, CONTROL_HELD), because this gate sees a name, not a value.
+    "set_speed_override",
     # A jog has NO timeout: the GUI sends one jog on mouse-down and one jog_stop on
     # mouse-up, and the arm moves for as long as that takes. If control changes hands
     # mid-jog (forced takeover, or the holder's 30 s idle expiry during a long button hold),
@@ -244,6 +248,8 @@ COMMAND_RULES = {
     # instead of silently forwarding a command RTI has nothing to apply it to.
     "pause":         (IMMEDIATE, ["EXEC"], None, False),
     "resume":        (IMMEDIATE, ["EXEC"], None, False),
+    # The rate programs play at, 1-100 % (2026-12-23): any mode, any state — it is kept for the next program.
+    "set_speed_override": (IMMEDIATE, None, None, False),
     # --- mode + planner config ---
     # EXEC and JOG are reached ONLY from IDLE (utility/state_machine.py VALID_TRANSITIONS). Asked for
     # from any other mode, RTI refuses the switch and the client just waits out its timeout, so refuse

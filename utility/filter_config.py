@@ -60,6 +60,10 @@ def default_filter_config() -> dict:
     (ema2); torque is measured (0 diffs) so 1 pole. tau values are STARTING points — refine
     on live motion. These are NOT "today's behaviour": jerk_filtered/torque_filtered are new
     fields, so there is nothing to stay bit-compatible with.
+
+    They are only the fallback for a missing or broken file, and for a signal the file leaves
+    out. The shipped config/filters.xml carries other values, measured on recorded moves on
+    2026-12-23 (its header names them and says how they were found).
     """
     return {
         "speed":         {"kind": "ema",  "tau": 0.0246},   # == the old hardcoded alpha=0.15

@@ -79,7 +79,7 @@ import numpy as np
 import zmq
 from spatialmath import SE3
 
-from communication.exec_channels import BATCH_FLAG_BLEND_CONTINUES, pack_batch, pack_fence
+from communication.exec_channels import BATCH_FLAG_BLEND_CONTINUES, BATCH_FLAG_DWELL, pack_batch, pack_fence
 from communication.protocol import canonical_command
 from config.networking import ZMQ_EXEC_TRAJECTORY_SOCKET, ZMQ_EXEC_STATUS_SOCKET, ZMQ_CMD_SOCKET
 from motion.exec_commands import (
@@ -350,7 +350,8 @@ class TrajectoryPlanner(Thread):
                  read_current_joints, speed_scale=1.0, read_gripper_status=None,
                  read_gripper_position=None,
                  robot=None, read_exec_runway=None, offline_output=False,
-                 max_jerk=None, joint_limits=None, zones=(), tool_spheres=(), gripper_current_limit_ma=None):
+                 max_jerk=None, joint_limits=None, zones=(), tool_spheres=(), gripper_current_limit_ma=None,
+                 read_exec_rate=None):
         """
         Args:
             motion_queue:        queue.Queue of QueuedCommand records (legacy dicts
@@ -379,6 +380,11 @@ class TrajectoryPlanner(Thread):
                                  as they were before phase 5. A planner that cannot see
                                  RTI's runway must never hold a tail back, because it
                                  has no way to know when RTI is about to run dry.
+            read_exec_rate:      callable() -> float, the rate RTI plays a program at right now
+                                 (rti['exec_rate']: 0 in a pause, the speed override while one
+                                 plays, 1 = as planned). The wait for RTI to take a batch counts
+                                 only the time in which it could (_send_range). None: every
+                                 second counts, as before the speed override existed.
             offline_output:      do not create output ZMQ sockets. Intended only for
                                  an offline planner subclass that overrides every send/
                                  checkpoint hook with an in-memory collector.
@@ -405,6 +411,7 @@ class TrajectoryPlanner(Thread):
         # the position criterion both fall back to trusting the status code alone.
         self._read_gripper_position = read_gripper_position
         self._read_exec_runway = read_exec_runway
+        self._read_exec_rate = read_exec_rate
         self._robot = robot
         self._offline_output = bool(offline_output)
         self._held = None            # in-flight chain whose braking tail is held back
@@ -1269,6 +1276,19 @@ class TrajectoryPlanner(Thread):
 
     def _min_body_s(self, family):
         return self.SPLICE_MIN_BODY_S[family]
+
+    def _drain_share(self):
+        """The share of the time just waited in which RTI could take a batch: the rate it plays at (0 in a pause, the
+        speed override while a program plays, 1 = as planned). 1 when it cannot be read: every second counts."""
+        if self._read_exec_rate is None:
+            return 1.0
+        try:
+            rate = float(self._read_exec_rate())
+        except Exception:                           # noqa: BLE001 — unreadable: count the time in full
+            return 1.0
+        if not (rate == rate):                      # NaN
+            return 1.0
+        return min(1.0, max(0.0, rate))
 
     def _exec_runway(self):
         """Samples RTI still has buffered, or None if we can't see it."""
@@ -4073,7 +4093,9 @@ class TrajectoryPlanner(Thread):
             self._report_complete(cid)
             return
         flags = BATCH_FLAG_BLEND_CONTINUES if v_corner > 1e-9 else 0
-        sent = self._send_chunks(sample.positions, sample.velocities, cid, sample.torque_ff, flags=flags)
+        # A delay's rows count time: marked on every chunk, so that the speed override does not stretch them.
+        sent = self._send_chunks(sample.positions, sample.velocities, cid, sample.torque_ff, flags=flags,
+                                 every_flags=BATCH_FLAG_DWELL if ctype == "delay" else 0)
         if sent:
             with self.abort_gate:                # flush() resets these under the same lock (2026-11-18 review M1)
                 if self._cmd_epoch == self._epoch:
@@ -4090,7 +4112,7 @@ class TrajectoryPlanner(Thread):
         # _last_exit_speed alone so the next command starts from the last state we
         # know RTI actually has.
 
-    def _send_chunks(self, pos, vel, cid, torque_ff=None, flags=0):
+    def _send_chunks(self, pos, vel, cid, torque_ff=None, flags=0, every_flags=0):
         """Send a trajectory in <=MAX_CHUNK_SIZE pieces. Only the final chunk carries
         the checkpoint id — RTI (and thus the client) sees exactly one completion,
         on that last piece, regardless of how many chunks the move took.
@@ -4110,10 +4132,10 @@ class TrajectoryPlanner(Thread):
         n = pos.shape[0]
         if torque_ff is None:
             torque_ff = np.zeros((n, self.joint_num), dtype=np.float32)
-        return self._send_range(pos, vel, torque_ff, 0, n, cid, flags=flags)
+        return self._send_range(pos, vel, torque_ff, 0, n, cid, flags=flags, every_flags=every_flags)
 
     def _send_range(self, pos, vel, torque_ff, range_start, range_end, cid, flags=0,
-                    terminal=True):
+                    terminal=True, every_flags=0):
         """Send samples [range_start:range_end) of shared pos/vel/torque_ff arrays,
         in <=MAX_CHUNK_SIZE wire pieces. Only the final wire piece (at range_end)
         carries the checkpoint id/is_last_chunk/flags.
@@ -4129,6 +4151,13 @@ class TrajectoryPlanner(Thread):
         rolling buffer sends for a command's body — RTI must play straight on into the
         continuation (or the tail) we send next, rather than completing the command and
         settling. The command's checkpoint fires later, on whichever range does end it.
+
+        every_flags: flags for EVERY wire piece of the range (BATCH_FLAG_DWELL: a delay's rows).
+
+        The wait for RTI to take a piece (SEND_TIMEOUT_MS) counts only the time in which RTI
+        could take one (_drain_share, 2026-12-23): not a pause, and a program played at a
+        speed override of 10 % gets ten times as long. Counted in full, a long program at a
+        low override failed SEND_TIMEOUT once the pipe was full, as a long pause always could.
         """
         problem = self._range_problem(pos, vel, torque_ff, range_start, range_end)
         if problem is not None:
@@ -4145,7 +4174,7 @@ class TrajectoryPlanner(Thread):
         for start_idx in range(range_start, range_end, self.MAX_CHUNK_SIZE):
             end_idx = min(start_idx + self.MAX_CHUNK_SIZE, range_end)
             is_last = terminal and (end_idx == range_end)
-            chunk_flags = flags if is_last else 0
+            chunk_flags = (flags if is_last else 0) | every_flags
             batch = pack_batch(pos[start_idx:end_idx], vel[start_idx:end_idx],
                                torque_ff[start_idx:end_idx],
                                checkpoint_id=cid if is_last else "", is_last_chunk=is_last,
@@ -4153,7 +4182,8 @@ class TrajectoryPlanner(Thread):
             # Each try under abort_gate, so a Stop's flush (which counts the epoch up and sends the fence under the
             # same lock) can never fall between the epoch check and the send; non-blocking, so the lock is never held
             # while RTI is not draining (a Stop / disable must not wait on it) — retried outside it until the timeout.
-            deadline = time.monotonic() + self.SEND_TIMEOUT_MS / 1000.0
+            budget = self.SEND_TIMEOUT_MS / 1000.0       # seconds in which RTI could have taken the piece
+            waited_from = time.monotonic()
             while True:
                 with self.abort_gate:
                     if self._cmd_epoch != self._epoch:
@@ -4168,7 +4198,10 @@ class TrajectoryPlanner(Thread):
                         break
                     except zmq.Again:
                         pass
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                budget -= (now - waited_from) * self._drain_share()
+                waited_from = now
+                if budget <= 0.0:
                     logger.error(f"send timed out (RTI not draining) — "
                                 f"{end_idx}/{range_end} waypoints sent for id={cid}")
                     self._report_error(cid, "SEND_TIMEOUT",

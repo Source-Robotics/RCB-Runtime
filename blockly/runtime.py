@@ -20,6 +20,10 @@ reader, its SIGTERM handler). They only set flags here; the robot commands they 
 by one worker thread, never by the caller: a signal handler that sent a command itself could deadlock on the
 connection's send lock if it interrupted the main thread inside a send. `stop` and `pause` are never gated by
 control ownership; `resume` is (it is OWNED), so it goes over the program's own connection — this one.
+set_speed_override(percent) goes the same way (2026-12-23, TODO/speed_override_plan.md): RAISING the speed override is
+the control holder's, and while a block program runs that is this program — the dashboard's own connection would be
+refused. A block's time limit (move_timeout) counts the time at the override's share: a block slowed to 20 % may take
+five times as long.
 
 Events go to `emit` — by default one JSON object per line on stdout (the runner's protocol, plan §4):
     {"type": "state", "state": "starting|running|paused|done"}   ("stopped" / "error" are the runner's)
@@ -381,6 +385,14 @@ def stop():
     _robot_cmds.put("stop")
 
 
+def set_speed_override(percent):
+    """The robot's speed override (1 to 100 %), sent over the program's own connection by the worker thread — see the
+    module docstring. Ignored once the program is stopping."""
+    if _flags["stop"]:
+        return
+    _robot_cmds.put(("override", float(percent)))
+
+
 def stop_robot_now():
     """robot.stop() from the CALLER's thread — only for the runner's main thread once the program has ended (never
     from a signal handler). Best effort: the program is over either way."""
@@ -408,12 +420,18 @@ def close():
 # ── inside ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def _robot_worker():
-    """Sends pause / resume / stop for the control functions, in order, from one thread."""
+    """Sends pause / resume / stop / the speed override for the control functions, in order, from one thread."""
     while True:
         cmd = _robot_cmds.get()
         robot = _run["robot"]
         if cmd is None or robot is None:
             return
+        if isinstance(cmd, tuple):                     # ("override", percent)
+            try:
+                robot.set_speed_override(cmd[1])
+            except (RobotError, OSError, ValueError) as e:
+                log(f"the speed override {cmd[1]:g} % was not accepted by the robot: {e}", "warning")
+            continue
         try:
             if cmd == "pause":
                 robot.pause()
@@ -426,6 +444,19 @@ def _robot_worker():
                 robot.stop()
         except (RobotError, OSError) as e:
             log(f"{cmd} was not accepted by the robot: {e}", "warning")
+
+
+def _play_share(robot):
+    """The share of the time just waited that counts as a block's RUNNING time: the robot's speed override (0.2 at
+    20 %), from the status the robot pushes to this connection — no command is sent. A block slowed to a fifth takes
+    five times as long without having failed. 1 when the status has no such value (every second counts)."""
+    try:
+        pct = float(robot.latest_status().get("speed_override", 100.0))
+    except (AttributeError, TypeError, ValueError):
+        return 1.0
+    if not 1.0 <= pct <= 100.0:                        # NaN too
+        return 1.0
+    return pct / 100.0
 
 
 def _check_stop():
@@ -464,6 +495,6 @@ def _settle():
         except RobotTimeout:
             _run["waited"] = True
             if not _flags["paused"]:
-                running_s += SLICE_S
+                running_s += SLICE_S * _play_share(robot)
             if running_s > _settings["move_timeout"]:
                 raise RobotTimeout(f"the block did not finish within {_settings['move_timeout']:g} s") from None

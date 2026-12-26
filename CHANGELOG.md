@@ -27,15 +27,15 @@ What changed in each version of the RCB runtime. The newest version is at the to
   recording with the drives' PD law.
 - Homing records how far each joint really moved when it backed off its endstop: in `RTI.log` and in
   `temp_data/homing_arms.json` (`backed_off`, motor ticks). Homing itself works as before.
-- `api_tests/76_external_torque.py --low / --high`: one joint moves between two angles instead of ± its amplitude, to
-  measure it near its top speed. With `--joints 5 --low -88 --high 83` J5 moves at up to about 340 deg/s (169 before).
-  A run whose moves take longer than the 60 s capture now says so and fails: its last moves were not recorded.
 
 ### Changed
 
-- PAR6's J5 friction is 0.120 Nm + 0.009 Nm·s/rad (was 0.104 + 0.041), measured on three arms up to 169 deg/s. The
-  friction feedforward and the external torque estimate use it: at J5's top speed it now gives 0.19 Nm, before 0.42.
-  Freedrive's friction compensation for J5 stays zero.
+- The speed filter the runtime ships with (`config/filters.xml`) is a plain `ema` 7 ms (was `dema` 16 ms, in 5.3.0
+  only). At the end of a stop the `dema` filter read up to 2 deg/s in the wrong direction for about 60 ms, and the
+  external torque estimate follows the direction of the speed: its false reading after a stop rose (J4 in a recorded
+  run: 90 % of the contact warning's threshold, 72 % with the new filter, 71 % before 5.3.0). The filtered speed is now
+  about 5 ms late on a ramp (14 ms before 5.3.0), and the filtered acceleration about 55 ms (50 in 5.3.0). At an
+  update, a value that was changed on the box stays as it is.
 - For simulators: the drive model (`sim/actuator_model.py`) lets a joint's position setpoint run on at the commanded
   speed between two commands, as the drives do since firmware 111 (`<setpoint_run_on_ms>`). A replayed recording's
   torques (`tools/mujoco_arm.py replay`) were wrong at speed without it. The actuator file
@@ -81,6 +81,49 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - For simulators: a joint loaded by `tools/mujoco_arm.py` sticks under a push smaller than its friction. With MuJoCo's
   own settings it crept instead, and J4 and J5 ran past their targets after a stop. `check` now pushes every joint to
   test it.
+
+## [5.3.0] - 2026-12-25
+
+### Added
+
+- `set_speed_override(percent)`: slows a running program without changing it. Every queued move, the one in progress
+  included, follows the same path at 1 to 100 % of its planned speed (at 50 %: half the speed, a quarter of the
+  acceleration, twice the time). A change acts at once: the arm slows down or speeds up along its path, within its EXEC
+  acceleration and jerk. A queued `delay()` keeps its time; jogging, RTI / SOFT_RTI streaming, homing and the gripper
+  are not slowed; `resume()` returns to the override, not to full speed. It is 100 % at every start of the control
+  loop. Any client may lower it; raising it is for the client that holds control (any client while nobody holds it),
+  otherwise `CONTROL_HELD`. `get_status()` shows `speed_override` and `exec_rate`. The dashboard has a SPEED chip on
+  every tab (10 / 25 / 50 / 100 % and a slider); while a block program runs, the chip changes it through the program.
+  `api_tests/85_speed_override.py` checks it on the arm or in the simulator.
+- `api_tests/76_external_torque.py --low / --high`: one joint moves between two angles instead of ± its amplitude, to
+  measure it near its top speed. With `--joints 5 --low -88 --high 83` J5 moves at up to about 340 deg/s (169 before).
+  A run whose moves take longer than the 60 s capture now says so and fails: its last moves were not recorded.
+
+### Changed
+
+- PAR6's J5 friction is 0.120 Nm + 0.009 Nm·s/rad (was 0.104 + 0.041), measured on three arms up to 169 deg/s. The
+  friction feedforward and the external torque estimate use it: at J5's top speed it now gives 0.19 Nm, before 0.42.
+  Freedrive's friction compensation for J5 stays zero.
+- The signal filters the runtime ships with (`config/filters.xml`), measured on recorded moves of every joint: speed
+  `dema` 16 ms (was `butter2` 10.1 ms), acceleration `butter2` 32 ms (was `dema` 5.1 ms), jerk `ema2` 30 ms (was `ema`
+  135.1 ms), torque `ema` 8 ms (was `ema` 100.1 ms), tool acceleration no filter (was `ema` 24.6 ms). The filtered
+  speed no longer trails the real speed by 14 ms and the filtered torque no longer by 98 ms. The overspeed check, the
+  external torque estimate and freedrive's friction compensation read the filtered speed. At an update, a value
+  that was changed on the box stays as it is.
+- The dashboard's Tune Filters tab, and the notes a save writes beside each filter in `config/filters.xml`, no longer
+  say that acceleration needs no filter and that the tool's acceleration needs one of its own: with the measured
+  filters above it is the other way round. The file's header now names the reason for each shipped value and how
+  late the filtered acceleration (about 50 ms) and jerk (about 100 ms) are.
+
+### Fixed
+
+- EXEC `resume()` early in a move no longer ends its speed-up with a jerk far above the limit (up to 11.6 times it
+  before), and a pause or resume whose braking the acceleration check had to trim no longer loses half of it. Stopping
+  distances are unchanged (within 0.003 deg in 29 of 30 measured cases; one smooth stop ends 0.3 deg later instead of
+  being cut short).
+- The dashboard no longer keeps 12-14 MB of memory for every page load (a reload or a closed browser tab). A page with
+  an upload button stayed in the web library's caches for good, so a browser reloading the page every half minute
+  used up the robot computer's memory within hours; a closed page is now freed within about 30 s.
 
 ## [5.2.2] - 2026-12-23
 

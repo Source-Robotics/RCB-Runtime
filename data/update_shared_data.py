@@ -172,9 +172,10 @@ def update_joint_rest(*, shared_data, Joint_data, filter_banks, joint_num, delta
     # function, so [-1] is t-1). The deque carries both raw (j_s, j_a) and filtered
     # (j_s_filtered, j_a_filtered), so each derivative differences like with like. The filter
     # banks supply the smoothing state; the deque supplies the 1-sample history — separate
-    # concerns. A signal needs as many poles as differentiations, so the accel bank is a
-    # single stage (default 'none' — its filtered-speed input already carries one pole) and
-    # the jerk bank must be 2-pole.
+    # concerns. A signal needs as many poles as differentiations: the accel bank acts on top of
+    # the speed filter (the difference of the FILTERED speed), the jerk bank on top of both and
+    # must be 2-pole. The shipped config/filters.xml gives accel a 2-pole filter of its own
+    # (measured on recorded moves 2026-12-23); the code's fallback for a missing file is 'none'.
     # Whole-array ufuncs with out= (2026-10-03): the same (a - b) / dt per element as the per-joint loops
     # they replace — bit-identical — at ~1/4 of the cost (the loops were ~50 us of a 316 us function).
     prev = Joint_data[-1]
@@ -234,8 +235,10 @@ def update_joint_rest(*, shared_data, Joint_data, filter_banks, joint_num, delta
 
     # TCP acceleration.
     #   filtered = the analytic Cartesian accel from FILTERED joint inputs (J·q̈_f + J̇·q̇_f,
-    #     returned by the kin call) through the 'tcp_accel' filter — its own low-pass because the
-    #     J̇·q̇ term is quadratic in velocity and stays noisy even on filtered joint inputs.
+    #     returned by the kin call) through the 'tcp_accel' filter. That filter is 'none' in the
+    #     shipped config/filters.xml: with the joint acceleration filtered, one more only made it
+    #     later (measured 2026-12-23). It is as late as joint_acceleration_filtered (about 50 ms
+    #     with those filters).
     #   raw = d/dt of the RAW Cartesian twist (numeric). This equals J·q̈_raw + J̇·q̇_raw without
     #     recomputing J̇ for the raw speed; noisy by nature (a raw diagnostic), like raw joint jerk.
     apply_filter_bank(filter_banks['tcp_accel'], kin['tcp_acceleration'],

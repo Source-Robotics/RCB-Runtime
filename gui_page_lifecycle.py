@@ -3,7 +3,7 @@
 NiceGUI 3.3's script mode runs nicegui_test.py again at every page load while the modules it imports stay as first
 imported, so a flag kept HERE survives page loads and one kept in the page script does not (the same reason the
 firmware flasher's session lives in gui_firmware_session.py). This module has no NiceGUI import, so the nets can run
-it without a dashboard.
+it without a dashboard (FastAPI is imported only when its route caches are emptied, clear_route_caches).
 """
 from __future__ import annotations
 
@@ -34,6 +34,34 @@ def freeze_once() -> bool:
 COLLECT_S = 30.0          # a full collection at most this often, and only after a page went
 _GONE = [0]               # pages deleted since the last collection
 _COLLECTOR = [False]      # the app timer registered (once per process)
+
+# The web library's memo of route functions (2026-12-24). FastAPI (0.166) keeps three lru_caches in
+# fastapi.dependencies.models — is this callable a generator / an async generator / a coroutine function — 4096 entries
+# each, and each entry holds the callable it was asked about. Every ui.upload has a route of its own (NiceGUI's Upload:
+# its upload_route), whose function holds the element, whose handler holds the page's namespace: so every page stayed
+# in those caches after it closed, 12-14 MB a page load (found in a sandbox copy of the dashboard, 2026-12-24: the
+# chain from fastapi.dependencies.models to a deleted page's namespace; with the three emptied every deleted page was
+# freed — review G6's open "~8 MB per closed page"). They only memoise a property of a function: emptied, FastAPI
+# works it out again at the next request.
+FASTAPI_ROUTE_CACHES = ("_is_gen_callable_cached", "_is_async_gen_callable_cached", "_is_coroutine_callable_cached")
+
+
+def clear_route_caches(module=None) -> int:
+    """Empty FastAPI's route-function caches (FASTAPI_ROUTE_CACHES, in `module` = fastapi.dependencies.models);
+    returns how many it emptied — 3 with the FastAPI the dashboard runs on, 0 when FastAPI is missing or has none of
+    them (an upgrade that moved them: test_review_batch12 B9 fails then, the dashboard does not)."""
+    if module is None:
+        try:
+            import fastapi.dependencies.models as module
+        except ImportError:
+            return 0
+    emptied = 0
+    for name in FASTAPI_ROUTE_CACHES:
+        cache = getattr(module, name, None)
+        if cache is not None and hasattr(cache, "cache_clear"):
+            cache.cache_clear()
+            emptied += 1
+    return emptied
 
 
 def page_gone() -> None:
@@ -68,10 +96,13 @@ def collect_gone_pages() -> bool:
     one. The collection at every page load that used to free them went with the freeze it came with (freeze_once): 20
     page loads then kept ~160 MB for good (measured 2026-11-21, twice). Run by an app timer, never inside a page's own
     delete hook (NiceGUI removes the page's elements only after its hooks ran); one collection however many pages went.
+    Before it, FastAPI's route-function caches are emptied (clear_route_caches): they held every page with an upload
+    for good, collection or not (2026-12-24).
     """
     if not _GONE[0]:
         return False
     _GONE[0] = 0
+    clear_route_caches()
     gc.collect()
     return True
 

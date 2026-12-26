@@ -2829,6 +2829,20 @@ def main():
             except ValueError as exc:
                 _refused(log_exec, "exec_pause: %s", exc)
 
+    def _handle_exec_speed_override(cmd_msg, cmd_dict):
+        """exec_speed_override:<percent> — the client's set_speed_override() (2026-12-23, TODO/speed_override_plan.md):
+        the rate programs play at from now on, 1 to 100 % of what was planned, ramped along the path while one plays
+        (ExecHandler.set_speed_override). Taken in every mode: it is kept for the next program. Anything else is
+        refused and nothing changes."""
+        _exec = MODE_HANDLERS.get(RobotMode.EXEC)
+        if _exec is None:
+            return _refused(log_exec, "exec_speed_override: this robot has no EXEC handler")
+        parts = cmd_msg.split(":")
+        try:
+            _exec.set_speed_override(float(parts[1]) / 100.0 if len(parts) > 1 else None)
+        except ValueError as exc:
+            _refused(log_exec, "exec_speed_override: %s", exc)
+
 
     def _handle_exec_resume(cmd_msg, cmd_dict):
         _exec = MODE_HANDLERS.get(RobotMode.EXEC)
@@ -3549,6 +3563,7 @@ def main():
         "jog_control_mode":  _handle_jog_control_mode,
         "exec_pause":        _handle_exec_pause,
         "exec_resume":       _handle_exec_resume,
+        "exec_speed_override": _handle_exec_speed_override,
         "exec_stop":         _handle_exec_stop,
         "exec_completion_policy": _handle_exec_completion_policy,
         "exec_control_mode": _handle_exec_control_mode,
