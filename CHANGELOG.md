@@ -21,8 +21,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
   EXEC by itself, the planner checks the step like any move (joint limits, zones, self-collision, singularities), and
   a step that cannot be made is refused with the reason in words, with the arm where it was. The speed is 1 to 20 % (the
   cap on every linear move). One step at a time: a press while the last step has not finished is refused, as is a
-  press while a block program runs, another client holds control, or the robot is not enabled and homed. A button
-  held for half a second repeats its step: step after step, each its own checked move that stops, until the button
+  press while a block program runs, another client holds control, or the robot is not enabled and homed. With a
+  joint already outside its software limits (pushed there by hand in freedrive) the card names the joint, its angle
+  and its limits and sends nothing: a straight-line move cannot start from such a pose, and the joint jog brings the
+  joint back in. A button held for half a second repeats its step: step after step, each its own checked move that stops, until the button
   is let go, the pointer leaves it, the browser's connection is lost, a step is refused or the robot is no longer
   ready; the result line counts the steps. A tap is one step. Joint jogging is unchanged.
 - Tool speed limits for the moves along a Cartesian path (`move_linear` and its relative forms, the arcs, circles

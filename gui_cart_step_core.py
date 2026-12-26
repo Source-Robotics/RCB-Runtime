@@ -14,6 +14,9 @@ fails, the robot no longer ready or a block program starting ends it: the step u
 The card's own rules:
   * the steps are the listed ones (STEPS_MM, STEPS_DEG): nothing larger can be sent from here;
   * one step at a time: a press while the last step has not finished is refused (`refusal`), never queued;
+  * a joint that is already OUTSIDE its software limits (pushed there by hand in freedrive) is said in plain words
+    and nothing is sent (`limit_refusal`): the planner refuses every straight-line move from such a pose at its very
+    first point, and that refusal cancels motion until Clear errors. The joint jog brings the joint back in;
   * a press enters EXEC by itself when the robot is not in it (the user's decision D4, as "Go to" does);
   * the speed is the card's own percent of the joint limits (1 .. MAX_SPEED_PCT: the planner runs a linear move at
     no more than that share, motion/trajectory_planner.py CARTESIAN_MOVE_MAX_SPEED_SCALE), the speed override on top.
@@ -24,6 +27,7 @@ step's `last` text. Nothing here imports NiceGUI or draws: `nicegui_test.py` kee
 """
 from __future__ import annotations
 
+import math
 import time
 
 import gui_page_core as page_core
@@ -42,6 +46,8 @@ HOLD_REPEAT_AFTER_S = 0.5           # a held button repeats its step only once i
 HOLD_ALIVE_S = 0.6                  # a held button whose keep-alives stopped this long ago counts as released (the
                                     # browser sends one every 0.2 s: gui_cart_step_hold.ALIVE_MS)
 HOLD_POLL_S = 0.02                  # how often a finished step looks whether its button is still down
+LIMIT_TOLERANCE_RAD = 1e-9          # how far past a software limit still counts as inside: the planner's own
+                                    # tolerance on a linear move's points (motion/ik_path.py _check_limits)
 
 # A planner refusal in plain words (the codes: robotclient's move_linear_rel_world, "Errors").
 WHY = {
@@ -156,15 +162,40 @@ def robot_refusal(shared):
     return None
 
 
-def refusal(page, shared, step, program_running=False):
+def limit_refusal(shared, limits):
+    """Why a straight-line step cannot START from where the arm is, in words — or None: a joint is outside its
+    software limits now. The planner checks every point of a linear move against those limits, the first one — the
+    measured pose — included, so from such a pose it refuses every step (IK_MARGIN_VIOLATION), even one that would
+    bring the joint back in; this says so before anything is sent, and names the joint.
+
+    `limits`: (lows, highs) in rad, one per joint — the robot XML's software limits, the ones the planner's robot
+    model carries; None = not looked at. A joint within LIMIT_TOLERANCE_RAD of a limit counts as inside, as for the
+    planner; a reading that is no number is left to the planner. Read from the robot's shared memory."""
+    if limits is None:
+        return None
+    lows, highs = limits
+    measured = shared.joint["joint_position"]
+    outside = []
+    for j in range(min(len(lows), len(highs), len(measured))):
+        q, low, high = float(measured[j]), float(lows[j]), float(highs[j])
+        if q < low - LIMIT_TOLERANCE_RAD or q > high + LIMIT_TOLERANCE_RAD:
+            outside.append(f"Joint {j + 1} is outside its limits: {math.degrees(q):.2f} deg, limits "
+                           f"{math.degrees(low):.2f} to {math.degrees(high):.2f}.")
+    if not outside:
+        return None
+    return " ".join(outside) + f" Move {'it' if len(outside) == 1 else 'them'} back in with the joint jog first."
+
+
+def refusal(page, shared, step, program_running=False, limits=None):
     """Why a step cannot be sent now, in words — or None when it can: this page's last step has not finished, a
-    block program runs (`program_running`: True / False, or a function that says so now), or the robot cannot take
-    one (`robot_refusal`). The planner and the executor's control rules still have the last word on what is sent."""
+    block program runs (`program_running`: True / False, or a function that says so now), the robot cannot take
+    one (`robot_refusal`), or a joint is outside its software limits (`limit_refusal`; `limits` as there). The
+    planner and the executor's control rules still have the last word on what is sent."""
     if under_way(page, step):
         return "The last step has not finished."
     if _running(program_running):
         return "A block program is running."
-    return robot_refusal(shared)
+    return robot_refusal(shared) or limit_refusal(shared, limits)
 
 
 def button_from(args):
@@ -200,12 +231,13 @@ def repeat_due(page, step, button) -> bool:
     return False
 
 
-def hold_down(page, step, shared, axis, sign, turn, program_running=False) -> bool:
+def hold_down(page, step, shared, axis, sign, turn, program_running=False, limits=None) -> bool:
     """A step button went down: one step now (`press`), and the button is remembered as held so that the step
-    repeats while it stays down. True when the step was sent; a refused press starts no hold."""
+    repeats while it stays down. True when the step was sent; a refused press starts no hold. `program_running`,
+    `limits`: as `press`'s."""
     now = page["clock"]()
     step["held"], step["held_since"], step["held_at"] = (axis, sign, bool(turn)), now, now
-    sent = press(page, step, shared, axis, sign, turn, program_running)
+    sent = press(page, step, shared, axis, sign, turn, program_running, limits)
     if not sent:
         step["held"] = None
     return sent
@@ -235,16 +267,16 @@ def explain(exc) -> str:
     return str(exc) or type(exc).__name__
 
 
-def press(page, step, shared, axis, sign, turn, program_running=False) -> bool:
+def press(page, step, shared, axis, sign, turn, program_running=False, limits=None) -> bool:
     """One press: send the selected step, or say why not. True when a step was sent.
 
     A refusal (`refusal`) is a warning toast and nothing is sent. Otherwise the step is marked busy and one job goes
     to the sender's own thread: EXEC first when the robot is not in it, the one relative move at the card's speed,
     then the wait for it to finish — and, while this button is held (`hold_down`, `repeat_due`), the robot can still
-    take a step (`robot_refusal`) and no block program has started, the same move again. Its end — done (with the
-    number of steps when more than one), or why not (`explain`) — is a toast and the step's `last`; busy is cleared
-    whatever happened. Counts as a person's action. `program_running`: as `refusal`'s."""
-    why = refusal(page, shared, step, program_running)
+    take a step (`robot_refusal`, `limit_refusal`) and no block program has started, the same move again. Its end —
+    done (with the number of steps when more than one), or why not (`explain`) — is a toast and the step's `last`;
+    busy is cleared whatever happened. Counts as a person's action. `program_running`, `limits`: as `refusal`'s."""
+    why = refusal(page, shared, step, program_running, limits)
     if why is not None:
         page_core.toast(page, why, "warning")
         return False
@@ -263,7 +295,8 @@ def press(page, step, shared, axis, sign, turn, program_running=False) -> bool:
                 move(*vector, angle_unit="deg", speed=speed)
                 robot.wait_idle()
                 done += 1
-                if not repeat_due(page, step, button) or _running(program_running) or robot_refusal(shared) is not None:
+                if (not repeat_due(page, step, button) or _running(program_running)
+                        or robot_refusal(shared) is not None or limit_refusal(shared, limits) is not None):
                     break
             step["last"] = f"{name}: done" if done == 1 else f"{name}: done, {done} steps"
         except Exception as exc:                    # every failure is told; the sender must not also raise it

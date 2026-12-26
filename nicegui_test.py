@@ -820,15 +820,20 @@ with ui.card().classes("w-full mb-2") as _jog_card:
     # do NOT carry rcb-jog (there is no held jog to keep alive in the executor; Stop is the page's own). They are
     # owned buttons: greyed while another client holds control.
     _cart_step = cart_step_core.new_step()
+    # The robot XML's software limits (rad): a joint already outside them is named before a step is sent (the planner
+    # refuses every straight-line move from such a pose, and that refusal cancels motion until Clear errors).
+    _cart_step_limits = ([float(_v) for _v in _xml_cfg["software_joint_limit_negative"][:JOINTS]],
+                         [float(_v) for _v in _xml_cfg["software_joint_limit_positive"][:JOINTS]])
 
     def _cart_step_press(axis, sign, turn):
         cart_step_core.press(_page, _cart_step, shared_data, axis, sign, turn,
-                             program_running=_block_program_running)
+                             program_running=_block_program_running, limits=_cart_step_limits)
 
     def _cart_step_down(e):
         button = cart_step_core.button_from(e.args)
         if button is not None:
-            cart_step_core.hold_down(_page, _cart_step, shared_data, *button, program_running=_block_program_running)
+            cart_step_core.hold_down(_page, _cart_step, shared_data, *button,
+                                     program_running=_block_program_running, limits=_cart_step_limits)
 
     def _cart_step_alive(e):
         button = cart_step_core.button_from(e.args)
