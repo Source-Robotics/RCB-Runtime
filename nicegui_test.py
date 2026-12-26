@@ -815,13 +815,33 @@ with ui.card().classes("w-full mb-2") as _jog_card:
 
     # The Cartesian step jog (2026-12-25, gui_cart_step_core.py, TODO/cartesian_step_jog_and_limits_plan.md): one
     # press = ONE small straight-line step of the tool through EXEC (move_linear_rel_world / _rel_tool), refused while
-    # the last one has not finished. A click, not a hold: these buttons do NOT carry rcb-jog (there is no jog to keep
-    # alive or to stop; Stop is the page's own). They are owned buttons: greyed while another client holds control.
+    # the last one has not finished. A HELD button repeats the step (2026-12-26, gui_cart_step_hold.py: the browser
+    # says down / still down / up; the core makes step after step, each one a checked move that stops). These buttons
+    # do NOT carry rcb-jog (there is no held jog to keep alive in the executor; Stop is the page's own). They are
+    # owned buttons: greyed while another client holds control.
     _cart_step = cart_step_core.new_step()
 
     def _cart_step_press(axis, sign, turn):
         cart_step_core.press(_page, _cart_step, shared_data, axis, sign, turn,
-                             program_running=_block_program_running())
+                             program_running=_block_program_running)
+
+    def _cart_step_down(e):
+        button = cart_step_core.button_from(e.args)
+        if button is not None:
+            cart_step_core.hold_down(_page, _cart_step, shared_data, *button, program_running=_block_program_running)
+
+    def _cart_step_alive(e):
+        button = cart_step_core.button_from(e.args)
+        if button is not None:
+            cart_step_core.hold_alive(_page, _cart_step, *button)
+
+    # Without the browser's half a button is a plain click again: one press = one step, no repeat.
+    try:
+        import gui_cart_step_hold as _cart_step_hold
+        _cart_step_hold.install(_cart_step_down, _cart_step_alive, lambda e: cart_step_core.hold_up(_cart_step))
+    except Exception:                               # noqa: BLE001
+        _cart_step_hold = None
+        logger.exception("the Cartesian step's hold unavailable")
 
     def _on_cart_step_speed(e):
         got = cart_step_core.set_speed(_cart_step, e.args)
@@ -844,17 +864,20 @@ with ui.card().classes("w-full mb-2") as _jog_card:
                                      value=_cart_step["speed"]).classes("w-28")
         _cart_step_speed_lbl = ui.label(f"{_cart_step['speed']:g}%").classes("text-sm font-mono w-8")
         _cart_step_speed.on('update:model-value', _on_cart_step_speed)
-        ui.label("one press = one step, through EXEC mode (entered by itself)").classes("text-xs text-gray-400")
+        ui.label("one press = one step, hold = step after step; through EXEC mode (entered by itself)"
+                 ).classes("text-xs text-gray-400")
     with ui.row().classes("items-center gap-4 px-3 pb-3 flex-wrap"):
         for _turn in (False, True):
             for _ai, _axis in enumerate(cart_step_core.AXES):
                 _name = f"R{_axis.lower()}" if _turn else _axis
                 with ui.row().classes("items-center gap-1"):
                     for _sign, _mark in ((-1, "-"), (+1, "+")):
-                        _owned_btns.append(
-                            ui.button(f"{_name}{_mark}",
-                                      on_click=lambda a=_ai, g=_sign, t=_turn: _cart_step_press(a, g, t)
-                                      ).props("outline size=md no-caps"))
+                        _step_btn = ui.button(f"{_name}{_mark}").props("outline size=md no-caps")
+                        if _cart_step_hold is not None:
+                            _step_btn.classes(_cart_step_hold.button_class(_turn, _ai, _sign))
+                        else:
+                            _step_btn.on_click(lambda a=_ai, g=_sign, t=_turn: _cart_step_press(a, g, t))
+                        _owned_btns.append(_step_btn)
         _cart_step_last = ui.label("").classes("text-xs font-mono text-gray-500")
 
 # Another arm plugged in than the one RTI started with (2026-11-28, gui_runtime_restart.py): a banner on every page with

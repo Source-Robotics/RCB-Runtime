@@ -5,6 +5,12 @@ and stops: `press` sends ONE relative linear move through EXEC — `robot.move_l
 `robot.move_linear_rel_tool` for the tool frame — so every check a program's move gets applies (joint limits,
 self-collision, zones, singularities, the speed override). A turn is about the axis THROUGH the tool centre point.
 
+A HELD button repeats the step (2026-12-26, the user: "add hold-to-repeat"): `hold_down` makes the first step at once;
+when a step has finished and the same button is still down — it has been down for HOLD_REPEAT_AFTER_S (a tap is ONE
+step) and its keep-alives from the browser are no older than HOLD_ALIVE_S (`hold_alive`; gui_cart_step_hold.py) — the
+next step follows, each one its own checked move that stops. Letting go (`hold_up`), a lost connection, a step that
+fails, the robot no longer ready or a block program starting ends it: the step under way finishes, nothing follows.
+
 The card's own rules:
   * the steps are the listed ones (STEPS_MM, STEPS_DEG): nothing larger can be sent from here;
   * one step at a time: a press while the last step has not finished is refused (`refusal`), never queued;
@@ -18,6 +24,8 @@ step's `last` text. Nothing here imports NiceGUI or draws: `nicegui_test.py` kee
 """
 from __future__ import annotations
 
+import time
+
 import gui_page_core as page_core
 
 FRAMES = ("base", "tool")           # the axes a step follows: the robot's base, or the tool's own
@@ -29,6 +37,11 @@ MIN_SPEED_PCT, MAX_SPEED_PCT, DEFAULT_SPEED_PCT = 1, 20, 10
 MODES_FROM = ("IDLE", "JOG", "EXEC")    # a step may start from these; from the others (homing, streaming, ...) not
 START_GRACE_S = 3.0                 # a step whose job never started (no connection to the executor) stops
                                     # counting as under way after this
+HOLD_REPEAT_AFTER_S = 0.5           # a held button repeats its step only once it has been down this long: a tap is
+                                    # ONE step, however fast the step itself is
+HOLD_ALIVE_S = 0.6                  # a held button whose keep-alives stopped this long ago counts as released (the
+                                    # browser sends one every 0.2 s: gui_cart_step_hold.ALIVE_MS)
+HOLD_POLL_S = 0.02                  # how often a finished step looks whether its button is still down
 
 # A planner refusal in plain words (the codes: robotclient's move_linear_rel_world, "Errors").
 WHY = {
@@ -48,10 +61,12 @@ WHY = {
 
 def new_step() -> dict:
     """One page's step jog: the frame, the selected step of each kind, the speed, whether a step is under way
-    (`busy`: sent and not finished; `started`: its job runs; `sent_at`: the page's clock at the press) and the last
-    result as text (`last`). A new page starts at the defaults."""
+    (`busy`: sent and not finished; `started`: its job runs; `sent_at`: the page's clock at the press), the last
+    result as text (`last`) and the button held down (`held`: (axis, sign, turn) or None; `held_since`: the page's
+    clock when it went down; `held_at`: at its last keep-alive). A new page starts at the defaults."""
     return {"frame": FRAMES[0], "mm": DEFAULT_MM, "deg": DEFAULT_DEG, "speed": float(DEFAULT_SPEED_PCT),
-            "busy": False, "started": False, "sent_at": 0.0, "last": ""}
+            "busy": False, "started": False, "sent_at": 0.0, "last": "",
+            "held": None, "held_since": 0.0, "held_at": 0.0}
 
 
 def set_frame(step, frame) -> bool:
@@ -119,13 +134,14 @@ def under_way(page, step) -> bool:
     return step["started"] or page["clock"]() - step["sent_at"] < START_GRACE_S
 
 
-def refusal(page, shared, step, program_running=False):
-    """Why a step cannot be sent now, in words — or None when it can. Read from the robot's shared memory and this
-    page's own step; the planner and the executor's control rules still have the last word on what is sent."""
-    if under_way(page, step):
-        return "The last step has not finished."
-    if program_running:
-        return "A block program is running."
+def _running(program_running) -> bool:
+    """Whether a block program runs: `program_running` is the answer, or a function that gives it now."""
+    return bool(program_running() if callable(program_running) else program_running)
+
+
+def robot_refusal(shared):
+    """Why the ROBOT cannot take a step now, in words — or None: not enabled, not homed, an error, a mode a step
+    cannot start from, EXEC still playing a move. Read from the robot's shared memory."""
     if shared.robot_state.get() != "ENABLED":
         return "The robot is not enabled."
     if shared.homed_state.get() != "HOMED":
@@ -138,6 +154,74 @@ def refusal(page, shared, step, program_running=False):
     if mode == "EXEC" and float(shared.rti["exec_samples_remaining"][0]) > 0.0:
         return "The robot is moving."
     return None
+
+
+def refusal(page, shared, step, program_running=False):
+    """Why a step cannot be sent now, in words — or None when it can: this page's last step has not finished, a
+    block program runs (`program_running`: True / False, or a function that says so now), or the robot cannot take
+    one (`robot_refusal`). The planner and the executor's control rules still have the last word on what is sent."""
+    if under_way(page, step):
+        return "The last step has not finished."
+    if _running(program_running):
+        return "A block program is running."
+    return robot_refusal(shared)
+
+
+def button_from(args):
+    """The step button a browser event names, as (axis, sign, turn) — or None for anything that is no step button.
+    `args`: what gui_cart_step_hold.py's script sent, {"turn": 0 / 1, "axis": 0 / 1 / 2, "sign": 1 / -1} (alone or
+    as the only item of a list)."""
+    if isinstance(args, (list, tuple)) and len(args) == 1:
+        args = args[0]
+    if not isinstance(args, dict):
+        return None
+    turn, axis, sign = args.get("turn"), args.get("axis"), args.get("sign")
+    if any(isinstance(value, bool) or not isinstance(value, int) for value in (turn, axis, sign)):
+        return None
+    if turn not in (0, 1) or axis not in (0, 1, 2) or sign not in (1, -1):
+        return None
+    return axis, sign, bool(turn)
+
+
+def holding(page, step, button) -> bool:
+    """`button` — (axis, sign, turn) — is the one held down, and its last keep-alive is younger than HOLD_ALIVE_S."""
+    return step["held"] == button and page["clock"]() - step["held_at"] < HOLD_ALIVE_S
+
+
+def repeat_due(page, step, button) -> bool:
+    """After a finished step: True when `button` is still held and has been down for HOLD_REPEAT_AFTER_S — waited
+    for, while it stays held (a step shorter than that must not repeat under a tap). False as soon as it is not held.
+    Waits with the page's "sleep" when it has one (tests), else time.sleep."""
+    sleep = page.get("sleep") or time.sleep
+    while holding(page, step, button):
+        if page["clock"]() - step["held_since"] >= HOLD_REPEAT_AFTER_S:
+            return True
+        sleep(HOLD_POLL_S)
+    return False
+
+
+def hold_down(page, step, shared, axis, sign, turn, program_running=False) -> bool:
+    """A step button went down: one step now (`press`), and the button is remembered as held so that the step
+    repeats while it stays down. True when the step was sent; a refused press starts no hold."""
+    now = page["clock"]()
+    step["held"], step["held_since"], step["held_at"] = (axis, sign, bool(turn)), now, now
+    sent = press(page, step, shared, axis, sign, turn, program_running)
+    if not sent:
+        step["held"] = None
+    return sent
+
+
+def hold_alive(page, step, axis, sign, turn) -> bool:
+    """A keep-alive of a held button: True (and the hold lives on) when it is the button that is held."""
+    if step["held"] != (axis, sign, bool(turn)):
+        return False
+    step["held_at"] = page["clock"]()
+    return True
+
+
+def hold_up(step):
+    """The held button was released (or the browser can no longer tell): the step under way finishes, none follows."""
+    step["held"] = None
 
 
 def explain(exc) -> str:
@@ -156,26 +240,35 @@ def press(page, step, shared, axis, sign, turn, program_running=False) -> bool:
 
     A refusal (`refusal`) is a warning toast and nothing is sent. Otherwise the step is marked busy and one job goes
     to the sender's own thread: EXEC first when the robot is not in it, the one relative move at the card's speed,
-    then the wait for it to finish. Its end — done, or why not (`explain`) — is a toast and the step's `last`; busy
-    is cleared whatever happened. Counts as a person's action."""
+    then the wait for it to finish — and, while this button is held (`hold_down`, `repeat_due`), the robot can still
+    take a step (`robot_refusal`) and no block program has started, the same move again. Its end — done (with the
+    number of steps when more than one), or why not (`explain`) — is a toast and the step's `last`; busy is cleared
+    whatever happened. Counts as a person's action. `program_running`: as `refusal`'s."""
     why = refusal(page, shared, step, program_running)
     if why is not None:
         page_core.toast(page, why, "warning")
         return False
     vector = step_vector(axis, sign, turn, step["deg"] if turn else step["mm"])
     name, frame, speed = describe(step, axis, sign, turn), step["frame"], step["speed"]
+    button = (axis, sign, bool(turn))
 
     def _step(robot):
         step["started"] = True
+        done = 0
         try:
             if (robot.get_status() or {}).get("mode") != "EXEC":
                 robot.enter_exec_mode(wait=True)
             move = robot.move_linear_rel_tool if frame == "tool" else robot.move_linear_rel_world
-            move(*vector, angle_unit="deg", speed=speed)
-            robot.wait_idle()
-            step["last"] = f"{name}: done"
+            while True:
+                move(*vector, angle_unit="deg", speed=speed)
+                robot.wait_idle()
+                done += 1
+                if not repeat_due(page, step, button) or _running(program_running) or robot_refusal(shared) is not None:
+                    break
+            step["last"] = f"{name}: done" if done == 1 else f"{name}: done, {done} steps"
         except Exception as exc:                    # every failure is told; the sender must not also raise it
-            step["last"] = f"{name}: not done — {explain(exc)}"
+            after = f" after {done} step{'s' if done != 1 else ''}" if done else ""
+            step["last"] = f"{name}: not done{after} — {explain(exc)}"
             page_core.toast(page, step["last"], "negative")
         finally:
             step["busy"] = False
