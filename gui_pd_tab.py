@@ -64,10 +64,10 @@ HELP = ("The arm holds where it stands like a spring: push a joint and let it go
         "meanwhile, as a joint shaken by hand would trip it.")
 
 
-def facts(cfg: dict, joint_num: int) -> dict:
+def facts(cfg: dict, joint_num: int, motor_kt=None) -> dict:
     """utility/pd_gains.facts; Refused when the robot XML gives a joint no gains."""
     try:
-        return pd_gains.facts(cfg, joint_num)
+        return pd_gains.facts(cfg, joint_num, motor_kt=motor_kt)
     except ValueError as e:
         raise Refused(str(e)) from None
 
@@ -144,7 +144,7 @@ class PdModel:
     def __init__(self, tuner, trace_factory=None):
         self.tuner = tuner
         self.joint_num = int(tuner.joint_num)
-        self.facts = facts(tuner.xml_cfg, self.joint_num)
+        self.facts = facts(tuner.xml_cfg, self.joint_num, self._motor_kt())
         self.k, self.d = self.facts["k"].copy(), self.facts["d"].copy()      # what the sliders ask for
         self.own = [False] * self.joint_num                                  # a joint whose damping does not follow
         self.rev = 0                                           # goes up with every change the pages must show
@@ -162,10 +162,16 @@ class PdModel:
         self._start_lock = threading.Lock()
         self._page_at = self.tuner._clock()
 
+    def _motor_kt(self):
+        """The torque constants RTI converts with (the dashboard's shared memory): the page's Nm/rad are then this arm's.
+        None without shared memory (a test, no runtime): the robot XML's."""
+        shared = getattr(self.tuner, "_shared", None)
+        return None if shared is None else shared.motor["motor_Kt"]
+
     # ---- the sliders -------------------------------------------------------------------------------------------------
     def reload(self) -> None:
         """The robot XML was read again (a page load, a save): new defaults; sliders nobody moved follow them."""
-        new = facts(self.tuner.xml_cfg, self.joint_num)
+        new = facts(self.tuner.xml_cfg, self.joint_num, self._motor_kt())
         old, self.facts = self.facts, new
         for i in range(self.joint_num):
             if not self.own[i] and math.isclose(self.k[i], old["k"][i], rel_tol=1e-6):

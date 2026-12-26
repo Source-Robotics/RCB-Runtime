@@ -4,6 +4,10 @@ In PD the drive computes current = KP x (target - position) + KD x (target speed
 stiffness, Nm/rad) with a damper (Nm s/rad). The robot XML and the drives hold KP and KD in the motor's units. The damping
 follows the stiffness with its square root, so the joint swings the same, and never goes above what the drive's speed loop
 was tuned for (KPV): more makes a joint buzz. How the robot XML's values were chosen: docs/pd_gains.md.
+
+A current becomes a torque through the motor's torque constant, and each motor has its own: its drive measures it when the
+motor is calibrated, and RTI converts every torque with that value (utility/kt_init.py, shared memory's motor_Kt). So the
+same KP is another stiffness on each arm; facts() takes the constants RTI uses, and a stiffness is then that arm's.
 """
 from __future__ import annotations
 
@@ -17,10 +21,17 @@ K_RANGE = (0.1, 2.0)            # a joint's stiffness, times the robot XML's val
 D_LOW = 0.3                     # an own damping goes down to this share of the one that follows
 
 
-def facts(cfg: dict, joint_num: int) -> dict:
-    """Per joint, from the robot XML: "unit" (Nm/rad per mA/tick, and Nm s/rad per mA/(tick/s): the same number), the
-    default stiffness "k" and damping "d", "d_max" (the damping at KD = KPV), "friction" and "full" (the drive's whole
-    torque), both Nm. ValueError when a joint has no KP, KD or KPV above 0."""
+def facts(cfg: dict, joint_num: int, motor_kt=None) -> dict:
+    """Per joint: "unit" (Nm/rad per mA/tick, and Nm s/rad per mA/(tick/s): the same number), the default stiffness "k"
+    and damping "d", "d_max" (the damping at KD = KPV), "friction" and "full" (the drive's whole torque), both Nm. The
+    gains, the gear and the encoder are the robot XML's (cfg).
+
+    motor_kt: the torque constants RTI converts with, one per joint (shared memory's motor["motor_Kt"]). A joint that has
+    none there (0, below 0, not a number: RTI has not started) takes the robot XML's <kt>, and so does every joint with
+    motor_kt None (no arm: a dry run). Until 2026-12-27 always the XML's: on an arm whose J5 drive measured 0.213 where the
+    XML says 0.183, a program that asked for 5 Nm/rad got 5.8 and was told 5.
+
+    ValueError when a joint has no KP, KD or KPV above 0."""
     n = int(joint_num)
 
     def column(key):
@@ -32,8 +43,12 @@ def facts(cfg: dict, joint_num: int) -> dict:
         bad = [f"J{j + 1}" for j in range(n) if j >= len(v) or not v[j] > 0]
         if bad:
             raise ValueError(f"The robot XML gives {', '.join(bad)} no <{name}> above 0: no PD gains to start from.")
-    gear = column("gear_ratio")
-    ma_per_nm = np.abs(build_torque_to_ma_factor(gear, column("gear_efficiency"), column("motor_kt"), np.ones(n)))
+    gear, kt = column("gear_ratio"), column("motor_kt")
+    if motor_kt is not None:
+        own = np.array([float(v) for v in list(motor_kt)[:n]], dtype=float)
+        in_use = np.isfinite(own) & (own > 0.0)
+        kt[:own.size][in_use] = own[in_use]
+    ma_per_nm = np.abs(build_torque_to_ma_factor(gear, column("gear_efficiency"), kt, np.ones(n)))
     unit = 2.0 ** column("motor_encoder") * gear / (2.0 * math.pi) / ma_per_nm
     d_max = kpv * unit
     return {"unit": unit, "k": kp * unit, "d": np.minimum(kd * unit, d_max), "d_max": d_max,

@@ -572,8 +572,9 @@ def _handle_set_exec_control_mode(args, cid, conn):
 
 
 def _pd_facts():
-    """utility/pd_gains.facts of this robot, with the default gains as saved last."""
-    return pd_gains.facts({**cfg, **_pd_default}, JOINT_NUM)
+    """utility/pd_gains.facts of this robot, with the default gains as saved last and the torque constants RTI converts
+    with (each drive's own): a stiffness in Nm/rad is that on THIS arm."""
+    return pd_gains.facts({**cfg, **_pd_default}, JOINT_NUM, motor_kt=shared_data.motor["motor_Kt"])
 
 
 def _handle_set_joint_stiffness(args, cid, conn):

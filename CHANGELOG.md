@@ -81,6 +81,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - For simulators: a joint loaded by `tools/mujoco_arm.py` sticks under a push smaller than its friction. With MuJoCo's
   own settings it crept instead, and J4 and J5 ran past their targets after a stop. `check` now pushes every joint to
   test it.
+- `set_joint_stiffness()` and the dashboard's PD gains tab give a joint the stiffness they name on the arm they run on.
+  They turned Nm/rad into the drive's gain with the robot file's torque constant, while the robot converts every torque
+  with the one each drive measured for its motor: on an arm whose J5 drive measured 0.213 Nm/A (the file: 0.183), a
+  program that asked for 5 Nm/rad got 5.8 and was told 5. The default stiffness an arm reports is now its own (PAR6:
+  about 12, 80, 60, 5, 5 and 5 Nm/rad, up to about a fifth above or below). The gains in the robot file and the range a
+  stiffness may have, in the drive's units, are as before.
 
 ## [5.3.0] - 2026-12-25
 
