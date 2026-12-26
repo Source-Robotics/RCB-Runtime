@@ -39,8 +39,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
   recorder keeps from before the capture's start. The move to the start pose is in them, and the estimate's value at
   rest changes across that move, so the report gave "peaks" (0.49 Nm on J2, 3.2 N at the tool) with nothing pushing.
   It now looks at the push time only and lists every push it finds: when, how long, how many newtons, which way,
-  each joint's torque, and how far the estimate is from its resting level afterwards. With no push it says so. The
-  prompt names the force a push needs (5-10 N: a lighter one stays inside the joints' static friction).
+  each joint's torque, and how far the estimate is from its resting level afterwards. Pushes to and fro without a
+  pause count as separate pushes. It also says how far the resting level itself moved between pushes (static
+  friction keeps part of the last push). With no push it says so. The prompt names the force a push needs (5-10 N:
+  a lighter one stays inside the joints' static friction).
 
 ## [5.3.0] - 2026-12-25
 

@@ -77,8 +77,10 @@ DOMINANT = 0.1
 GAINS = (25.0, 50.0, 100.0)
 OUT_DIR = os.path.join(ROOT, "temp_data", "external_torque")
 CAPTURE_S = 60.0               # one joint's capture; its moves must fit (a speed of 5 % takes 20 x the time of 100 %)
-PUSH_N = 1.0                   # a hand push (--push): the tool force this far (N) from the level it rests at ...
-PUSH_MIN_S = 0.3               # ... for at least this long; a shorter gap between two pushes is bridged
+PUSH_N = 2.5                   # a hand push (--push): the tool force this far (N) from the level it rests at (that
+#                                level itself moves by about 1 N from one rest to the next: static friction keeps part
+#                                of the last push, measured 2026-12-26) ...
+PUSH_MIN_S = 0.3               # ... for at least this long, in one direction
 
 
 def move_targets(start_deg, amp_deg, span=None):
@@ -171,16 +173,25 @@ def fit_residual(r, v, acc):
     return float(coef[0]), float(coef[1]), float(coef[2]), float(np.sqrt(np.mean(left ** 2)))
 
 
-def _runs(mask, min_ticks):
-    """(start, end) of every run of True at least min_ticks long, after bridging gaps shorter than min_ticks."""
-    edges = np.flatnonzero(np.diff(np.concatenate(([0], np.asarray(mask, dtype=np.int8), [0]))))
-    merged = []
-    for a, b in zip(edges[::2], edges[1::2]):
-        if merged and a - merged[-1][1] < min_ticks:
-            merged[-1][1] = int(b)
-        else:
-            merged.append([int(a), int(b)])
-    return [(a, b) for a, b in merged if b - a >= min_ticks]
+def _pushes(force, min_ticks):
+    """(start, end) of every push in the force (ticks, 3; already minus its resting level and smoothed): at least
+    PUSH_N for min_ticks, in ONE direction — a push ends when the force falls below PUSH_N or turns by more than 90
+    degrees from the push so far (pushes to and fro with no pause between them are separate pushes; bridging short
+    gaps merged six of them into one "push" of 10.8 s and 1.1 N, 2026-12-26)."""
+    above = np.linalg.norm(force, axis=1) > PUSH_N
+    found, start, so_far = [], None, np.zeros(3)
+    for t in range(len(force)):
+        if start is not None and (not above[t] or float(force[t] @ so_far) <= 0.0):
+            if t - start >= min_ticks:
+                found.append((start, t))
+            start = None
+        if start is None and above[t]:
+            start, so_far = t, np.zeros(3)
+        if start is not None:
+            so_far = so_far + force[t]
+    if start is not None and len(force) - start >= min_ticks:
+        found.append((start, len(force)))
+    return found
 
 
 def analyse_push(est, force, timestamp=None):
@@ -190,9 +201,11 @@ def analyse_push(est, force, timestamp=None):
     The level the tool force rests at MOST OFTEN is "nothing pushing": a half second is steady when its spread is near
     the smallest one (a push held perfectly still is steady too, so steadiness alone does not say it), and of the
     steady half seconds the level shared by the most of them (within 0.5 N) is taken. A push is the force (averaged
-    over 0.1 s) at least PUSH_N from that level for PUSH_MIN_S. The published force is the one the ROBOT exerts on the
-    outside (torque_external's sign: a push reads as the joint's reaction, --selftest), so the hand's push is the
-    opposite — that is the direction reported."""
+    over 0.1 s) at least PUSH_N from that level for PUSH_MIN_S in one direction (_pushes). The published force is the
+    one the ROBOT exerts on the outside (torque_external's sign: a push reads as the joint's reaction, --selftest), so
+    the hand's push is the opposite — that is the direction reported. `rest_*`: how far the OTHER steady half seconds
+    below PUSH_N sit from that level — the resting level is not one value: static friction keeps part of the last
+    push, so the arm rests at another level after it."""
     if force is None:
         return None
     est, force = np.asarray(est, dtype=float), np.asarray(force, dtype=float)[:, :3]
@@ -212,7 +225,9 @@ def analyse_push(est, force, timestamp=None):
     width = max(1, int(round(0.1 / tick)))
     smooth = np.column_stack([np.convolve(d_f[:, k], np.ones(width) / width, mode="same") for k in range(3)])
     mag = np.linalg.norm(smooth, axis=1)
-    found = _runs(mag > PUSH_N, int(round(PUSH_MIN_S / tick)))
+    found = _pushes(smooth, int(round(PUSH_MIN_S / tick)))
+    rests = [b for b in steady if np.linalg.norm(level[b] - base_f) < PUSH_N]
+    rest_t = np.array([np.median(est[b * half:(b + 1) * half], axis=0) - base_t for b in rests])
     pushes = []
     for i, (a, b) in enumerate(found):
         hand = -d_f[a:b].mean(axis=0)                      # the hand's force on the tool
@@ -229,7 +244,9 @@ def analyse_push(est, force, timestamp=None):
     return {"seconds": float(n * tick), "quiet_seconds": float(len(quiet) * tick),
             "quiet_torque": [float(x) for x in base_t], "quiet_force": [float(x) for x in base_f],
             "largest_torque": [float(x) for x in np.abs(d_t).max(axis=0)],
-            "largest_force": float(np.linalg.norm(d_f, axis=1).max()), "pushes": pushes}
+            "largest_force": float(np.linalg.norm(d_f, axis=1).max()),
+            "rest_force": float(max(np.linalg.norm(level[b] - base_f) for b in rests)),
+            "rest_torque": [float(x) for x in np.abs(rest_t).max(axis=0)], "pushes": pushes}
 
 
 def analyse_capture(ch, n, momentum_fn, gravity_fn, friction, moved=None, recompute=False, skip=0):
@@ -318,15 +335,18 @@ def _push_lines(r):
              f"estimate {joints(p['quiet_torque'], '+.2f')} Nm; the tool force "
              + " ".join(f"{x:+.2f}" for x in p["quiet_force"]) + " N",
              f"  the largest change from that level: {joints(p['largest_torque'], '.2f')} Nm; at the tool "
-             f"{p['largest_force']:.2f} N"]
+             f"{p['largest_force']:.2f} N",
+             f"  its other rests (steady, under {PUSH_N:g} N) sit up to {joints(p['rest_torque'], '.2f')} Nm and "
+             f"{p['rest_force']:.2f} N from that level: static friction keeps part of the last push"]
     if not p["pushes"]:
         lines.append(f"  NO PUSH FOUND: the tool force never stayed {PUSH_N:g} N from that level for {PUSH_MIN_S:g} s. Push "
                      "harder (a joint's motor sees a push only above the joint's static friction), inside the capture's "
                      "time.")
         return lines
     lines.append(f"  {len(p['pushes'])} push(es): the tool force {PUSH_N:g} N or more from that level for {PUSH_MIN_S:g} s "
-                 "or longer. The direction is the HAND's, in the base frame (+Z up); torque = each joint's largest "
-                 "change; back = how far the tool force is from that level 0.5-1 s after the push.")
+                 "or longer in one direction. The direction is the HAND's, in the base frame (+Z up); torque = each "
+                 "joint's largest change; back = how far the tool force is from that level 0.5-1 s after the push "
+                 "(- : the next push came first).")
     lines.append("    # | start s | lasts s | mean N | peak N | hand pushed | "
                  + " ".join(f"   J{k + 1}" for k in range(len(p["quiet_torque"]))) + " Nm | back N")
     for i, x in enumerate(p["pushes"], 1):
@@ -664,6 +684,20 @@ def selftest():
           r6["ticks"] == m - 250 and r6["skipped_ticks"] == 250 and len(r6["push"]["pushes"]) == 1
           and r6["push"]["pushes"][0]["hand"] == "-X" and "1 push(es)" in report([dict(r6, name="made-up")], n),
           (r6["ticks"], r6["push"]["pushes"]))
+    # Pushes to and fro with no pause (the hand goes from +Y straight to -Y), then a rest 0.9 N from the first one:
+    # two pushes, not one whose mean is near zero; the other rest is no push (the arm, 2026-12-26).
+    est_q = rng.normal(0.0, 0.005, (total, n))
+    force_q = rng.normal(0.0, 0.05, (total, 3))
+    force_q[1500:2000, 1] += 9.0
+    force_q[2000:2500, 1] -= 9.0
+    force_q[2500:5000, 1] += 0.9
+    est_q[2500:5000, 0] += 0.3
+    q = analyse_push(est_q, force_q, stamp)
+    check("pushes to and fro with no pause between them are two pushes (hand -Y, then +Y) of about 9 N and 2 s each",
+          [x["hand"] for x in q["pushes"]] == ["-Y", "+Y"]
+          and all(abs(x["newtons"] - 9.0) < 1.0 and abs(x["seconds"] - 2.0) < 0.2 for x in q["pushes"]), q["pushes"])
+    check("a rest at another level (0.9 N, 0.3 Nm on J1: static friction) is no push, and is reported as the rests' spread",
+          abs(q["rest_force"] - 0.9) < 0.1 and abs(q["rest_torque"][0] - 0.3) < 0.02, (q["rest_force"], q["rest_torque"]))
     none = analyse_push(rng.normal(0.0, 0.005, (total, n)), rng.normal(0.0, 0.05, (total, 3)), stamp)
     check("a push capture with no push says so", none["pushes"] == [] and "NO PUSH FOUND" in report(
         [{"name": "made-up", "ticks": total, "moved": None, "skipped_ticks": 0, "push": none, "joints": {}}], n))
