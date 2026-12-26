@@ -8,7 +8,12 @@ ON THE ARM (--go; the workspace clear, nothing touching the arm during the moves
   2. per joint of --joints: a capture (the recorder: every tick), moves of +-AMP deg and back at each speed of --speeds,
      a rest between, then Stop & save;
   3. --push S: one more capture of S seconds while the arm holds still in EXEC — push the tool by hand in a few
-     directions: the estimate (t_ext, the TCP force) should follow your push.
+     directions, 5-10 N each (a lighter push stays inside the joints' static friction: the motors never see it): the
+     estimate (t_ext, the TCP force) should follow your push. Its report lists every push it finds — when, how long,
+     how many newtons, which way, each joint's torque, and how far the estimate is from its resting level after it —
+     or says that it found none. Only the capture's own S seconds count: the 5 s the recorder keeps from BEFORE its
+     start hold the move to the start pose, and the at-rest estimate changes across that move (2026-12-26: it read
+     as a "peak" of 0.49 Nm on J2 with nothing pushing).
   The capture files are copied to temp_data/external_torque/<UTC>/. The analysis runs right away only with the robot
   DISABLED (it replays the observer over every tick — CPU on this Pi slows RTI's ticks); otherwise run
   `--reanalyse <that folder>` after disabling the arm.
@@ -28,6 +33,10 @@ THE ANALYSIS, per capture (the joint that moved, and every joint while it moved)
 
     .venv/bin/python api_tests/76_external_torque.py --go                        # every joint, 20/50/100 %
     .venv/bin/python api_tests/76_external_torque.py --go --joints 1,2 --push 15
+    .venv/bin/python api_tests/76_external_torque.py --go --assume-ready --joints "" --push 30
+        ONLY the start pose and the push, no joint moves; --assume-ready: the arm is ENABLED and in EXEC already (it
+        is not homed again). Enabled from the dashboard a moment ago? It still holds control and the test is refused
+        (CONTROL_HELD): press Release in the dashboard's top bar first, or wait 30 s
     .venv/bin/python api_tests/76_external_torque.py --go --joints 5 --low -88 --high 83 --speeds 10,50,100
         ONE joint the long way, to HIGH, to LOW and back (deg) instead of +-its amplitude: its top speed. J5 reaches
         ~340 deg/s there (the simulated arm, 2026-12-23: 344, 1.7 deg behind its target at most); +-25 deg reaches 169
@@ -68,6 +77,8 @@ DOMINANT = 0.1
 GAINS = (25.0, 50.0, 100.0)
 OUT_DIR = os.path.join(ROOT, "temp_data", "external_torque")
 CAPTURE_S = 60.0               # one joint's capture; its moves must fit (a speed of 5 % takes 20 x the time of 100 %)
+PUSH_N = 1.0                   # a hand push (--push): the tool force this far (N) from the level it rests at ...
+PUSH_MIN_S = 0.3               # ... for at least this long; a shorter gap between two pushes is bridged
 
 
 def move_targets(start_deg, amp_deg, span=None):
@@ -160,10 +171,76 @@ def fit_residual(r, v, acc):
     return float(coef[0]), float(coef[1]), float(coef[2]), float(np.sqrt(np.mean(left ** 2)))
 
 
-def analyse_capture(ch, n, momentum_fn, gravity_fn, friction, moved=None, recompute=False):
+def _runs(mask, min_ticks):
+    """(start, end) of every run of True at least min_ticks long, after bridging gaps shorter than min_ticks."""
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], np.asarray(mask, dtype=np.int8), [0]))))
+    merged = []
+    for a, b in zip(edges[::2], edges[1::2]):
+        if merged and a - merged[-1][1] < min_ticks:
+            merged[-1][1] = int(b)
+        else:
+            merged.append([int(a), int(b)])
+    return [(a, b) for a, b in merged if b - a >= min_ticks]
+
+
+def analyse_push(est, force, timestamp=None):
+    """A hand-push capture (--push), push by push. est: the external torque estimate (ticks, joints); force: the tool
+    force estimate in the base frame (ticks, 3; TCP_f_ext) — None (an old recording without it): returns None.
+
+    The level the tool force rests at MOST OFTEN is "nothing pushing": a half second is steady when its spread is near
+    the smallest one (a push held perfectly still is steady too, so steadiness alone does not say it), and of the
+    steady half seconds the level shared by the most of them (within 0.5 N) is taken. A push is the force (averaged
+    over 0.1 s) at least PUSH_N from that level for PUSH_MIN_S. The published force is the one the ROBOT exerts on the
+    outside (torque_external's sign: a push reads as the joint's reaction, --selftest), so the hand's push is the
+    opposite — that is the direction reported."""
+    if force is None:
+        return None
+    est, force = np.asarray(est, dtype=float), np.asarray(force, dtype=float)[:, :3]
+    tick = float(np.median(np.diff(timestamp))) if timestamp is not None and len(timestamp) > 1 else 0.004
+    half, n = max(1, int(round(0.5 / tick))), len(force)
+    bins = n // half
+    if bins < 2:
+        return None
+    spread = np.array([force[b * half:(b + 1) * half].std(axis=0).sum() for b in range(bins)])
+    level = np.array([force[b * half:(b + 1) * half].mean(axis=0) for b in range(bins)])
+    steady = np.flatnonzero(spread <= 2.5 * spread.min() + 1e-9)
+    near = np.linalg.norm(level[steady][:, None, :] - level[steady][None, :, :], axis=2) < 0.5
+    quiet_bins = steady[near[int(np.argmax(near.sum(axis=1)))]]
+    quiet = np.concatenate([np.arange(b * half, (b + 1) * half) for b in quiet_bins])
+    base_t, base_f = np.median(est[quiet], axis=0), np.median(force[quiet], axis=0)
+    d_t, d_f = est - base_t, force - base_f
+    width = max(1, int(round(0.1 / tick)))
+    smooth = np.column_stack([np.convolve(d_f[:, k], np.ones(width) / width, mode="same") for k in range(3)])
+    mag = np.linalg.norm(smooth, axis=1)
+    found = _runs(mag > PUSH_N, int(round(PUSH_MIN_S / tick)))
+    pushes = []
+    for i, (a, b) in enumerate(found):
+        hand = -d_f[a:b].mean(axis=0)                      # the hand's force on the tool
+        axis = int(np.argmax(np.abs(hand)))
+        after = (b + half, min(b + 2 * half, found[i + 1][0] if i + 1 < len(found) else n))
+        back = float(np.linalg.norm(d_f[after[0]:after[1]].mean(axis=0))) if after[1] - after[0] > width else None
+        pushes.append({
+            "start_s": float(a * tick), "seconds": float((b - a) * tick), "newtons": float(np.linalg.norm(hand)),
+            "peak_newtons": float(mag[a:b].max()), "hand_n": [float(x) for x in hand],
+            "hand": ("+" if hand[axis] > 0 else "-") + "XYZ"[axis],
+            "axis_share": float(abs(hand[axis]) / max(np.linalg.norm(hand), 1e-9)),
+            "torque": [float(d_t[a:b, k][np.argmax(np.abs(d_t[a:b, k]))]) for k in range(est.shape[1])],
+            "back_n": back})
+    return {"seconds": float(n * tick), "quiet_seconds": float(len(quiet) * tick),
+            "quiet_torque": [float(x) for x in base_t], "quiet_force": [float(x) for x in base_f],
+            "largest_torque": [float(x) for x in np.abs(d_t).max(axis=0)],
+            "largest_force": float(np.linalg.norm(d_f, axis=1).max()), "pushes": pushes}
+
+
+def analyse_capture(ch, n, momentum_fn, gravity_fn, friction, moved=None, recompute=False, skip=0):
     """The numbers for one recording. `moved`: the joint (1-based) the capture moved, or None (a push / rest capture).
     recompute: the estimate from the observer replayed on the recorded inputs (today's code, gain 50) instead of the
-    robot's own t_ext — for a recording made by an older RTI."""
+    robot's own t_ext — for a recording made by an older RTI. skip: ticks left out at the start — a push capture's 5 s
+    from BEFORE its start (the recorder keeps them): the move to the start pose is in them, and the at-rest estimate
+    changes across it, which read as the push's peak (2026-12-26: J2 0.49 Nm with nothing pushing)."""
+    if skip:
+        total = len(ch["j_s_f"])
+        ch = {k: (x[skip:] if getattr(x, "ndim", 0) and len(x) == total else x) for k, x in ch.items()}
     v = ch["j_s_f"][:, :n]
     acc = ch["j_a_f"][:, :n] if "j_a_f" in ch else np.gradient(v, axis=0) / 0.004
     est = replay(ch, n, momentum_fn, 50.0, friction, gravity_fn) if recompute else ch["t_ext"][:, :n]
@@ -172,6 +249,9 @@ def analyse_capture(ch, n, momentum_fn, gravity_fn, friction, moved=None, recomp
            "estimate": "recomputed offline (gain 50)" if recompute else "the robot's own (t_ext)"}
     if "TCP_f_ext" in ch:
         out["tcp_force_peak_n"] = float(np.nanmax(np.linalg.norm(ch["TCP_f_ext"][:, :3], axis=1)))
+    if moved is None:
+        out["skipped_ticks"] = int(skip)
+        out["push"] = analyse_push(est, ch.get("TCP_f_ext"), ch.get("timestamp"))
     old = static_estimate(ch, n, gravity_fn)
     replays = {g: replay(ch, n, momentum_fn, g, friction, gravity_fn) for g in GAINS}
     no_fric = replay(ch, n, momentum_fn, 50.0, [0.0] * n)
@@ -225,9 +305,44 @@ def suggest(results, n):
     return out
 
 
+def _push_lines(r):
+    """The report of a hand-push capture (analyse_push): the level with nothing pushing, then every push."""
+    p = r["push"]
+
+    def joints(values, spec):
+        return " ".join(f"J{k + 1} {x:{spec}}" for k, x in enumerate(values))
+    lines = [f"\n=== {r['name']}: a hand push, {r['ticks']} ticks ({p['seconds']:.0f} s)"
+             + (f"; the {r['skipped_ticks']} ticks from BEFORE the capture's start are left out"
+                if r.get("skipped_ticks") else ""),
+             f"  nothing pushing (the level the tool force rests at most often, {p['quiet_seconds']:.1f} s of it): the "
+             f"estimate {joints(p['quiet_torque'], '+.2f')} Nm; the tool force "
+             + " ".join(f"{x:+.2f}" for x in p["quiet_force"]) + " N",
+             f"  the largest change from that level: {joints(p['largest_torque'], '.2f')} Nm; at the tool "
+             f"{p['largest_force']:.2f} N"]
+    if not p["pushes"]:
+        lines.append(f"  NO PUSH FOUND: the tool force never stayed {PUSH_N:g} N from that level for {PUSH_MIN_S:g} s. Push "
+                     "harder (a joint's motor sees a push only above the joint's static friction), inside the capture's "
+                     "time.")
+        return lines
+    lines.append(f"  {len(p['pushes'])} push(es): the tool force {PUSH_N:g} N or more from that level for {PUSH_MIN_S:g} s "
+                 "or longer. The direction is the HAND's, in the base frame (+Z up); torque = each joint's largest "
+                 "change; back = how far the tool force is from that level 0.5-1 s after the push.")
+    lines.append("    # | start s | lasts s | mean N | peak N | hand pushed | "
+                 + " ".join(f"   J{k + 1}" for k in range(len(p["quiet_torque"]))) + " Nm | back N")
+    for i, x in enumerate(p["pushes"], 1):
+        back = "  -  " if x["back_n"] is None else f"{x['back_n']:5.2f}"
+        lines.append(f"   {i:2d} | {x['start_s']:7.1f} | {x['seconds']:7.1f} | {x['newtons']:6.1f} | {x['peak_newtons']:6.1f} | "
+                     f"{x['hand']} ({100 * x['axis_share']:3.0f} %)  | " + " ".join(f"{t:+5.2f}" for t in x["torque"])
+                     + f"    | {back}")
+    return lines
+
+
 def report(results, n):
     lines = []
     for r in results:
+        if not r["moved"] and r.get("push"):
+            lines.extend(_push_lines(r))
+            continue
         lines.append(f"\n=== {r['name']}: {r['ticks']} ticks, moved J{r['moved']}" if r["moved"] else
                      f"\n=== {r['name']}: {r['ticks']} ticks (push / rest): the peak per joint "
                      + ", ".join(f"J{j + 1} {r['joints'][f'J{j + 1}']['peak']:.2f}" for j in range(n)) + " Nm"
@@ -243,8 +358,10 @@ def report(results, n):
                          f"{fmt(o['p99'] if o else None)} {fmt(o['max'] if o else None)} | "
                          f"{fmt(nf['p99'] if nf else None)} | "
                          + (f"{fit[0]:+.3f} {fit[1]:+.3f} {fit[2]:+.4f}" if fit else "   -"))
-    lines.append("\nPer joint (Nm) — suggestions only; thresholds act on the estimate MINUS the at-rest offset:")
-    for k, s in suggest(results, n).items():
+    suggested = suggest(results, n)                 # from the captures that moved a joint: none in a push-only run
+    if suggested:
+        lines.append("\nPer joint (Nm) — suggestions only; thresholds act on the estimate MINUS the at-rest offset:")
+    for k, s in suggested.items():
         fr = (f"; friction the model lacks {s['friction_lacking_nm']:+.3f} -> <friction_coulomb_nm> "
               f"{s['friction_sliding_suggested_nm']:.3f}" if "friction_lacking_nm" in s else "")
         off = f"offset at rest {s['offset_nm']:+.3f}; " if s.get("offset_nm") is not None else ""
@@ -266,7 +383,8 @@ def analyse_folder(folder, recompute=False):
                 moved = int(name.split("_ext_j")[1][0])
             except ValueError:
                 moved = None
-        r = analyse_capture(ch, n, momentum_fn, gravity_fn, friction, moved, recompute)
+        skip = int(meta.get("before_ticks", 0)) if moved is None else 0      # a push capture: only its own time
+        r = analyse_capture(ch, n, momentum_fn, gravity_fn, friction, moved, recompute, skip=skip)
         r["name"] = name
         results.append(r)
     text = ("the estimate: " + ("RECOMPUTED offline from the recorded inputs (today's code)" if recompute
@@ -343,8 +461,10 @@ def run_arm(args):
         if args.push:
             name = "ext_push"
             before = set(glob.glob(os.path.join(str(TEMP_DATA_DIR), "captures", f"*_{name}.npz")))
-            print(f"\nPUSH: the arm holds still for {args.push:g} s — push the TOOL by hand, a few seconds each way "
-                  f"(up, down, sideways), not hard.")
+            print(f"\nPUSH: the arm holds still for {args.push:g} s, starting NOW — push the TOOL by hand, about 3 s each "
+                  f"way (up, down, sideways, towards the base, away from it), firmly enough to feel the arm resist "
+                  f"(5-10 N, the weight of 0.5-1 kg), and let go in between. A lighter push stays inside the joints' "
+                  f"static friction and does not show.")
             robot.capture_telemetry(float(args.push), name)
             time.sleep(float(args.push) + 1.0)
             path = _capture_file(name, before, timeout=10.0)
@@ -501,6 +621,52 @@ def selftest():
           span_of(-88.0, 83.0, [5]) == (-88.0, 83.0) and span_of(None, None, [1, 2, 3]) is None
           and refused(-88.0, None, [5]) and refused(None, 83.0, [5]) and refused(83.0, -88.0, [5])
           and refused(10.0, 10.0, [5]) and refused(-88.0, 83.0, [4, 5]) and refused(-88.0, 83.0, []))
+    # A hand-push capture (--push), made up: the recorder's 5 s from before its start hold another at-rest value (the
+    # move to the start pose is in them), then four pushes long enough to count and one that is not (2026-12-26).
+    rng = np.random.default_rng(5)
+    pre, total = 1250, 1250 + 7500
+    rest_t = np.resize(np.array([0.05, 0.48, -0.38, -0.02, -0.13, 0.0]), n)
+    est_p = rng.normal(0.0, 0.005, (total, n)) + rest_t
+    force_p = rng.normal(0.0, 0.05, (total, 3)) + np.array([0.9, 0.15, -1.2])
+    est_p[:1000] -= rest_t
+    force_p[:1000] += np.array([-1.0, -0.2, 1.0])
+    made = ((2.0, 3.0, (0.0, 0.0, 8.0), "-Z"), (7.0, 2.5, (0.0, 0.0, -6.0), "+Z"), (12.0, 3.0, (0.0, 5.0, 0.0), "-Y"),
+            (17.0, 3.0, (-7.0, 0.5, 0.0), "+X"), (22.0, 0.1, (9.0, 0.0, 0.0), None))
+    for start, length, f, _hand in made:                     # f: the PUBLISHED force, the robot's on the outside
+        s = slice(pre + int(start / 0.004), pre + int((start + length) / 0.004))
+        force_p[s] += np.array(f)
+        est_p[s, 1] += 0.2 * f[2]
+    stamp = np.arange(total) * 0.004
+    p = analyse_push(est_p[pre:], force_p[pre:], stamp[pre:])
+    want = [x for x in made if x[3]]
+    check("a hand-push capture: the four pushes of 2.5-3 s are found, the one of 0.1 s is not",
+          len(p["pushes"]) == len(want), len(p["pushes"]))
+    check("... each with its start, length, newtons and the HAND's direction (the opposite of the published force)",
+          len(p["pushes"]) == len(want) and all(
+              abs(x["start_s"] - w[0]) < 0.15 and abs(x["seconds"] - w[1]) < 0.25
+              and abs(x["newtons"] - np.linalg.norm(w[2])) < 0.5 and x["hand"] == w[3]
+              for x, w in zip(p["pushes"], want)), p["pushes"])
+    check("... the level with nothing pushing is the resting one; the estimate is back within 0.2 N after each push",
+          abs(p["quiet_torque"][1] - rest_t[1]) < 0.01
+          and all(x["back_n"] is not None and x["back_n"] < 0.2 for x in p["pushes"]),
+          (p["quiet_torque"], [x["back_n"] for x in p["pushes"]]))
+    whole = analyse_push(est_p, force_p, stamp)
+    check("... and why the 5 s from before its start are left out: with them J3 'changes' by its at-rest value (> 0.3 "
+          "Nm), without them by its noise (< 0.05)",
+          whole["largest_torque"][2] > 0.3 and p["largest_torque"][2] < 0.05,
+          (whole["largest_torque"][2], p["largest_torque"][2]))
+    m = len(rec["timestamp"])
+    force6 = rng.normal(0.0, 0.05, (m, 6))
+    force6[50:200, 2] += 9.0                                 # in the part left out: must not count
+    force6[700:1000, 0] += 6.0                               # 1.2 s, the robot's force +X: the hand pushes -X
+    r6 = analyse_capture(dict(rec, TCP_f_ext=force6), n, momentum_fn, gravity_fn, friction, moved=None, skip=250)
+    check("analyse_capture(skip=250) on a push capture: those ticks are left out of the ticks, the pushes and the report",
+          r6["ticks"] == m - 250 and r6["skipped_ticks"] == 250 and len(r6["push"]["pushes"]) == 1
+          and r6["push"]["pushes"][0]["hand"] == "-X" and "1 push(es)" in report([dict(r6, name="made-up")], n),
+          (r6["ticks"], r6["push"]["pushes"]))
+    none = analyse_push(rng.normal(0.0, 0.005, (total, n)), rng.normal(0.0, 0.05, (total, 3)), stamp)
+    check("a push capture with no push says so", none["pushes"] == [] and "NO PUSH FOUND" in report(
+        [{"name": "made-up", "ticks": total, "moved": None, "skipped_ticks": 0, "push": none, "joints": {}}], n))
     print(f"\n{len(fails)} failed" + (f": {fails}" if fails else " - all passed"))
     return 1 if fails else 0
 

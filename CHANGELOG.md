@@ -33,6 +33,15 @@ What changed in each version of the RCB runtime. The newest version is at the to
   about 5 ms late on a ramp (14 ms before 5.3.0), and the filtered acceleration about 55 ms (50 in 5.3.0). At an
   update, a value that was changed on the box stays as it is.
 
+### Fixed
+
+- `api_tests/76_external_torque.py --push`: the report of the hand-push capture also counted the 5 seconds the
+  recorder keeps from before the capture's start. The move to the start pose is in them, and the estimate's value at
+  rest changes across that move, so the report gave "peaks" (0.49 Nm on J2, 3.2 N at the tool) with nothing pushing.
+  It now looks at the push time only and lists every push it finds: when, how long, how many newtons, which way,
+  each joint's torque, and how far the estimate is from its resting level afterwards. With no push it says so. The
+  prompt names the force a push needs (5-10 N: a lighter one stays inside the joints' static friction).
+
 ## [5.3.0] - 2026-12-25
 
 ### Added
