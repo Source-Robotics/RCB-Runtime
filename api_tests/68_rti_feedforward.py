@@ -21,6 +21,9 @@ This test measures it. Every SENDER runs every SET in turn:
            off     the shipped setup: SOFT_RTI's duration pacing default (1.5 intervals), feedforward off
            stream  the same + rti_set_dynamics_ff("stream")
            (hard RTI never paces: there 'old' = 'off', a repeat)
+           pd      'stream' with the drives in PD control (rti_set_control_mode, 2026-12-27): with soft50, the 50 Hz
+                   position stream a learned policy sends. PD is soft: a joint trails its command by its friction over
+                   its stiffness (J5 of an arm with more friction ~1.5 deg). `--sets stream,pd` puts PID next to it.
            The robot-wide inertia and Coriolis switches are ON for every set (put back as they were at the end).
 
 Each block: a session (connect — the robot must really be in the sender's contract, RTI or SOFT_RTI, or the block is
@@ -29,7 +32,9 @@ refused —, configure, claim), 1 s still, then a J1 sine around where the arm i
 RTI <-> SOFT_RTI only change through IDLE — the first run, 2026-10-11, stayed in RTI after the hard blocks, so every
 'soft' block ran hard RTI fed at 50 Hz, and the 10 Hz one tripped the 40 ms watchdog). Any failure ends the run, and
 what was recorded is still saved. Recorded tick by tick from
-the robot's own UDP telemetry (recipe `tracking`, as api_tests/66).
+the robot's own UDP telemetry (recipe `tracking`, as api_tests/66). The run is saved as api_tests/66 saves its own (what
+each set ran with, the drives' gains), so sim/replay.py replays it in a simulator after --reanalyse has written its
+.npz: tools/mujoco_arm.py replay --scene <scene> --run <run>.json --set pd
 
 WHAT IS MEASURED, per block and moving joint (error = commanded - measured position; the commanded motion is the
 generator's, which is what the arm is asked to follow):
@@ -91,7 +96,9 @@ SENDERS = {                       # name: (lo Hz, hi Hz, soft, send times, robot
     "wander_ts": (50.0, 60.0, True, True, False),
     "soft10": (10.0, 10.0, True, False, False),
 }
-SETS = ("old", "off", "stream")   # each may end in '_rf': option B ON for that block (read first, send early)
+SETS = ("old", "off", "stream", "pd")   # each may end in '_rf': option B ON for that block (read first, send early)
+STREAM_FF_SETS = ("stream", "pd")       # the sets that feed the stream's acceleration forward
+REPLAY_GAINS = ("KPP", "KPV", "KIV")    # the drive gains sim/replay.py converts (with_drive_gains)
 
 
 def split_rf(name):
@@ -444,6 +451,20 @@ def stream_block(rti, q0, joints0, amp, period, lo, hi, seconds, rng):
             time.sleep(slp)
 
 
+def replay_fields(set_order, labels, cfg, friction_ff):
+    """What sim/replay.py reads from a run besides its records, as api_tests/66 saves it: per set label the key of its
+    drive gains, whether the friction feedforward was on (the robot's switch; in PD always) and its control; the XML's
+    gains per joint in the drive's units (every set here runs on them)."""
+    settings = {}
+    for full, label in zip(set_order, labels):
+        pd = split_rf(full)[0] == "pd"
+        settings[label] = {"gains": "new", "friction": bool(friction_ff) or pd, "control": "pd" if pd else "pid"}
+    joints = range(len(cfg["motor_KP"]))
+    return {"settings": settings,
+            "gains": {"new": [{k: float(cfg["motor_" + k][j]) for k in REPLAY_GAINS} for j in joints]},
+            "pd_gains": [{"KP": float(cfg["motor_KP"][j]), "KD": float(cfg["motor_KD"][j])} for j in joints]}
+
+
 def claim_control(robot, seconds=15.0):
     """Take control WITHOUT forcing; wait for the dashboard's 5 s release if it holds it (as api_tests/66)."""
     from robotclient.exceptions import CommandRejected
@@ -474,6 +495,7 @@ def run_session(args, cfg, senders, set_order):
     robot = RobotClient()
     robot.connect(args.host)
     capture, records, ok, prev_recipe, comp0, claimed = None, [], True, None, None, False
+    friction_ff = False                               # the robot's friction feedforward switch (this test leaves it)
     rf_start = None                                   # RTI's tick order at the start, put back at the end
     try:
         why = sc.preflight(robot)
@@ -482,6 +504,7 @@ def run_session(args, cfg, senders, set_order):
             return 2, None
         st = robot.status()
         comp0 = (bool(st.get("inertia_comp", True)), bool(st.get("coriolis_comp", True)))
+        friction_ff = bool(st.get("friction_ff", False))
         rf_start = bool(st.get("can_read_first", True))   # status() since 2026-10-13; older executor: the default, ON
         if st.get("mode") not in ("IDLE", "EXEC"):
             print(f"The robot must be in IDLE or EXEC (it is in {st.get('mode')}). Nothing moved.")
@@ -534,7 +557,9 @@ def run_session(args, cfg, senders, set_order):
                     md = (0.0 if set_name == "old" else SOFT_MIN_DURATION) if soft else 0.0
                     # hard RTI: its contract's generator (the pass-through; a 101-byte stream gets the planner in it)
                     sc.apply_config(robot, {"gen": "ruckig_advancing" if soft else "passthrough", "min_duration": md})
-                    robot.rti_set_dynamics_ff("stream" if set_name == "stream" else "off")   # every RTI entry: 'off'
+                    robot.rti_set_dynamics_ff("stream" if set_name in STREAM_FF_SETS else "off")   # every RTI entry: 'off'
+                    if set_name == "pd":
+                        robot.rti_set_control_mode("pd")      # every rti_connect() starts in PID; nothing moves here
                     rti.read_once(timeout=2.0)
                     rti.claim()
                     q0 = list(rti.read_once(timeout=1.0)["j_p"])
@@ -561,7 +586,8 @@ def run_session(args, cfg, senders, set_order):
                         rti.close()
                     except Exception:
                         pass
-                records.append({"sender": snd, "set": label, "joints": joints1, "t0": t0, "t1": t1})
+                records.append({"sender": snd, "set": label, "joints": joints1, "t0": t0, "t1": t1,
+                                "joint": "all", "label": f"{snd} {label}"})      # the last two: for sim/replay.py
                 print("done")
                 time.sleep(0.3)
             if not ok:
@@ -606,7 +632,7 @@ def run_session(args, cfg, senders, set_order):
         robot.disconnect()
     if capture is None or not records:
         return (0 if ok else 1), None
-    return (0 if ok else 1), (capture.packets, records, labels)
+    return (0 if ok else 1), (capture.packets, records, labels, friction_ff)
 
 
 def analyse_saved(json_path):
@@ -670,7 +696,7 @@ def main():
     rc, got = run_session(args, cfg, senders, set_order)
     if got is None:
         return rc
-    packets, records, labels = got
+    packets, records, labels, friction_ff = got
     out_dir = os.path.join(_ROOT, "temp_data", "rti_ff")
     os.makedirs(out_dir, exist_ok=True)
     base = os.path.join(out_dir, time.strftime("%Y%m%d_%H%M%S"))
@@ -678,6 +704,7 @@ def main():
         fh.write(b"\n".join(packets))
     with open(base + ".json", "w") as fh:
         json.dump({"set_labels": labels, "records": records, "args": vars(args),
+                   **replay_fields(set_order, labels, cfg, friction_ff),
                    "delta_t": float(cfg.get("delta_t", 0.004)), "analysed": False}, fh, indent=1)
     rel = os.path.relpath(base, _ROOT)
     print(f"\nRaw recording saved: {rel}.raw + .json ({len(packets)} packets).")

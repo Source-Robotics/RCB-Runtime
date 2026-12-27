@@ -25,6 +25,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
   not have is not answered, and its log names it.
 - `api_tests/66_tracking.py` records programs in PD control: the set `pd`. `tools/mujoco_arm.py replay` plays such a
   recording with the drives' PD law.
+- `api_tests/68_rti_feedforward.py` records a position stream in PD control: the set `pd` (`--sets stream,pd` puts PID
+  next to it). Its recordings now replay with `tools/mujoco_arm.py replay`, as those of `66_tracking.py` do.
 - Homing records how far each joint really moved when it backed off its endstop: in `RTI.log` and in
   `temp_data/homing_arms.json` (`backed_off`, motor ticks). Homing itself works as before.
 
