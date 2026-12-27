@@ -7521,6 +7521,14 @@ class RobotClient:
         whenever the joint's drive comes back. A value written here lasts
         until then; to change it for good, change the robot XML.
 
+        A joint's speed limit in torque and PD modes (parameter 101) is
+        another: the robot sends the robot XML's `<drive_pd_speed_limit>` at
+        every start and when freedrive ends, its
+        `<drive_freedrive_speed_limit>` when freedrive starts, and the one in
+        force whenever the joint's drive comes back. A value written here
+        lasts until the next of those; to change it for good, change the
+        robot XML.
+
         Args:
             drive: 1 to the number of joints for a joint, one more for a CAN
                 gripper.

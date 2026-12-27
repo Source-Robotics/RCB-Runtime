@@ -4,17 +4,18 @@
   sent it (parameters 8-17: Kpp, Kpv, Kiv, Kpiq, Kiiq, KP, KD, the velocity, current and voltage limits; and on the
   joints 18, brake on idle — review D12, 2026-11-20 —, 51, the speed estimate, where the robot XML sets one — T8,
   2026-12-01 —, 50, its kind, the same — 2026-12-03 —, and 94, the setpoint run-on time, the same — 2026-12-10; a
-  drive whose firmware has no parameter 94 is not judged on it). When a homing ran during the read, every value but
+  drive whose firmware has no parameter 94 is not judged on it; and 101, the drive's own speed limit in torque and
+  PD modes, the same — 2026-12-26, the user: it changes with freedrive, so RTI sends it,
+  utility/drive_speed_limit.py). When a homing ran during the read, every value but
   the current limit is judged (2026-12-12, without_homing_limit; before, none was). One that holds another value lost
   a config frame (or was changed by someone else since):
   J<n>:GAINS_MISMATCH_WARNING, with both values in the log. A check only — the tick-50 / 150 / 300 re-send block stays
   exactly as it is; a joint found coasting is sent brake again, one without its speed estimate or current gains is
-  sent those again, one without its setpoint run-on time is sent that again (RTI).
+  sent those again, one without its setpoint run-on time or its speed limit is sent that again (RTI).
 - Kept settings (2026-12-15): what a drive keeps in its own flash and RTI never sends: 105, the speed loop's
-  anti-windup, 104, the d current that follows the load, 102, an encoder table in force (drive firmware 112), and
-  101, the drive's own speed limit in torque and PD modes (2026-12-18, the user: "yea check drive"; firmware 111). The
-  robot XML says what it expects per joint (<drive_anti_windup>, <drive_load_d_current>, <drive_encoder_table>,
-  <drive_pd_speed_limit>; none = not checked). A new or replaced drive starts without them:
+  anti-windup, 104, the d current that follows the load, and 102, an encoder table in force (drive firmware 112).
+  The robot XML says what it expects per joint (<drive_anti_windup>, <drive_load_d_current>, <drive_encoder_table>;
+  none = not checked). A new or replaced drive starts without them:
   J<n>:DRIVE_SETTING_WARNING, the log names each value. A check only: nothing is written to a drive.
 - Product: the identity reply's product (1 STEPFOC, 2 Spectral Micro) against the robot / gripper XML's <driver_type>.
   A drive that is not the product the XML describes runs other gains in other units: J<n>:DRIVE_PRODUCT_MISMATCH, a
@@ -33,10 +34,10 @@ import math
 
 PRODUCT_IDS = {"stepfoc": 1, "spectral-bldc": 2}
 PRODUCT_NAMES = {1: "STEPFOC", 2: "Spectral Micro"}
-GAIN_NUMBERS = (6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 50, 51, 94)
+GAIN_NUMBERS = (6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 50, 51, 94, 101)
 GAIN_NAMES = {6: "watchdog time (ms)", 8: "Kpp", 9: "Kpv", 10: "Kiv", 11: "Kpiq", 12: "Kiiq", 13: "KP", 14: "KD",
               15: "velocity limit", 16: "current limit", 17: "voltage limit", 18: "brake on idle", 50: "speed estimate's kind",
-              51: "speed estimate (Hz)", 94: "setpoint run-on (ms)"}
+              51: "speed estimate (Hz)", 94: "setpoint run-on (ms)", 101: "speed limit in torque and PD modes (ticks/s)"}
 # Parameter 6, the drive's CAN watchdog time: judged after a reconnect (2026-12-16, utility/reconnect_check.py); the
 # start-up check does not ask for it.
 WATCHDOG_MS = 6
@@ -67,13 +68,14 @@ VELOCITY_LIMIT = 15
 
 # The settings a drive keeps itself (firmware 112): {parameter: (the robot XML's config key, its name in the log)}
 ENCODER_TABLE = 102
-# 101 (2026-12-18): the speed above which the drive itself brakes a joint in torque and PD modes (freedrive too), in
-# motor ticks/s. Without it only RTI's OVERSPEED check, which disables the arm, limits a soft joint that runs away.
-PD_SPEED_LIMIT = 101
 KEPT = {105: ("motor_drive_anti_windup", "speed loop anti-windup"),
         104: ("motor_drive_load_d_current", "d current with the load"),
-        ENCODER_TABLE: ("motor_drive_encoder_table", "encoder table"),
-        PD_SPEED_LIMIT: ("motor_drive_pd_speed_limit", "speed limit in torque and PD modes, ticks/s")}
+        ENCODER_TABLE: ("motor_drive_encoder_table", "encoder table")}
+# 101: the speed above which the drive itself brakes a joint in torque and PD modes (freedrive too), in motor
+# ticks/s. Without it only RTI's OVERSPEED check, which disables the arm, limits a soft joint that runs away. A kept
+# setting from 2026-12-18 to 2026-12-26; since then RTI sends it (the robot XML's <drive_pd_speed_limit>; in
+# freedrive <drive_freedrive_speed_limit>: utility/drive_speed_limit.py), so it is judged with the gains.
+PD_SPEED_LIMIT = 101
 
 
 def held_voltage_limit(sent_mv: float) -> float:
@@ -84,13 +86,14 @@ def held_voltage_limit(sent_mv: float) -> float:
 
 
 def sent_values(KPP, KPV, KIV, KPIQ, KIIQ, KP, KD, velocity_limit, Ilim, voltage_limit, brake=None,
-                speed_estimate=None, speed_estimate_kind=None, setpoint_run_on=None) -> dict:
+                speed_estimate=None, speed_estimate_kind=None, setpoint_run_on=None, pd_speed_limit=None) -> dict:
     """{parameter number: the value the drive should hold} from what RTI sends one drive. `brake`: BRAKE for a joint
     (RTI sends it brake on idle), None for a drive it is not sent to (the gripper) — then parameter 18 is not judged.
     `speed_estimate`: the joint's speed estimate in Hz; None / NaN = not sent — then parameter 51 is not judged.
     `speed_estimate_kind`: its kind (0 / 1 / 2); None / NaN = not sent — then parameter 50 is not judged.
     `setpoint_run_on`: the joint's setpoint run-on time in ms; None / NaN = not sent — then parameter 94 is not
-    judged."""
+    judged. `pd_speed_limit`: the drive's own speed limit in torque and PD modes IN FORCE, motor ticks/s (the
+    freedrive value while the arm is in freedrive); None / NaN = not sent — then parameter 101 is not judged."""
     out = {8: float(KPP), 9: float(KPV), 10: float(KIV), 11: float(KPIQ), 12: float(KIIQ), 13: float(KP),
            14: float(KD), 15: float(velocity_limit), 16: float(Ilim), 17: held_voltage_limit(voltage_limit)}
     if brake is not None:
@@ -101,6 +104,8 @@ def sent_values(KPP, KPV, KIV, KPIQ, KIIQ, KP, KD, velocity_limit, Ilim, voltage
         out[SPEED_ESTIMATE_KIND] = float(int(speed_estimate_kind))
     if setpoint_run_on is not None and math.isfinite(float(setpoint_run_on)):
         out[SETPOINT_RUN_ON] = float(int(setpoint_run_on))
+    if pd_speed_limit is not None and math.isfinite(float(pd_speed_limit)):
+        out[PD_SPEED_LIMIT] = float(int(pd_speed_limit))
     return out
 
 

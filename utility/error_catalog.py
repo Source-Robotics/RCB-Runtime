@@ -272,13 +272,13 @@ CATALOG = {
                                 "Nothing, if the drive was replaced or recalibrated on purpose: home the robot. If not, "
                                 "check which drive is in that joint."),
     "GAINS_MISMATCH_WARNING": _e(2114, "Drive holds other gains than the robot sent",
-                                 "Read back at the robot's start, or after the drive came back from a disconnect and was "
-                                 "sent its settings three times, this drive held other gains or limits than RTI sent it, "
-                                 "or a joint coasted when idle instead of braking. A config frame was lost, or the drive "
-                                 "was changed since. RTI.log names each value.",
-                                 "Warning only: the robot keeps running, but that joint runs the drive's values. The "
-                                 "warning stays until the drive comes back from a disconnect with the right values, or "
-                                 "the robot service restarts.",
+                                 "Read back at the robot's start, after a reconnect or when freedrive started or ended "
+                                 "(the speed limit), this drive held other gains or limits than RTI sent, even after "
+                                 "three tries, or a joint coasted when idle instead of braking. A config frame was lost, "
+                                 "or the drive was changed since. RTI.log names each value.",
+                                 "Warning only: the robot keeps running, but that joint runs the drive's values; a wrong "
+                                 "speed limit brakes it in freedrive or lets it run faster in PD. It stays until the "
+                                 "drive holds the right values or the robot service restarts.",
                                  "Restart the robot service (it sends the configuration again); if it comes back, check "
                                  "that joint's CAN cable. The Drive parameters tab shows what the drive holds."),
     "DRIVE_PRODUCT_MISMATCH": _e(2115, "Drive is not the product the robot file names",
@@ -307,12 +307,10 @@ CATALOG = {
                                       "the robot service."),
     "DRIVE_SETTING_WARNING": _e(2118, "Drive lacks a setting the robot file expects",
                                 "At start, this joint's drive did not hold a setting that it keeps itself and the robot "
-                                "XML expects: the speed loop's anti-windup, the d current with the load, an encoder "
-                                "table, or its own speed limit in torque and PD modes. A new or replaced drive starts "
-                                "without them. The start-up log names each value.",
+                                "XML expects: the speed loop's anti-windup, the d current with the load, or an encoder "
+                                "table. A new or replaced drive starts without them. The start-up log names each value.",
                                 "Warning only: the robot runs as usual, but that joint may lose its grip under load, "
-                                "overshoot after a push, run rougher, or run away in PD control until the overspeed "
-                                "check stops the arm. It stays until the robot service restarts.",
+                                "overshoot after a push, or run rougher. It stays until the robot service restarts.",
                                 "With the arm disabled, write the value in the dashboard's Drive parameters tab (the "
                                 "encoder table: Mastering tab, Motor angle, Table…), save it to the drive, then restart "
                                 "the robot service."),

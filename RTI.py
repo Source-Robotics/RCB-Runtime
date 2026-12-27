@@ -120,7 +120,8 @@ from communication.can_message_handlers import receive_and_process_can_messages,
 from communication.can_message_handlers import send_gripper_commands, load_motor_configs, load_gripper_configs, handle_motor_reconnect, write_motor_config_to_shared, write_gripper_config_to_shared, GRIPPER_IDLE_PACK_REPEATS
 from communication.can_message_handlers import send_brake_on_idle, fetch_board_ids, board_ids_of, reask_board_ids
 from communication.can_message_handlers import (send_speed_estimates, send_current_gains_both_axes,
-                                                speed_estimate_frames, send_setpoint_run_on, PARAM_SETPOINT_RUN_ON)
+                                                speed_estimate_frames, send_setpoint_run_on, PARAM_SETPOINT_RUN_ON,
+                                                send_pd_speed_limits, PARAM_PD_SPEED_LIMIT)
 from utility.drive_params import ParamRead, catalogue as drive_param_catalogue
 from utility import motor_angle
 from utility.drive_capture import DriveCapture
@@ -129,6 +130,7 @@ from utility import encoder_table
 # change) — a first import there read and compiled files in the loop (review D16, 2026-11-22).
 import utility.drive_checks  # noqa: E402,F401
 from utility import reconnect_check
+from utility import drive_speed_limit
 from utility.sound import SoundPlayer
 from utility.safety_monitor import COLLISION_MODES
 from utility.kt_init import resolve_and_preload_kt
@@ -479,6 +481,13 @@ def main():
     # robot XML <setpoint_run_on_ms>, NaN = not sent). The drive keeps it in RAM only: sent at every start and
     # reconnect (2026-12-10, TODO/top_speed_accel_plan.md).
     motor_setpoint_run_on_ms = [float(v) for v in cfg.get('motor_setpoint_run_on_ms', [float("nan")] * joint_num)]
+    # Each joint drive's own speed limit in torque and PD modes (parameter 101, drive firmware 111), motor ticks/s:
+    # the robot XML's <drive_pd_speed_limit>, and <drive_freedrive_speed_limit> while the arm is in freedrive (NaN =
+    # not sent). RTI sends it at its start, after a reconnect and when freedrive starts or ends; its "in_force" list
+    # is what each drive should hold now (2026-12-26, the user; utility/drive_speed_limit.py).
+    _speed_limits = drive_speed_limit.new_state(
+        cfg.get('motor_drive_pd_speed_limit', [float("nan")] * joint_num),
+        cfg.get('motor_drive_freedrive_speed_limit', [float("nan")] * joint_num))
     motor_encoder         = cfg['motor_encoder']
     master_position       = cfg['master_position']
     gear_ratio            = cfg['gear_ratio']
@@ -962,6 +971,59 @@ def main():
             if math.isfinite(ms):
                 drive_capture.send_parameter(i, PARAM_SETPOINT_RUN_ON, int(ms))
 
+    def _send_speed_limit(node, ticks_per_s):
+        """One joint drive's own speed limit in torque and PD modes (parameter 101; 2026-12-26,
+        utility/drive_speed_limit.py): one frame, at once. When freedrive starts or ends (one frame per joint in that
+        tick, after the tick's commands left — a reconnect reload sends more), when a read-back finds another value,
+        and when the start-up check does. NOT through the capture queue: a parameter read that runs (the dashboard's
+        takes ~5 s) goes before that queue in the poll slot, and the end of freedrive must not wait for it."""
+        Motor[node].Send_Parameter(PARAM_PD_SPEED_LIMIT, int(ticks_per_s))
+
+    def _switch_speed_limits(freedrive, tick):
+        """Freedrive has started or ended: each joint's drive is sent its own speed limit for the new state and read
+        back (utility/drive_speed_limit.switch). One line in the log; a transition, never a normal tick."""
+        drive_speed_limit.switch(_speed_limits, freedrive, tick, _send_speed_limit, not_before=DRIVE_CHECKS_TICK + 1)
+        log_can.info("freedrive %s: the drives' own speed limit in torque and PD modes (parameter 101) %s: %s ticks/s",
+                     "started" if freedrive else "ended",
+                     "raised to the robot XML's <drive_freedrive_speed_limit>" if freedrive else
+                     "back at the robot XML's <drive_pd_speed_limit>",
+                     ", ".join(f"J{j + 1} {_speed_limits['in_force'][j]:.0f}" for j in _speed_limits["joints"]))
+
+    _speed_limit_warned: set = set()     # the joints whose GAINS_MISMATCH_WARNING the check below raised
+
+    def _check_speed_limits(tick):
+        """The read-back of a freedrive switch (utility/drive_speed_limit.step). Another value: sent again, there.
+        Still another after its last round: GAINS_MISMATCH_WARNING, until a later switch finds that drive right or
+        RTI restarts. A warning another check raised for the same joint (the start-up check, the reconnect check)
+        is not this one's: it stays. Called only while a switch is checked."""
+        judged = drive_speed_limit.step(_speed_limits, tick, param_read, shared_data.rti["old_data_warning"],
+                                        _send_speed_limit)
+        if judged is None:
+            return
+        node, result, text = judged
+        key = f"J{node + 1}:GAINS_MISMATCH_WARNING"
+        if result == "again":
+            log_can.warning("J%d: its drive does not hold the speed limit RTI sent when freedrive %s: %s — sent again",
+                            node + 1, "started" if _speed_limits["freedrive"] else "ended", text)
+        elif result == "wrong":
+            log_can.warning("J%d: its drive still does not hold the speed limit RTI sent when freedrive %s, after %d "
+                            "tries: %s", node + 1, "started" if _speed_limits["freedrive"] else "ended",
+                            reconnect_check.ROUNDS, text)
+            if key not in _drive_check_found:
+                _speed_limit_warned.add(node)
+                _drive_check_found.append(key)
+                _apply_base_warnings()
+        elif result == "unread":
+            log_can.warning("J%d: its drive did not answer the read-back of its speed limit in torque and PD modes "
+                            "(parameter 101): not checked; said once, the value is still sent at every switch",
+                            node + 1)
+        elif node in _speed_limit_warned:
+            log_can.info("J%d: its drive holds the speed limit RTI sent again", node + 1)
+            _speed_limit_warned.discard(node)
+            if key in _drive_check_found:
+                _drive_check_found.remove(key)
+                _apply_base_warnings()
+
     SOUND_BOOT_TICK = 3200               # the boot chime: the robot is ready (after the drive checks at 3000)
     _sound_err_prev = [0.0]
 
@@ -1011,7 +1073,8 @@ def main():
 
     def _sent_to_drive(j):
         """{parameter: value} RTI sends drive `j` at its start and after a reconnect, as the drive should hold it
-        (utility/drive_checks.sent_values): for the start-up check and the check after a reconnect."""
+        (utility/drive_checks.sent_values): for the start-up check and the check after a reconnect. Its own speed
+        limit in torque and PD modes is the one IN FORCE: the freedrive value while the arm is in freedrive."""
         from utility.drive_checks import BRAKE, sent_values
         if j == joint_num:
             return sent_values(st.gripper_KPP, st.gripper_KPV, st.gripper_KIV, st.gripper_KPIQ, st.gripper_KIIQ,
@@ -1022,7 +1085,8 @@ def main():
                            motor_voltage_limit[j], brake=BRAKE,
                            speed_estimate=motor_speed_estimate_hz[j],
                            speed_estimate_kind=motor_speed_estimate_kind[j],
-                           setpoint_run_on=motor_setpoint_run_on_ms[j])
+                           setpoint_run_on=motor_setpoint_run_on_ms[j],
+                           pd_speed_limit=_speed_limits["in_force"][j])
 
     _reload_checks: dict = {}            # the drives that came back, until their settings are read back as sent
 
@@ -1072,9 +1136,9 @@ def main():
         own; 2026-12-12, before: none), keeps the settings the robot XML expects in its own flash (2026-12-15), and
         is the product its XML's <driver_type> declares. Once, at DRIVE_CHECKS_TICK. A gains or settings mismatch is a
         warning; a product mismatch a hard error re-raised every tick (the arm cannot be enabled)."""
-        from utility.drive_checks import (BRAKE_ON_IDLE, GAIN_NAMES, KEPT, SETPOINT_RUN_ON, SPEED_AND_CURRENT,
-                                          gains_mismatches, kept_mismatches, kept_values, product_mismatch,
-                                          without_homing_limit, without_missing_in_firmware)
+        from utility.drive_checks import (BRAKE_ON_IDLE, GAIN_NAMES, KEPT, PD_SPEED_LIMIT, SETPOINT_RUN_ON,
+                                          SPEED_AND_CURRENT, gains_mismatches, kept_mismatches, kept_values,
+                                          product_mismatch, without_homing_limit, without_missing_in_firmware)
         from utility.drive_params import READ, SLOTS, UNKNOWN
         vals, states = shared_data.rti["drive_params"], shared_data.rti["drive_params_state"]
         nodes = [(f"J{j + 1}", j, _sent_to_drive(j), cfg['motor_driver_type'][j]) for j in range(joint_num)]
@@ -1113,6 +1177,9 @@ def main():
                     if node < joint_num and any(n == SETPOINT_RUN_ON for n, _v, _h in bad):
                         _queue_setpoint_run_on((node,))                    # parameter 94: its drive powered up late
                         log_startup.warning("%s: the setpoint run-on time sent again", label)
+                    if node < joint_num and any(n == PD_SPEED_LIMIT for n, _v, _h in bad):
+                        _send_speed_limit(node, _speed_limits["in_force"][node])   # parameter 101 (2026-12-26)
+                        log_startup.warning("%s: its own speed limit in torque and PD modes sent again", label)
                 # What the drive keeps in its own flash (firmware 112; 2026-12-15): compared, never written
                 kept = kept_values(cfg, node) if node < joint_num else {}
                 held = {n: float(vals[node * SLOTS + n]) for n in kept if int(states[node * SLOTS + n]) == READ}
@@ -1266,6 +1333,22 @@ def main():
                          "'-' = not sent, the drive keeps its own)",
                          ", ".join(f"J{j + 1} {f'{ms:.0f} ms' if math.isfinite(ms) else '-'}"
                                    for j, ms in enumerate(motor_setpoint_run_on_ms)))
+    # Each joint drive's own speed limit in torque and PD modes (robot XML <drive_pd_speed_limit>, the drive's
+    # parameter 101; 2026-12-26, the user, utility/drive_speed_limit.py): RTI changes it when freedrive starts and
+    # ends, so an RTI that stopped in the middle of freedrive left the freedrive value in the drives, and a drive
+    # that never had it saved holds none. Twice, like the passes above; the start-up drive check reads it back.
+    for _pass in range(2):
+        _speed_limits_sent = send_pd_speed_limits(Motor, range(joint_num), _speed_limits["in_force"])
+        time.sleep(BOOT_CONFIG_PACE_S)
+    if _speed_limits_sent:
+        log_startup.info("the drives' own speed limit in torque and PD modes sent: %s ticks/s (robot XML "
+                         "<drive_pd_speed_limit>, the drive's parameter 101; '-' = not sent, the drive keeps its "
+                         "own)%s",
+                         ", ".join(f"J{j + 1} {f'{v:.0f}' if math.isfinite(v) else '-'}"
+                                   for j, v in enumerate(_speed_limits["normal"])),
+                         ("; in freedrive: " + ", ".join(f"J{j + 1} {_speed_limits['free'][j]:.0f}"
+                                                         for j in _speed_limits["joints"])
+                          + " (<drive_freedrive_speed_limit>)") if _speed_limits["joints"] else "")
     log_startup.info(f"brake when idle: sent to J1-J{joint_num} (in RAM; firmware before 107 ignores it)")
 
     # ==========================================================================
@@ -1478,6 +1561,10 @@ def main():
     _reconnect_last_tick = np.full(joint_num + 1, -(10 ** 9), dtype=np.int64)
     _reconnect_pending = np.zeros(joint_num + 1, dtype=bool)
     _reconnect_cooldown_ticks = int(round(RECONNECT_RELOAD_COOLDOWN_S / delta_t))
+    # What the drives were sent this tick, motor space (NaN = that channel was not sent): how the loop knows the arm is
+    # in freedrive, for the drives' own speed limit (utility/drive_speed_limit.freedrive_sent, 2026-12-26)
+    _motor_position_sent = shared_data.motor['motor_position_sent']
+    _motor_speed_sent = shared_data.motor['motor_speed_sent']
 
     # ==========================================================================
     # Data recipe setup
@@ -4560,12 +4647,21 @@ def main():
                 motor_speed_estimate_hz=motor_speed_estimate_hz,
                 motor_speed_estimate_kind=motor_speed_estimate_kind,
                 motor_setpoint_run_on_ms=motor_setpoint_run_on_ms,
+                motor_pd_speed_limit=_speed_limits["in_force"],
             )
             # a drive that came back: its settings read back, sent again if one is missing (2026-12-16)
             if _reloaded_node is not None:
                 reconnect_check.reloaded(_reload_checks, _reloaded_node, _tick_now, not_before=DRIVE_CHECKS_TICK + 1)
             if _reload_checks:
                 _check_reloaded_drives(_tick_now)
+            # Freedrive started or ended: the drives' own speed limit in torque and PD modes follows it, and each
+            # switch is read back (2026-12-26, utility/drive_speed_limit.py). After the commands of this tick left.
+            if _speed_limits["joints"]:
+                if drive_speed_limit.freedrive_sent(st.current_mode == RobotMode.IDLE, _motor_position_sent,
+                                                    _motor_speed_sent) != _speed_limits["freedrive"]:
+                    _switch_speed_limits(not _speed_limits["freedrive"], _tick_now)
+                if _speed_limits["checks"]:
+                    _check_speed_limits(_tick_now)
             # a drive whose board-id request was lost (a full CAN queue after the arm was unplugged, 2026-11-28) is
             # asked again every 2 s — the arm check, mastering and the dashboard's arm-changed banner need its id
             reask_board_ids(shared_data, Motor, joint_num, active_CAN_gripper)

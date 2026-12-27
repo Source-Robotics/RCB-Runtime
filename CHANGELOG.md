@@ -53,6 +53,15 @@ What changed in each version of the RCB runtime. The newest version is at the to
   run: 90 % of the contact warning's threshold, 72 % with the new filter, 71 % before 5.3.0). The filtered speed is now
   about 5 ms late on a ramp (14 ms before 5.3.0), and the filtered acceleration about 55 ms (50 in 5.3.0). At an
   update, a value that was changed on the box stays as it is.
+- In freedrive a joint can be moved by hand at up to 2 x its speed limit before its drive brakes it (was 1.1 x: on
+  PAR6, J3 was braked above 110 deg/s and J6 above 248 deg/s; now 200 and 450 deg/s). Each drive has one speed limit
+  of its own for torque and PD modes (drive parameter 101), and the robot now sends it: the robot XML's
+  `<drive_pd_speed_limit>` at every start, when freedrive ends and to a drive that comes back, and the new optional
+  `<drive_freedrive_speed_limit>` while the arm is in freedrive. Each switch is read back: a drive that holds another
+  value is sent it again and, after three tries, raises `GAINS_MISMATCH_WARNING` (the limit is no longer part of
+  `DRIVE_SETTING_WARNING`). PD control keeps the 1.1 x limit, and a drive no longer needs the value saved in its
+  flash. A robot XML without the new tag keeps one limit in every mode, as before. In freedrive the live `OVERSPEED`
+  warning (1.2 x the speed limit, never a stop there) can now show before a drive brakes.
 
 ### Fixed
 
