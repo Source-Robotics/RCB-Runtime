@@ -51,11 +51,11 @@ def new_state(normal, freedrive) -> dict:
     """RTI's state for the switch. `normal`: each joint's <drive_pd_speed_limit>, `freedrive`: its
     <drive_freedrive_speed_limit>, motor ticks/s, NaN = the robot XML gives none. A joint switches when it has both
     and they differ; with no such joint, "joints" is empty and RTI never calls switch()."""
-    state = {"normal": [float(v) for v in normal],
-             "free": [float(v) for v in freedrive],
-             "freedrive": False,
-             "checks": {},
-             "unread": set()}                    # the joints whose drive did not answer a read-back (told once)
+    state: dict = {"normal": [float(v) for v in normal],
+                   "free": [float(v) for v in freedrive],
+                   "freedrive": False,
+                   "checks": {},
+                   "unread": set()}              # the joints whose drive did not answer a read-back (told once)
     state["in_force"] = list(state["normal"])
     state["joints"] = tuple(j for j, (a, b) in enumerate(zip(state["normal"], state["free"]))
                             if math.isfinite(a) and math.isfinite(b) and a != b)

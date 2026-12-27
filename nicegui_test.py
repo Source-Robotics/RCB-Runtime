@@ -845,7 +845,7 @@ with ui.card().classes("w-full mb-2") as _jog_card:
         import gui_cart_step_hold as _cart_step_hold
         _cart_step_hold.install(_cart_step_down, _cart_step_alive, lambda e: cart_step_core.hold_up(_cart_step))
     except Exception:                               # noqa: BLE001
-        _cart_step_hold = None
+        _cart_step_hold = None  # type: ignore[assignment]
         logger.exception("the Cartesian step's hold unavailable")
 
     def _on_cart_step_speed(e):
