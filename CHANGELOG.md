@@ -29,6 +29,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
   next to it). Its recordings now replay with `tools/mujoco_arm.py replay`, as those of `66_tracking.py` do.
 - Homing records how far each joint really moved when it backed off its endstop: in `RTI.log` and in
   `temp_data/homing_arms.json` (`backed_off`, motor ticks). Homing itself works as before.
+- For simulators: PAR6's J2 and J3 are no longer rigid. Between each motor and its link there is a spring with a damper,
+  measured on an arm: `robots/PAR6_actuators.json` has `transmission_stiffness_nm_per_rad` and
+  `transmission_damping_nm_s_per_rad` per joint (0 = a rigid joint; a file without them reads as before).
+  `tools/mujoco_arm.py` builds it into the MuJoCo arm, so `tools/sim_run.py --physics mujoco` runs with it. The
+  simulated arm now stays calm with the arm stretched out, as the real one does; with rigid joints its J2 shook there.
+  Nothing changes on the robot.
 
 ### Changed
 

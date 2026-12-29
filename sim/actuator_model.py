@@ -46,6 +46,16 @@ EACH JOINT IN ITS OWN MODE (2026-12-19): DriveLoops.each() — for the simulated
 (sim/mujoco_drives.py), where one joint homes while another holds. It also has what a drive does when it is off (the
 phases shorted or open).
 
+THE TRANSMISSION'S GIVE (2026-12-28): between a joint's motor and its link the gears and belts twist. The table's
+transmission_stiffness_nm_per_rad and transmission_damping_nm_s_per_rad are that spring and its damper, at the joint
+(0 = a rigid joint; a table without them: every joint rigid). The drive's encoder is on the MOTOR: with a give, the
+position a drive is given and the torque it returns are the motor's (in joint units, as always), and the PLANT has the
+rest — the motor's inertia (the armature) on one side of the spring, the link on the other. The loops do not change.
+tools/mujoco_arm.py builds it into the MuJoCo arm; OneJointSim(give=...) is the same for one joint. Without it a
+simulated J2 shakes with the arm stretched out, where the real one is calm: the link is then too heavy for the speed
+loop, and on the arm the spring keeps most of it off the motor. The values are small-motion ones (measured with moves
+of a few hundredths of a degree, under the arm's own weight).
+
 THE INTEGRAL'S STOP at the current limit (parameter 105, firmware 112): `anti_windup`, one switch per joint, in every call
 with a speed loop. Off here (the recordings of 2026-12-14 ran on drives without it); the simulated drives switch it on.
 
@@ -84,7 +94,9 @@ PER_JOINT = ("ticks_per_rad", "nm_per_ma", "torque_limit_nm", "speed_limit_rad_s
 # KIND_DEFAULT, one written before setpoint_run_on_ms (2026-12-19) as 0 — the setpoint stands still between commands.
 # The VOLTAGE keys (2026-12-19) come together or not at all; a table without them has no voltage limit.
 VOLTAGE_PER_JOINT = ("voltage_limit_v", "circuit_resistance_ohm", "reactance_ohm_s_per_rad", "back_emf_v_s_per_rad")
-OPTIONAL_PER_JOINT = ("speed_estimate_kind", "setpoint_run_on_ms") + VOLTAGE_PER_JOINT
+# The GIVE keys (2026-12-28) come together or not at all too; a table without them has rigid joints.
+GIVE_PER_JOINT = ("transmission_stiffness_nm_per_rad", "transmission_damping_nm_s_per_rad")
+OPTIONAL_PER_JOINT = ("speed_estimate_kind", "setpoint_run_on_ms") + VOLTAGE_PER_JOINT + GIVE_PER_JOINT
 RUN_ON_MAX_MS = 100              # the longest setpoint run-on the drive takes (its parameter 94)
 # DriveLoops.each()'s mode per joint: the drive's own numbers (Controller_mode; 0 = idle, which brakes), and -1 = idle
 # with the drive set to coast
@@ -137,11 +149,24 @@ def _voltage_values(cfg: dict, motors: Sequence[Sequence[float]], gear: np.ndarr
             "back_emf_v_s_per_rad": _positive(cfg, "motor_kt", n) * gear}
 
 
+def _give_values(transmissions: Sequence[Sequence[float]], n: int) -> dict:
+    """The GIVE_PER_JOINT values from `transmissions` (build_table)."""
+    data = np.asarray([list(t) for t in transmissions][:n], dtype=np.float64)
+    if data.shape != (n, 2) or not np.all(np.isfinite(data)) or np.any(data < 0.0) \
+            or np.any((data[:, 0] == 0.0) & (data[:, 1] > 0.0)):
+        raise ValueError(f"actuator table: transmissions needs {n} x (stiffness Nm/rad, damping Nm s/rad), none below "
+                         "zero, and no damping on a joint without stiffness (0 = rigid)")
+    return {"transmission_stiffness_nm_per_rad": data[:, 0], "transmission_damping_nm_s_per_rad": data[:, 1]}
+
+
 def build_table(cfg: dict, rotor_inertia: Sequence[float], loop_hz: float = LOOP_HZ,
-                motors: Sequence[Sequence[float]] | None = None) -> dict:
+                motors: Sequence[Sequence[float]] | None = None,
+                transmissions: Sequence[Sequence[float]] | None = None) -> dict:
     """The actuator table from load_full_robot_config's dict and the rotor inertias (kg.m^2 at the MOTOR, one per
     joint: the robot .py's Jm). motors: per joint the motor's (phase resistance ohm, phase inductance H, pole pairs);
-    None = a table without a voltage limit. Joint units throughout; see the module docstring for each formula."""
+    None = a table without a voltage limit. transmissions: per joint the give between motor and link (stiffness Nm/rad,
+    damping Nm s/rad at the joint; 0, 0 = rigid); None = a table of rigid joints. Joint units throughout; see the
+    module docstring for each formula."""
     n = int(cfg["joint_num"])
     gear = np.abs(np.asarray(list(cfg["gear_ratio"])[:n], dtype=np.float64))
     if gear.shape != (n,) or not np.all(np.isfinite(gear)) or not np.all(gear > 0.0):
@@ -172,6 +197,8 @@ def build_table(cfg: dict, rotor_inertia: Sequence[float], loop_hz: float = LOOP
     }
     if motors is not None:
         joints.update(_voltage_values(cfg, motors, gear))
+    if transmissions is not None:
+        joints.update(_give_values(transmissions, n))
     return {"format": FORMAT, "robot": str(cfg.get("robot_name", "")), "joint_count": n, "loop_hz": float(loop_hz),
             "joints": {k: [float(v) for v in joints[k]] for k in PER_JOINT + OPTIONAL_PER_JOINT if k in joints}}
 
@@ -200,7 +227,21 @@ def check_table(table: dict) -> dict:
             isinstance(v, list) and len(v) == n and all(math.isfinite(float(x)) and float(x) > 0.0 for x in v)
             for v in voltage):
         raise ValueError(f"actuator table: {', '.join(VOLTAGE_PER_JOINT)} go together, {n} numbers above zero each")
+    give = [table["joints"].get(key) for key in GIVE_PER_JOINT]
+    if any(v is not None for v in give) and not (
+            all(isinstance(v, list) and len(v) == n and all(math.isfinite(float(x)) and float(x) >= 0.0 for x in v)
+                for v in give)
+            and all(float(k) > 0.0 or float(c) == 0.0 for k, c in zip(*give))):
+        raise ValueError(f"actuator table: {', '.join(GIVE_PER_JOINT)} go together, {n} numbers each, none below zero, "
+                         "and no damping on a joint without stiffness (0 = rigid)")
     return table
+
+
+def give_of(table: dict) -> tuple:
+    """(stiffness Nm/rad, damping Nm s/rad) of each joint's give, arrays; zeros for a rigid joint and for a table
+    without the GIVE_PER_JOINT keys."""
+    j, n = table["joints"], int(table["joint_count"])
+    return tuple(np.asarray(j.get(key, [0.0] * n), dtype=np.float64) for key in GIVE_PER_JOINT)
 
 
 def _present(table: dict) -> tuple:
@@ -541,19 +582,38 @@ class OneJointSim:
     """ONE joint stepped the way a physics simulator steps it, for the nets and for checks without a simulator:
     inertia (link + armature, kg.m^2), an optional gravity torque gravity(q) (Nm on the joint), and friction as a
     budget — the torque that would stop the joint within the step, clipped to coulomb + load x |gravity| + viscous x
-    |speed| — so the joint sticks when the other torques are inside the budget."""
+    |speed| — so the joint sticks when the other torques are inside the budget.
+
+    give: None = a rigid joint. (rotor inertia kg.m^2 at the joint, stiffness Nm/rad, damping Nm s/rad) = a motor and a
+    link with a spring and a damper between them (the module docstring): `inertia` is then the LINK's alone, q and speed
+    are the MOTOR's (what the drive's encoder reads), link_q and link_speed the link's; the motor torque and the
+    friction act on the motor, gravity on the link (at link_q). The spring's own force is taken at the step's start and
+    its damper's at the step's end, as MuJoCo does: the step must be short against the motor on its spring
+    (sqrt(stiffness / rotor inertia) x dt well under 1; at the drive's 1 / 6250 s up to some 10 000 Nm/rad on PAR6)."""
 
     def __init__(self, inertia: float, coulomb: float = 0.0, viscous: float = 0.0, load: float = 0.0,
-                 gravity: Callable[[float], float] | None = None, q: float = 0.0, speed: float = 0.0):
+                 gravity: Callable[[float], float] | None = None, q: float = 0.0, speed: float = 0.0,
+                 give: Sequence[float] | None = None):
         if not inertia > 0.0:
             raise ValueError("OneJointSim: inertia must be above zero")
         self.inertia, self.coulomb, self.viscous, self.load = float(inertia), float(coulomb), float(viscous), float(load)
         self.gravity = gravity
         self.q, self.speed, self.t = float(q), float(speed), 0.0
         self.friction = 0.0                      # the friction torque of the last step, Nm
+        self.give = None if give is None else tuple(float(v) for v in give)
+        if self.give is not None and not (len(self.give) == 3 and self.give[0] > 0.0 and self.give[1] > 0.0
+                                          and self.give[2] >= 0.0):
+            raise ValueError("OneJointSim: give is (rotor inertia, stiffness, damping), the first two above zero")
+        self.link_q, self.link_speed = self.q, self.speed
+        if self.give is not None:                # at rest the link hangs in the spring: gravity / stiffness below the motor
+            for _ in range(20):
+                self.link_q = self.q + (float(gravity(self.link_q)) if gravity is not None else 0.0) / self.give[1]
 
     def step(self, motor_torque: float, dt: float) -> None:
         """One step of dt seconds under this motor torque (Nm at the joint)."""
+        if self.give is not None:
+            self._step_give(float(motor_torque), dt)
+            return
         g = float(self.gravity(self.q)) if self.gravity is not None else 0.0
         net = float(motor_torque) + g
         budget = self.coulomb + self.load * abs(g) + self.viscous * abs(self.speed)
@@ -565,4 +625,28 @@ class OneJointSim:
             self.friction = -math.copysign(budget, stop)
             self.speed += (net + self.friction) / self.inertia * dt
         self.q += self.speed * dt
+        self.link_q, self.link_speed = self.q, self.speed
+        self.t += dt
+
+    def _step_give(self, motor_torque: float, dt: float) -> None:
+        """step() for a joint with a give: the motor (q, speed) and the link (link_q, link_speed)."""
+        rotor, stiffness, damping = self.give
+        g = float(self.gravity(self.link_q)) if self.gravity is not None else 0.0
+        spring = stiffness * (self.q - self.link_q)          # on the link; the motor feels the opposite
+        on_motor = rotor / dt * self.speed + motor_torque - spring
+        on_link = self.inertia / dt * self.link_speed + g + spring
+        budget = self.coulomb + self.load * abs(g) + self.viscous * abs(self.speed)
+        link_alone = on_link / (self.inertia / dt + damping)   # the link's new speed if the motor stands
+        stop = on_motor + damping * link_alone               # what friction has to take for the motor to stand
+        if abs(stop) <= budget:
+            self.friction = -stop
+            self.speed, self.link_speed = 0.0, link_alone
+        else:
+            self.friction = -math.copysign(budget, stop)
+            a, b = rotor / dt + damping, self.inertia / dt + damping
+            det = a * b - damping * damping
+            on_motor += self.friction
+            self.speed, self.link_speed = (b * on_motor + damping * on_link) / det, (damping * on_motor + a * on_link) / det
+        self.q += self.speed * dt
+        self.link_q += self.link_speed * dt
         self.t += dt

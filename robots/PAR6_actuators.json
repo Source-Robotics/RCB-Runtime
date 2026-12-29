@@ -154,6 +154,22 @@
       1.7934,
       1.7214
     ],
+    "transmission_damping_nm_s_per_rad": [
+      0.0,
+      1.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "transmission_stiffness_nm_per_rad": [
+      0.0,
+      320.0,
+      120.0,
+      0.0,
+      0.0,
+      0.0
+    ],
     "voltage_limit_v": [
       20.0,
       22.0,

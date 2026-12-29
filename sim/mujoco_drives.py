@@ -14,6 +14,9 @@ the two the drives' own loops (sim/actuator_model.DriveLoops.each), one loop of 
     same spot of the motor's turn as the ideal joints' (sim/drives.py), so the runtime, which recognises an arm by those
     spots (robotics/homing_arms.py), sees ONE simulated arm whatever moves the joints and wherever the arm starts.
   - Time is the simulated drives' own (sim/drives.SimClock).
+  - A joint with a GIVE in the actuator file (2026-12-28; PAR6's J2 and J3) is a motor and a link with a spring between
+    them: its drive reads and turns the motor, as on the arm, and the link hangs a little below it. Its endstop stops the
+    MOTOR; the link swings on against its spring.
 
 The physics is behind sim/replay.py's PLANT interface, in the ROBOT's joint values, so the net runs without MuJoCo.
 

@@ -16,6 +16,10 @@ Use the package's current release — an old copy has other link masses and cent
 
 What load_arm() does to the model — in memory, the description package's files are not touched:
   - each arm joint gets the actuator file's armature, damping (viscous friction) and frictionloss (Coulomb friction)
+  - a joint with a GIVE in the actuator file (the spring between motor and link, 2026-12-28) gets a second hinge on the
+    same axis, with the give's stiffness and damping: the joint the package names is then the MOTOR (the armature, the
+    friction, the actuator, what the drive's encoder reads), the link turns by the sum of the two. load_arm(give=False)
+    leaves every joint rigid
   - that friction is held STIFF, so a joint sticks (2026-12-19, FRICTION_IMPEDANCE below)
   - a model's own gravity compensation is switched off: the drives' feedforward carries the arm
   - each arm joint's actuator becomes a plain torque motor, limited to the joint's torque limit
@@ -24,7 +28,8 @@ step() is then one loop of the drives (sim.actuator_model.DriveLoops: position P
 drive's own speed estimate and the encoder's ticks) and one physics step, with the friction budget (coulomb +
 load x |gravity torque|) written into the model for that step.
 
-Joint values here are the MODEL's (the description package's zero), not the robot's own.
+Joint values here are the MODEL's (the description package's zero), not the robot's own. A joint's value is its
+MOTOR's: a link with a give hangs a little below it (gravity / stiffness).
 """
 from __future__ import annotations
 
@@ -52,11 +57,18 @@ MOVE_RAD, MOVE_S, SETTLE_S = 0.2, 0.4, 0.3
 # The stiffest MuJoCo takes: a time constant of 2 physics steps, an impedance of 0.9999.
 FRICTION_TIME_STEPS, FRICTION_IMPEDANCE = 2.0, 0.9999
 PUSH_S = 0.2
+GIVE_SUFFIX = "_give"            # the second hinge of a joint with a give: <the joint's name>_give
+# check's stretched-out pose, MODEL values in degrees: the robot's own [0, -60, 225, 0, -40, 180]. The links are at their
+# heaviest for J2's motor here: with rigid joints its speed loop does not hold (the real arm is calm)
+STRETCHED_POSE_DEG = {"PAR6": [0.0, 30.0, 45.0, 0.0, -40.0, 0.0]}
+NUDGE_RAD, NUDGE_S = math.radians(0.2), 2.0
 
 
-def load_arm(scene: str, actuator_file: str, contacts: bool = False) -> dict:
+def load_arm(scene: str, actuator_file: str, contacts: bool = False, give: bool = True) -> dict:
     """The scene compiled, with the actuator file's values written into it. Returns the handles step() needs:
-    model, data, table, dof / qadr / act (each arm joint's velocity index, position index and actuator), loops."""
+    model, data, table, dof / qadr / act (each arm joint's velocity index, position index and actuator), loops, and
+    give: the joints with a give (0-based, `joint`), their second hinge's indices (`dof`, `qadr`) and `stiffness`.
+    give=False: every joint rigid, whatever the actuator file says."""
     import mujoco
 
     table = am.load_table(actuator_file)
@@ -64,8 +76,16 @@ def load_arm(scene: str, actuator_file: str, contacts: bool = False) -> dict:
     if not names:
         raise ValueError(f"{actuator_file} names no model joints: this robot has no entry in "
                          "tools/make_actuator_file.py's MODEL_JOINT_NAMES")
-    model = mujoco.MjModel.from_xml_path(str(scene))
     n = int(table["joint_count"])
+    stiffness, damping = am.give_of(table)
+    soft = [i for i in range(n) if give and stiffness[i] > 0.0]
+    spec = mujoco.MjSpec.from_file(str(scene))
+    for i in soft:                                                # the second hinge: the link against its motor
+        motor = spec.joint(names[i])
+        if motor is None:
+            raise ValueError(f"{scene} has no joint '{names[i]}'")
+        motor.parent.add_joint(name=names[i] + GIVE_SUFFIX, type=motor.type, pos=motor.pos, axis=motor.axis)
+    model = spec.compile()
     dof, qadr, act = np.zeros(n, dtype=int), np.zeros(n, dtype=int), np.zeros(n, dtype=int)
     for i, name in enumerate(names):
         jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
@@ -81,6 +101,14 @@ def load_arm(scene: str, actuator_file: str, contacts: bool = False) -> dict:
     model.dof_armature[dof] = values["armature"]
     model.dof_damping[dof] = values["damping"]
     model.dof_frictionloss[dof] = values["frictionloss"]
+    give_dof, give_qadr = np.zeros(len(soft), dtype=int), np.zeros(len(soft), dtype=int)
+    for k, i in enumerate(soft):                                  # nothing but the spring and its damper on it
+        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, names[i] + GIVE_SUFFIX)
+        give_dof[k], give_qadr[k] = model.jnt_dofadr[jid], model.jnt_qposadr[jid]
+        model.jnt_stiffness[jid], model.qpos_spring[give_qadr[k]] = stiffness[i], 0.0
+        model.dof_damping[give_dof[k]] = damping[i]
+        model.dof_armature[give_dof[k]] = model.dof_frictionloss[give_dof[k]] = 0.0
+        model.jnt_limited[jid] = model.jnt_actfrclimited[jid] = 0
     for i, a in enumerate(act):                                   # a plain torque motor: force = ctrl, limited
         model.actuator_gaintype[a] = int(mujoco.mjtGain.mjGAIN_FIXED)
         model.actuator_biastype[a] = int(mujoco.mjtBias.mjBIAS_NONE)
@@ -106,16 +134,30 @@ def load_arm(scene: str, actuator_file: str, contacts: bool = False) -> dict:
     mujoco.mj_setConst(model, data)                               # the armature changed the inertias
     mujoco.mj_forward(model, data)
     return {"model": model, "data": data, "table": table, "dof": dof, "qadr": qadr, "act": act,
-            "loops": am.DriveLoops(table)}
+            "loops": am.DriveLoops(table),
+            "give": {"joint": np.asarray(soft, dtype=int), "dof": give_dof, "qadr": give_qadr,
+                     "stiffness": stiffness[soft]}}
+
+
+def settle_give(arm: dict) -> None:
+    """Each link with a give where it hangs at rest with its motor where it is: the spring carrying what gravity (and
+    the present motion's velocity terms) puts on the joint. Ends with a forward pass."""
+    import mujoco
+
+    model, data, soft = arm["model"], arm["data"], arm["give"]
+    data.qpos[soft["qadr"]] = 0.0
+    data.qvel[soft["dof"]] = 0.0
+    for _ in range(6 if len(soft["dof"]) else 0):                 # the weight changes a little with the sag: repeat
+        mujoco.mj_forward(model, data)
+        data.qpos[soft["qadr"]] = -data.qfrc_bias[soft["dof"]] / soft["stiffness"]
+    mujoco.mj_forward(model, data)
 
 
 def set_pose(arm: dict, q) -> None:
     """Put the arm joints at q (rad, model values) at rest and start the drives from there."""
-    import mujoco
-
     arm["data"].qpos[arm["qadr"]] = q
     arm["data"].qvel[arm["dof"]] = 0.0
-    mujoco.mj_forward(arm["model"], arm["data"])
+    settle_give(arm)
     arm["loops"].reset(np.asarray(q, dtype=float))
 
 
@@ -172,9 +214,63 @@ def _pushed(arm: dict, pose, joint: int, share: float) -> float:
     return abs(float(data.qpos[arm["qadr"][joint]] - pose[joint]))
 
 
+def _nudged(arm: dict, pose, joint: int, viewer=None) -> np.ndarray:
+    """From rest at `pose`, joint's (0-based) target stepped by NUDGE_RAD and held for NUDGE_S: target - position per
+    step, rad [steps, joints]."""
+    set_pose(arm, pose)
+    target = np.array(pose, dtype=float)
+    target[joint] += NUDGE_RAD
+    return _run(arm, NUDGE_S, lambda t: (target, 0.0), viewer)[0]
+
+
+def _check_give(arm: dict, scene: str, actuator_file: str, report, deg, viewer=None) -> None:
+    """check()'s lines for the joints with a give: the model's values, the links' hang, and what the give is for — the
+    arm stretched out stays calm with it and does not without."""
+    model, data, table, soft = arm["model"], arm["data"], arm["table"], arm["give"]
+    n = int(table["joint_count"])
+    stiffness, damping = am.give_of(table)
+    expected = np.flatnonzero(stiffness > 0.0)                    # the joints the FILE gives a give
+    if not len(expected):
+        return
+    names = ", ".join(f"J{i + 1}" for i in expected)
+    hinge = model.dof_jntid[soft["dof"]]
+    built = np.array_equal(soft["joint"], expected)
+    report(f"the give: {names} have a second hinge with the file's stiffness and damping, and nothing else on it",
+           built and np.allclose(model.jnt_stiffness[hinge], stiffness[expected])
+           and np.allclose(model.dof_damping[soft["dof"]], damping[expected])
+           and not np.any(model.dof_armature[soft["dof"]]) and not np.any(model.dof_frictionloss[soft["dof"]])
+           and not np.any(model.jnt_limited[hinge]),
+           f"the arm has one on: {', '.join(f'J{i + 1}' for i in soft['joint']) or 'no joint'}")
+    stretched = STRETCHED_POSE_DEG.get(table["robot"])
+    if not built or stretched is None:
+        return
+    pose = np.radians(np.asarray(stretched[:n], dtype=float))
+    set_pose(arm, pose)
+    hang, weight = data.qpos[soft["qadr"]].copy(), data.qfrc_bias[arm["dof"]][soft["joint"]].copy()
+    err, _ = _run(arm, 0.5, lambda t: (pose, 0.0), viewer)
+    report("stretched out, each of their links hangs its weight / stiffness below its motor, and the arm rests there "
+           "(no motor moves 0.01 deg in 0.5 s)",
+           np.allclose(hang, -weight / soft["stiffness"], rtol=1e-6, atol=1e-9) and bool(np.all(np.abs(hang) > 1e-4))
+           and float(np.max(np.abs(err))) < math.radians(0.01),
+           f"hang deg: {deg(hang)}; weight Nm: {' '.join(f'{v:.2f}' for v in weight)}")
+    joint = int(soft["joint"][0])
+    tail = int(round(1.0 / model.opt.timestep))
+    err = _nudged(arm, pose, joint, viewer)
+    swing = np.ptp(err[-tail:], axis=0)
+    report(f"... J{joint + 1}'s target stepped {math.degrees(NUDGE_RAD):.1f} deg: {NUDGE_S:g} s later every motor is still "
+           "(swing under 0.01 deg) and on target (within 0.02 deg)",
+           bool(np.all(swing < math.radians(0.01))) and bool(np.all(np.abs(err[-1]) < math.radians(0.02))),
+           f"swing deg: {deg(swing)}; end deg: {deg(err[-1])}")
+    err = _nudged(load_arm(scene, actuator_file, give=False), pose, joint)
+    swing = float(np.ptp(err[-tail:, joint]))
+    report(f"... the same arm with RIGID joints does not hold it (J{joint + 1} swings more than 0.5 deg): the give is "
+           "what keeps the simulated arm calm here, as the real one is", swing > math.radians(0.5),
+           f"{math.degrees(swing):.3f} deg")
+
+
 def check(scene: str, actuator_file: str, view: bool = False) -> int:
     """The self-check: values read back, holding a pose with and without the gravity feedforward, the friction holding
-    a pushed joint, one move per joint. Prints PASS / FAIL lines; returns the number of failures."""
+    a pushed joint, one move per joint, the give. Prints PASS / FAIL lines; returns the number of failures."""
     import mujoco
 
     arm = load_arm(scene, actuator_file)
@@ -242,6 +338,7 @@ def check(scene: str, actuator_file: str, view: bool = False) -> int:
                    f"peak {math.degrees(peak):.3f} deg, end {math.degrees(end):.4f} deg, torque "
                    f"{float(np.max(np.abs(tau[:, j]))):.3f} of {limit[j]:.3f} Nm, the other joints moved "
                    f"{math.degrees(others):.3f} deg")
+        _check_give(arm, scene, actuator_file, report, deg, viewer)
     finally:
         if viewer is not None:
             viewer.close()
@@ -252,7 +349,8 @@ def check(scene: str, actuator_file: str, view: bool = False) -> int:
 class MujocoPlant:
     """The loaded arm as a PLANT for sim.replay: joint values in and out are the ROBOT's (model value = robot value
     + ROBOT_TO_MODEL_DEG). friction_scale (a number or one per joint) multiplies the file's friction — for a
-    stand-in 'arm' whose friction is not the model's."""
+    stand-in 'arm' whose friction is not the model's. A joint with a give: its position and speed are its MOTOR's, as the
+    drive's encoder reads them, and the torque goes to the motor."""
 
     def __init__(self, arm: dict, friction_scale=1.0):
         import mujoco
@@ -271,7 +369,7 @@ class MujocoPlant:
         self._mujoco.mj_resetData(model, data)
         data.qpos[self.arm["qadr"]] = np.asarray(q, dtype=float) + self.offset
         data.qvel[self.arm["dof"]] = np.asarray(v, dtype=float)
-        self._mujoco.mj_forward(model, data)
+        settle_give(self.arm)                                 # the links move with their motors, hanging in their springs
 
     def position(self) -> np.ndarray:
         return self.arm["data"].qpos[self.arm["qadr"]] - self.offset

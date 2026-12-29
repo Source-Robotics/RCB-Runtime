@@ -43,7 +43,9 @@ the torque scale; cruising = viscous friction or the speed limits; after_stop = 
 A PLANT is any object with: set_state(q, v), position() -> q, speed() -> v, bias() -> the torque that holds it at
 its state, step(torque, dt) — arrays of the joint count in the ROBOT's joint values (rad, rad/s, Nm). It applies its
 own friction. IndependentJoints is one (rigid joints that do not act on each other); tools/mujoco_arm.py has the
-MuJoCo one.
+MuJoCo one. A joint with a give between motor and link (sim/actuator_model.py, 2026-12-28): its position and speed are
+its MOTOR's, as the drive's encoder reads them, and the torque goes to the motor. The MuJoCo plant has the give of the
+actuator table; IndependentJoints' joints are rigid whatever the table says.
 """
 from __future__ import annotations
 
