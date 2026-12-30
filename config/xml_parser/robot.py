@@ -96,21 +96,44 @@ def _exec_tool_limits(root: ET.Element, max_tcp_velocity: float) -> dict:
     <max_tcp_velocity> also caps the linear moves), a speed above the ceiling is clamped with a warning, and a value
     that is no number or below 0 counts as missing, with a warning. The turning speed has no ceiling key.
     """
-    block = root.find("exec_tool_limits")
+    return _tool_limits(root, "exec_tool_limits", max_tcp_velocity)
+
+
+def _jog_tool_limits(root: ET.Element, max_tcp_velocity: float) -> dict:
+    """Read <jog_tool_limits>: the TOOL's top speed in a Cartesian jog (robotics/jog.py set_jog_cartesian).
+
+    The per-mode tier of the tool's limits for JOG, as <exec_tool_limits> is for EXEC's linear moves, with the same
+    two values and the same rules (_tool_limits). They are what 100 % of the jog speed means:
+
+        speed          m/s    the tool along a straight line   (<speed>)
+        turning_speed  rad/s  the tool turning about its point (<turning_speed>)
+
+    0 (a missing block or value, with no ceiling set) = no Cartesian jog of that kind: the jog handler refuses it by
+    name. A robot XML written before the block existed has no Cartesian jog until it says a speed.
+    """
+    return _tool_limits(root, "jog_tool_limits", max_tcp_velocity)
+
+
+def _tool_limits(root: ET.Element, name: str, max_tcp_velocity: float) -> dict:
+    """One per-mode block of the tool's limits, <`name`>: {"speed": m/s, "turning_speed": rad/s}, 0 = not set.
+
+    The rules of the per-mode tier (_fill_mode_limit_defaults): a missing block or value takes the ceiling
+    <safety><max_tcp_velocity> when one is set, a speed above the ceiling is clamped with a warning, and a value that
+    is no number or below 0 counts as missing, with a warning. The turning speed has no ceiling key."""
+    block = root.find(name)
     out = {}
     for tag in ("speed", "turning_speed"):
         value = get_child_float(block, tag, 0.0)
         if not (math.isfinite(value) and value >= 0.0):
-            logger.warning("robot XML <exec_tool_limits><%s> is %r, no number at or above 0 — read as not set.",
-                           tag, value)
+            logger.warning("robot XML <%s><%s> is %r, no number at or above 0 — read as not set.", name, tag, value)
             value = 0.0
         out[tag] = value
     ceiling = float(max_tcp_velocity) if math.isfinite(max_tcp_velocity) and max_tcp_velocity > 0.0 else 0.0
     if ceiling > 0.0:
         if out["speed"] > ceiling:
-            logger.warning("robot XML <exec_tool_limits><speed> is %.4g m/s, above the ceiling "
+            logger.warning("robot XML <%s><speed> is %.4g m/s, above the ceiling "
                            "<safety><max_tcp_velocity>=%.4g — clamped. A per-mode block can lower a limit, never "
-                           "raise it.", out["speed"], ceiling)
+                           "raise it.", name, out["speed"], ceiling)
         if out["speed"] <= 0.0 or out["speed"] > ceiling:
             out["speed"] = ceiling
     return out
@@ -999,4 +1022,5 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
     _fill_mode_limit_defaults(cfg)
     _fill_stop_limit_defaults(cfg)          # after both: its fallbacks are EXEC's resolved values
     cfg['exec_tool_limits'] = _exec_tool_limits(root, cfg['safety']['max_tcp_velocity'])
+    cfg['jog_tool_limits'] = _jog_tool_limits(root, cfg['safety']['max_tcp_velocity'])
     return cfg

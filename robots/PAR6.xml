@@ -729,6 +729,22 @@
         <turning_speed>2.618</turning_speed>
     </exec_tool_limits>
 
+    <!-- The TOOL's top speed in a Cartesian jog (2026-12-30; the user, 2026-12-27): what 100 % of the jog speed
+         means when the tool is jogged along a straight line or turned about its centre point (jog_cartesian).
+         The per-mode tier for JOG under the ceiling <safety><max_tcp_velocity>, as <exec_tool_limits> is for
+         EXEC's linear moves: <speed> in m/s (the tool along a line), <turning_speed> in rad/s (the tool turning
+         about its point). Shipped: 0.25 m/s (250 mm/s) and 2.618 rad/s (150 deg/s), EXEC's numbers.
+         A CEILING, not a promise: where a joint would pass its own speed limit the jog is slower, and it slows
+         down BEFORE such a stretch (the collision worker walks the line ahead). 0 or missing = no Cartesian jog
+         of that kind: it is refused by name. A missing speed takes the ceiling when one is set; a speed above
+         the ceiling is clamped with a warning. The jog's speed in percent is a share of these. Joint jogs
+         (jog) are not limited by them. Read by RTI at its start (config/xml_parser/robot.py _jog_tool_limits ->
+         robotics/jog.py). -->
+    <jog_tool_limits>
+        <speed>0.25</speed>
+        <turning_speed>2.618</turning_speed>
+    </jog_tool_limits>
+
     <!-- Self-collision geometry (2026-10-06; refitted 2026-10-07 from Source Robotics' PAR6 description package 2.0 —
          ~/Desktop/PAR6 Description): the arm's convex pieces, fitted from the CAD meshes by
          tools/self_collision_capsules.py (export), in robots/PAR6_collision.json. Frames: 0 = base, 1-5 = the links

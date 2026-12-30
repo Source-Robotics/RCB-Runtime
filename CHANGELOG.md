@@ -42,6 +42,16 @@ What changed in each version of the RCB runtime. The newest version is at the to
   limit hold it lower. In a chain of blended moves each move keeps its own, and a corner takes the lower of the two
   it joins. On a joint move it has no effect, which the reply's note says. A robot older than this release refuses
   the setting as unknown (`BAD_OPTIONS`).
+- A continuous Cartesian jog, as a command: `robot.jog_cartesian(axis, direction, speed, frame="base")` moves the
+  tool's centre point along X, Y or Z in a straight line, or turns the tool about one of them in place, in the base
+  frame or the tool's own frame, until `jog_stop()`. JOG mode, a homed arm and self-collision checking are needed.
+  The robot checks the line ahead of the tool: it comes to rest by itself, with planned braking, at a joint limit,
+  at the self-collision jog margin and where the arm could move the tool only at a crawl (near a singularity), and
+  it slows down before a stretch where a joint would pass its speed limit. `speed` is a percent of the tool's top
+  jog speed, the robot XML's new `<jog_tool_limits>`: `<speed>` (m/s) and `<turning_speed>` (rad/s), 250 mm/s and
+  150 deg/s on PAR6, under the ceiling `<safety><max_tcp_velocity>`. A robot XML without the block has no Cartesian
+  jog: the command is refused by name. It is stopped and kept alive as a joint jog is (`jog_stop()`, `jog_alive()`,
+  the end of the connection).
 
 ### Changed
 

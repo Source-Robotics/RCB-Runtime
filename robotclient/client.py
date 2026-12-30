@@ -4186,6 +4186,103 @@ class RobotClient:
         """
         return self._immediate("jog", [_whole(joint, "joint"), _whole(direction, "direction"), float(speed)])
 
+    def jog_cartesian(self, axis: str, direction: int, speed: float, frame: str = "base") -> Any:
+        """Start jogging the tool along a straight line or turning it in place.
+
+        It moves until `jog_stop()` or the end of its checked path. The tool's
+        centre point moves along one axis (`"x"`, `"y"`, `"z"`) in a
+        straight line and keeps its orientation, or the tool turns about one axis
+        through its centre point (`"rx"`, `"ry"`, `"rz"`), which stays where it
+        is. It speeds up to `speed` % of the jog's top tool speed and keeps moving
+        until `jog_stop()`, at the jog's acceleration and jerk (`set_jog_accel()`,
+        `set_jog_profile()`, `set_jog_jerk_factor()`).
+
+        The robot checks the path ahead of the tool. It comes to rest by itself,
+        with planned braking, where a joint would reach its limit, where two parts
+        of the arm would come within the jog margin, and where the arm could move
+        the tool only at a crawl (near a singularity). Where a joint would have to
+        turn faster than its speed limit to keep the tool at the speed you asked
+        for, the tool slows down before that stretch and speeds up again after it.
+        Asking for the same direction again at the end of the path moves nothing;
+        to pass a wrist singularity, jog the joints with `jog()`.
+
+        Calling `jog_cartesian()` again for the same axis, direction and frame
+        changes the speed smoothly. For another axis, direction or frame, or a
+        joint jog, the tool first brakes to rest, then the new jog starts: one
+        direction at a time. The call returns once the robot has accepted the
+        jog; it does not wait for the motion. The arm must be homed, in JOG mode,
+        with self-collision checking on.
+
+        Args:
+            axis: `"x"`, `"y"` or `"z"` to move the tool's centre point along
+                that axis, `"rx"`, `"ry"` or `"rz"` to turn the tool about it.
+                Upper or lower case.
+            direction: `1` for the axis's positive direction, `-1` for its negative
+                one; a larger whole number counts by its sign. `0` stops the jog as
+                `jog_stop()` does.
+            speed: The speed in percent of the jog's top tool speed, from 0 to 100:
+                `10` is 10 %. The top speed is the robot's setting: 250 mm/s along
+                a line and 150 deg/s turning on PAR6. 0 moves nothing.
+            frame: Whose axes `axis` names: `"base"` for the robot's base frame,
+                `"tool"` for the tool's own axes as they are where the jog
+                begins.
+
+        Returns:
+            `None`: the robot sends no value back.
+
+        Raises:
+            CommandRejected: The robot refused it, for example outside JOG mode, with
+                an arm that is not homed, or another client holds control. Or RTI
+                refused it or did not answer within 1 s (`Errors:`).
+            RobotTimeout: The robot did not answer within 5 s.
+            RobotConnectionError: The client is not connected.
+            ValueError: `direction` or `speed` cannot be read as a number, or
+                `direction` is not a whole number. Nothing is sent.
+            TypeError: `direction` or `speed` is `None` or another type that is no
+                number. Nothing is sent.
+
+        Errors:
+            BAD_ARGS: The axis or the frame is not one of the names above, the
+                direction is not a whole number, the speed is not a number from 0 to
+                100, or the command did not carry exactly these four values.
+            RTI_NOT_RUNNING: RTI did not answer within 1 s: it is not running or not
+                responding. The command may still have taken effect.
+            RTI_REFUSED: RTI refused it: the robot left JOG mode before it arrived,
+                the arm is not homed, self-collision checking is off (the robot
+                needs it to check the path), this robot has no Cartesian jog set up,
+                or its top tool speed is 0. The message says why.
+
+        Warning:
+            A jog has no time limit. The tool keeps moving until `jog_stop()`, the
+            end of its checked path, a mode change, an error or the end of your
+            program's connection, which stops it as `jog_stop()` does. A program
+            that hangs while connected keeps it moving to the end of its path. It
+            does not brake for safety zones: entering a stop zone stops the robot
+            with an error. Keep a hand near the E-stop.
+
+        Note:
+            The braking is planned, so a stop takes time: with the start settings
+            about 0.4 s from 20 % speed and 0.9 s from full speed, while the tool
+            moves on at about half its speed.
+
+        See also:
+            `jog_stop()`, `jog_alive()`, `jog()`, `enter_jog_mode()`
+
+        Examples:
+            >>> import time
+            >>> robot.enter_jog_mode(wait=True)
+            >>> robot.jog_cartesian("z", 1, 10)
+            >>> time.sleep(0.5)
+            >>> robot.jog_stop()
+
+            In the tool's own axes:
+
+            >>> robot.jog_cartesian("rz", -1, 10, frame="tool")
+            >>> time.sleep(0.5)
+            >>> robot.jog_stop()
+        """
+        return self._immediate("jog_cartesian", [str(axis), _whole(direction, "direction"), float(speed), str(frame)])
+
     def jog_stop(self) -> Any:
         """Stop jogging: the joint brakes to rest along its path.
 

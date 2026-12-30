@@ -87,6 +87,7 @@ from motion.exec_commands import (
     profile_option_problem, option_notes,
 )
 from motion.ik_config import DEFAULT_FK_JACOBIAN_BACKEND
+from robotics.cart_jog_path import AXES as JOG_AXES, FRAMES as JOG_FRAMES    # jog_cartesian's axis and frame names
 from utility.activity_log import get_exec_activity_logger, log_activity, note_origin, origin_of
 from utility.error_catalog import entry as catalog_entry
 from utility.health import assess as assess_health
@@ -989,6 +990,7 @@ RTI_ANSWER_CODES = {
     "home": ("MODE_REJECTED",),
     "identify_arm": ("RTI_REFUSED",),
     "jog": ("RTI_REFUSED",),                    # a malformed jog or one outside JOG (review C20 / F10, 2026-11-22)
+    "jog_cartesian": ("RTI_REFUSED",),          # outside JOG, not homed, or what the jog handler refuses (2026-12-30)
     "joint_test": ("JOINT_TEST_REFUSED",),
     "pause": ("RTI_REFUSED",),                  # an unknown stop kind (2026-12-11; the executor checks it first)
     "play_sound": ("RTI_REFUSED",),
@@ -3539,6 +3541,33 @@ def _handle_jog(args, cid, conn):
     return _forward_fmt("jog_set", "jog", 3, (_arg_jog_joint, _arg_whole, _arg_jog_percent))(args, cid, conn)
 
 
+def _arg_jog_axis(v):
+    """jog_cartesian's axis: a name the line tracker knows (robotics/cart_jog_path.AXES), in any case."""
+    name = str(v).strip().lower()
+    if name not in JOG_AXES:
+        raise ValueError("one of " + ", ".join(JOG_AXES))
+    return name
+
+
+def _arg_jog_frame(v):
+    """jog_cartesian's frame: "base" or "tool" (robotics/cart_jog_path.FRAMES), in any case."""
+    name = str(v).strip().lower()
+    if name not in JOG_FRAMES:
+        raise ValueError("one of " + ", ".join(JOG_FRAMES))
+    return name
+
+
+def _handle_jog_cartesian(args, cid, conn):
+    """jog_cartesian [axis, direction, speed %, frame] -> RTI jog_cartesian (each value checked: _arg_jog_axis,
+    _arg_whole, _arg_jog_percent, _arg_jog_frame). This connection's jog from now on, as a joint jog: its dead-man
+    (jog_alive) and its disconnect stop it."""
+    global _jog_conn
+    _jog_conn = conn
+    _note_jog(conn, True)
+    return _forward_fmt("jog_cartesian", "jog_cartesian", 4,
+                        (_arg_jog_axis, _arg_whole, _arg_jog_percent, _arg_jog_frame))(args, cid, conn)
+
+
 _JOG_PROFILES = ("trapezoidal", "scurve")       # robotics/jog.py _PROFILE_TO_IDX (pinned by test_exec_command_args)
 _JOG_CONTROL_MODES = ("pid", "pd")              # robotics/jog.py _CONTROL_TO_IDX
 # The jog's names in any case, with the usual spellings (2026-10-24: "SCurve" or "trapezoid" were BAD_ARGS, unlike
@@ -4061,6 +4090,7 @@ IMMEDIATE_HANDLERS = {
     "enter_flashing_mode": _handle_enter_flashing_mode,
     "exit_flashing_mode":  _forward_to_rti("set_mode:IDLE", "exit_flashing_mode"),
     "jog":          _handle_jog,
+    "jog_cartesian":    _handle_jog_cartesian,
     "jog_stop":         _handle_jog_stop,
     "jog_alive":        _handle_jog_alive,
     "set_jog_accel":        _forward_fmt("jog_accel", "set_jog_accel", 1, (_arg_positive,)),
