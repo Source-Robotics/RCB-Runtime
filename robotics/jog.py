@@ -29,6 +29,17 @@ So a jog comes to rest AT the limit at any speed and acceleration — the user's
 to be consistent and respected"). Before this, limit stops were TRIGGERED (stop now, then the fixed ramp) and the
 rest point depended on the speed: soft limits early by up to half the stopping distance, self-collision 5-22 mm.
 A new direction waits until the previous motion has braked to rest, then starts a new session from where it stopped.
+
+A CARTESIAN JOG (2026-12-27; TODO/continuous_cartesian_jog_plan.md C3). set_jog_cartesian() moves the TOOL along a
+straight line, or turns it about its centre point, in the base's axes or the tool's own. The session is the same
+idea with a line in place of the ray: s is the distance (m) or the angle (rad) along the line, Ruckig plans it, and
+ONE tracking step a tick (robotics/cart_jog_path.LineTracker) turns it into joint angles. The joints follow a curve
+there, so nothing "ahead" is a formula: the collision worker walks the line (robotics/cart_jog_scout.py) and
+publishes how far it is free (up to a soft joint limit, the jog margin, or a place near a singularity where the tool
+could only crawl) and a table of speed limits along it. Each tick the jog's speed limit is that table read AHEAD of
+the tool, its acceleration is what the joints leave for braking where the tool is, and its ramp may not go below
+zero speed (cart_jog_scout's docstring, "How the jog reads it": the three were found by simulation). So it comes to
+rest AT the end of the free length, as a joint jog does at its limit, and the tool never moves back.
 """
 
 import logging
@@ -37,6 +48,8 @@ import math
 import numpy as np
 from ruckig import ControlInterface, InputParameter, OutputParameter, Result, Ruckig
 
+from robotics.cart_jog_path import AXES, FRAMES, axis_twist, path_speed
+from robotics.cart_jog_scout import ACC_SPLIT, BRAKE_SHARE, WHY_COLLISION, WHY_WORDS, lead_distance, table_floor
 from utility.activity_log import get_rti_activity_logger, log_activity
 from utility.tick_types import ControlOutput, TickResult
 
@@ -81,7 +94,8 @@ class JogHandler:
                  control_mode: str = "pid",
                  speed_pct: float = 0.20,
                  shared_data=None,
-                 self_collision: bool = False):
+                 self_collision: bool = False,
+                 line_tracker=None, tool_speed: float = 0.0, tool_turn_speed: float = 0.0):
         """
         Args:
             joint_num:     Number of arm joints.
@@ -100,6 +114,11 @@ class JogHandler:
                            and publishes the jog session for the collision worker.
             self_collision: True when <self_collision><enabled> is on: the worker's free length along the ray
                            limits the jog (and no answer yet = wait). False: soft limits only.
+            line_tracker:  A robotics.cart_jog_path.LineTracker on RTI's own robot model, for the Cartesian jog
+                           (set_jog_cartesian). None: this robot has no Cartesian jog.
+            tool_speed:    The Cartesian jog's top tool speed along a line, m/s (the robot XML's <jog_tool_limits>).
+                           0: no jog along a line.
+            tool_turn_speed: Its top turning speed about the tool's centre point, rad/s. 0: no turning jog.
 
         Defaults match the <jog_defaults> example in config/system.xml. RTI.py
         seeds the real defaults from system.xml at startup.
@@ -179,6 +198,23 @@ class JogHandler:
         self._rk_in.target_velocity = self._rk_zero
         self._rk_in.target_acceleration = self._rk_zero
 
+        # The Cartesian session (set_jog_cartesian; the module's docstring): the tracker of the line, the jog's top
+        # tool speeds, the most each joint may move in one tick; the requested line and the session's.
+        self._tracker   = line_tracker
+        self._tool_top  = (float(tool_speed), float(tool_turn_speed))    # m/s along a line, rad/s in a turn
+        self._max_step  = self._max_vel_rad * delta_t                    # rad per tick, per joint
+        self._want_line = False                                          # the request is a Cartesian line ...
+        self._want_twist = np.zeros(6, dtype=np.float64)                 # ... in this direction (3 along, 3 about) ...
+        self._want_frame = "base"                                        # ... of this frame's axes
+        self._line       = False                                         # the session is a Cartesian line
+        self._line_twist = np.zeros(6, dtype=np.float64)
+        self._line_frame = "base"
+        self._line_top = self._line_accel = 0.0                          # its top speed and acceleration along the line
+        self._line_jerk = math.inf
+        self._q_before   = np.zeros(joint_num, dtype=np.float64)         # the joint targets of the tick before ...
+        self._vel_before = np.zeros(joint_num, dtype=np.float64)         # ... and their speeds
+        self._line_msg = tuple("cartesian: " + words for words in WHY_WORDS)
+
         # Activity log — session/limit edge tracking (see TODO/activity_log_design.md). Texts built once: nothing is
         # formatted on the tick.
         self._activity_logger    = get_rti_activity_logger()
@@ -248,11 +284,49 @@ class JogHandler:
         self._jog_axis, self._jog_direction = -1, 0
         self._request(d / norm, speed_pct, "vector=" + np.array2string(d / norm, precision=3, separator=","))
 
+    def set_jog_cartesian(self, axis: str, direction: int, speed_pct: float, frame: str = "base", cmd_id=None):
+        """Jog the TOOL: along a straight line (`axis` "x" / "y" / "z") or turning about its centre point ("rx" /
+        "ry" / "rz"), in the axes of `frame` ("base", or "tool" = the tool's own axes where the jog begins);
+        `direction` +1 / -1 (0 = stop); the speed as a fraction of the jog's top tool speed. It stops by itself at
+        the end of the line's free length (the module's docstring). Returns None, or why it is refused (a text)."""
+        self._cmd_id = cmd_id
+        if direction == 0:
+            self.stop_jog(cmd_id)
+            return None
+        if self._tracker is None:
+            return "this robot has no Cartesian jog set up"
+        if not self._sc_enabled:
+            return "a Cartesian jog needs the self-collision check, which is off: it finds how far the line is free"
+        if axis not in AXES or frame not in FRAMES:
+            return f"no axis {axis!r} in the frame {frame!r} (axes: {', '.join(AXES)}; frames: {', '.join(FRAMES)})"
+        turning = axis in AXES[3:]
+        if not self._tool_top[1 if turning else 0] > 0.0:
+            return "the jog's top " + ("turning speed" if turning else "tool speed") + " is 0"
+        if self._error_brake:                        # braking for an error (brake_for_error): no new jog until the hold
+            return None
+        for i in range(self.joint_num):
+            if self._blocked_dir[i] != 0:
+                log_activity(self._activity_logger, "RTI", "info", "LIMIT_CLEARED", message=f"axis={i}")
+                self._blocked_dir[i] = 0
+        self._jog_axis, self._jog_direction = -1, 0
+        twist = axis_twist(axis, direction, out=self._want_twist)
+        self._want_frame = frame
+        self._want_line = True
+        self._want_is_session = (self._has_session and self._line and frame == self._line_frame
+                                 and bool(np.array_equal(twist, self._line_twist)))
+        self._wanted(speed_pct, f"cartesian axis={axis} direction={1 if direction > 0 else -1:+d} frame={frame}")
+        return None
+
     def _request(self, unit_dir, speed_pct, what):
         if self._error_brake:                        # braking for an error (brake_for_error): no new jog until the hold
             return
-        self._want_is_session = self._has_session and bool(np.array_equal(unit_dir, self._dir))
+        self._want_is_session = self._has_session and not self._line and bool(np.array_equal(unit_dir, self._dir))
         self._want_dir[:] = unit_dir
+        self._want_line = False
+        self._wanted(speed_pct, what)
+
+    def _wanted(self, speed_pct, what):
+        """A jog is wanted from now on: its speed, and the activity log's JOG_STARTED when none was running."""
         self._want_on = True
         # NaN / infinity: no speed (2026-10-24: max(0, min(1, nan)) is 1 — a NaN speed ran the joint at FULL speed)
         self._jog_speed_pct = max(0.0, min(1.0, speed_pct)) if math.isfinite(speed_pct) else 0.0
@@ -333,6 +407,7 @@ class JogHandler:
     def _start_session(self):
         """A new ray from where the jog stands: the commanded pose, the requested direction, its soft-limit free
         length and limits; published for the collision worker (ref and direction BEFORE the session number)."""
+        self._end_line()
         self._ref[:] = self._target_pos_rad
         self._dir[:] = self._want_dir
         self._has_session = self._want_is_session = True
@@ -346,6 +421,49 @@ class JogHandler:
             rti['jog_ref'][:self.joint_num] = self._ref
             rti['jog_dir'][:self.joint_num] = self._dir
             rti['jog_session'][0] = self._session
+
+    def _start_line_session(self):
+        """A new Cartesian line from where the jog stands: the tool's pose at the commanded joint angles, the
+        requested direction, the jog's top speed, acceleration and jerk along it; published for the collision worker,
+        which walks it (the start, the direction in base axes and the setup BEFORE the session number)."""
+        tracker = self._tracker
+        self._ref[:] = self._target_pos_rad
+        self._dir[:] = 0.0
+        self._line_twist[:] = self._want_twist
+        self._line_frame = self._want_frame
+        tracker.start(self._ref, self._want_twist, self._want_frame)
+        tracker.step(self._ref, 0.0, self._tmp)                      # only to read the joints' speeds at the start
+        self._line = self._has_session = self._want_is_session = True
+        self._session += 1
+        self._s = self._sv = self._sa = 0.0
+        self._vel_before[:] = 0.0
+        turning = bool(self._want_twist[3] or self._want_twist[4] or self._want_twist[5])
+        self._line_top = self._tool_top[1 if turning else 0]
+        self._line_accel = self._line_top / self._accel_time
+        self._line_jerk = self._line_accel * self._jerk_factor if self._profile_name == "scurve" else math.inf
+        self._rk_jmax[0] = self._line_jerk
+        # Never below zero speed: over a falling speed limit a jerk-limited Ruckig brakes as hard as it can and may
+        # by default dip to MINUS the limit (the tool moved back at a line's end). Not with unlimited jerk: nothing
+        # to undershoot, and there it made Ruckig refuse at the very end.
+        self._rk_in.min_velocity = self._rk_zero if self._line_jerk < math.inf else None
+        self._limits_dirty = False                                   # a line's limits are set here, once
+        self._limit_logged = False
+        if self._shared_data is not None:
+            rti = self._shared_data.rti
+            rti['jog_ref'][:self.joint_num] = self._ref
+            rti['jog_dir'][:self.joint_num] = 0.0
+            rti['jog_line_start'][:self.joint_num] = self._ref
+            rti['jog_line_twist'][:6] = tracker.twist
+            rti['jog_line_setup'][0], rti['jog_line_setup'][1] = self._line_top, self._line_accel
+            rti['jog_session'][0] = self._session
+
+    def _end_line(self):
+        """The session was a Cartesian line and is over: Ruckig as a joint jog uses it, and no line for the worker."""
+        if self._line:
+            self._line = False
+            self._rk_in.min_velocity = None
+            if self._shared_data is not None:
+                self._shared_data.rti['jog_line_twist'][:6] = 0.0
 
     def _refresh_limits(self):
         jerk = self._jerk_rad if self._profile_name == "scurve" else np.full(self.joint_num, np.inf)
@@ -364,7 +482,8 @@ class JogHandler:
         self._accel_state[:]    = 0.0
         self._blocked_dir[:] = 0
         self._error_brake = False
-        self._want_on = self._want_is_session = self._has_session = False
+        self._want_on = self._want_is_session = self._has_session = self._want_line = False
+        self._end_line()
         self._want_dir[:] = 0.0
         self._dir[:] = 0.0
         self._ref[:] = self._target_pos_rad                          # no session: the targets stay where the arm is
@@ -385,13 +504,93 @@ class JogHandler:
         v_ramp_end = self._sv + 0.5 * self._sa * abs(self._sa) / self._rk_jmax[0]
         self._replan_scale = 1.0 - 2.0 * _SAME_SPEED if abs(v_ramp_end - v_jog) <= _SAME_SPEED * v_jog else 1.0
 
+    def _step_line(self, rti, moving_same):
+        """One tick of a Cartesian session (the module's docstring): the free length and the speed limits the
+        collision worker has walked for it, Ruckig along the line, one tracking step to the joint angles."""
+        if not self._has_session or (not moving_same and abs(self._sv) <= _REST and abs(self._sa) <= _REST):
+            self._sv = self._sa = 0.0                        # released and at rest (or its ramp settings changed):
+            self._target_vel_rad[:] = 0.0                    # the targets stay where they are
+            self._accel_state[:] = 0.0
+            self._vel_before[:] = 0.0
+            return
+        tracker = self._tracker
+
+        # 1. the free length: what the worker has walked for THIS session (no answer yet: 0, the jog waits). Read
+        #    before the speed table: the worker writes the table first, so the table is never the older of the two.
+        s_lim, final = 0.0, False
+        if rti['sc_ray_session'][0] == self._session:
+            s_lim = rti['sc_ray_free'][0]
+            final = rti['sc_ray_done'][0] >= 0.5
+
+        # 2. Ruckig along the line: to the end of the free length with zero speed (jogging), or to rest (released)
+        a_now = ACC_SPLIT * path_speed(tracker.per_unit, self._accel_limit)   # what the joints leave for braking here
+        if a_now > self._line_accel:
+            a_now = self._line_accel
+        inp = self._rk_in
+        self._rk_x[0], self._rk_v[0], self._rk_a[0] = self._s, self._sv, self._sa
+        inp.current_position, inp.current_velocity, inp.current_acceleration = self._rk_x, self._rk_v, self._rk_a
+        if moving_same:
+            inp.control_interface = ControlInterface.Position
+            self._rk_tx[0] = s_lim
+            inp.target_position = self._rk_tx
+            info = rti['sc_line']                            # [why it ends, the grid step, the valid places, ...]
+            ahead = self._s + lead_distance(self._sv, self._sa, BRAKE_SHARE * a_now, self._line_jerk, self._delta_t)
+            limit = table_floor(rti['sc_line_speed'], int(info[2]), info[1], s_lim, self._s, ahead)
+            v_jog = self._line_top * self._jog_speed_pct
+            if limit > v_jog:
+                limit = v_jog
+            self._rk_vmax[0] = max(limit, 1e-9)
+        else:
+            inp.control_interface = ControlInterface.Velocity
+            self._rk_vmax[0] = max(self._line_top, abs(self._sv), 1e-9)
+        self._rk_amax[0] = max(a_now, 1e-9)
+        inp.max_velocity, inp.max_acceleration, inp.max_jerk = self._rk_vmax, self._rk_amax, self._rk_jmax
+        s_before = self._s
+        try:
+            res = self._rk.update(inp, self._rk_out)
+        except Exception:                                    # cold: this Ruckig raises when it finds no plan
+            res = Result.Error
+        if (res == Result.Working or res == Result.Finished) and self._rk_out.new_velocity[0] > -_REST:
+            self._s = self._rk_out.new_position[0]
+            self._sv = self._rk_out.new_velocity[0]
+            self._sa = self._rk_out.new_acceleration[0]
+        else:                                                # cold: no plan, or one that moves the tool BACK: hold
+            self._sv = self._sa = 0.0
+
+        # 3. the joint angles on the line: one tracking step, no joint further than its speed limit allows in a tick
+        q = self._target_pos_rad
+        self._q_before[:] = q
+        if not tracker.step(q, self._s, q, self._max_step):  # cold: no solution here: the targets stay, at rest
+            self._s, self._sv, self._sa = s_before, 0.0, 0.0
+        np.subtract(q, self._q_before, out=self._target_vel_rad)
+        self._target_vel_rad /= self._delta_t
+        np.subtract(self._target_vel_rad, self._vel_before, out=self._accel_state)
+        self._accel_state /= self._delta_t
+        self._vel_before[:] = self._target_vel_rad
+
+        # 4. arrived at the end of the line while the jog is still held: one activity-log line
+        if (moving_same and final and not self._limit_logged and abs(self._sv) <= _REST
+                and self._s >= s_lim - _ARRIVED):
+            self._limit_logged = True
+            why = int(rti['sc_line'][0])
+            log_activity(self._activity_logger, "RTI", "warning",
+                         "SELF_COLLISION_BLOCK" if why == WHY_COLLISION else "LIMIT_REACHED",
+                         message=self._line_msg[why] if 0 <= why < len(self._line_msg) else "cartesian")
+
     def step(self, ctx):
         rti = ctx.shared_data.rti
 
         # 1. the session: a new direction starts once the previous motion is at rest
+        if self._line and self._limits_dirty and self._has_session and abs(self._sv) <= _REST:
+            # New ramp settings at rest: a line's speed limits were made for the ones it began with, so the line is
+            # over; a jog that is still wanted begins a new one (walked again) right below.
+            self._has_session = self._want_is_session = False
         moving_same = self._want_on and self._want_is_session
         if self._want_on and not moving_same and abs(self._sv) <= _REST:
-            self._start_session()
+            if self._want_line:
+                self._start_line_session()
+            else:
+                self._start_session()
             moving_same = True
         if self._limits_dirty and self._has_session and abs(self._sv) <= _REST:
             # New ramp settings (accel time, jerk factor, profile) take effect at rest (2026-10-24): a longer ramp
@@ -399,63 +598,66 @@ class JogHandler:
             # joint past its soft limit.
             self._refresh_limits()
 
-        # 2. the free length along the ray: the nearer of the soft limits and the self-collision limit
-        s_lim = self._s_soft
-        sc_final = True
-        if moving_same and self._sc_enabled:
-            if rti['sc_ray_session'][0] == self._session:
-                s_sc = rti['sc_ray_free'][0]
-                sc_final = rti['sc_ray_done'][0] >= 0.5
-            else:
-                s_sc, sc_final = 0.0, False                  # the worker has not answered for this ray yet: wait
-            if s_sc < s_lim:
-                s_lim = s_sc
-
-        # 3. Ruckig along the ray: to the limit with zero speed (jogging), or to rest (released / switching)
-        inp = self._rk_in
-        self._rk_x[0], self._rk_v[0], self._rk_a[0] = self._s, self._sv, self._sa
-        inp.current_position, inp.current_velocity, inp.current_acceleration = self._rk_x, self._rk_v, self._rk_a
-        if moving_same:
-            inp.control_interface = ControlInterface.Position
-            v_jog = self._v_ray * self._jog_speed_pct
-            self._replan_to(s_lim, v_jog)
-            inp.target_position = self._rk_tx
-            self._rk_vmax[0] = max(v_jog * self._replan_scale, 1e-9)
+        if self._line:                                       # a Cartesian line: its own free length, speed
+            self._step_line(rti, moving_same)                # limit and joint angles
         else:
-            inp.control_interface = ControlInterface.Velocity
-            self._rk_vmax[0] = max(self._v_ray, abs(self._sv), 1e-9)
-        inp.max_velocity, inp.max_acceleration, inp.max_jerk = self._rk_vmax, self._rk_amax, self._rk_jmax
-        if self._has_session:
-            res = self._rk.update(inp, self._rk_out)
-            if res == Result.Working or res == Result.Finished:
-                self._s = self._rk_out.new_position[0]
-                self._sv = self._rk_out.new_velocity[0]
-                self._sa = self._rk_out.new_acceleration[0]
-            else:                                            # cold: Ruckig refused — hold where the command is
-                self._sv = self._sa = 0.0
+            # 2. the free length along the ray: the nearer of the soft limits and the self-collision limit
+            s_lim = self._s_soft
+            sc_final = True
+            if moving_same and self._sc_enabled:
+                if rti['sc_ray_session'][0] == self._session:
+                    s_sc = rti['sc_ray_free'][0]
+                    sc_final = rti['sc_ray_done'][0] >= 0.5
+                else:
+                    s_sc, sc_final = 0.0, False                  # the worker has not answered for this ray yet: wait
+                if s_sc < s_lim:
+                    s_lim = s_sc
 
-        # 4. the joint targets: on the ray
-        np.multiply(self._dir, self._s, out=self._tmp)
-        np.add(self._ref, self._tmp, out=self._target_pos_rad)
-        np.multiply(self._dir, self._sv, out=self._target_vel_rad)
-        np.multiply(self._dir, self._sa, out=self._accel_state)
-
-        # 5. arrived at a final limit while the jog is still held: the GUI indicator and one activity-log line
-        if (moving_same and sc_final and not self._limit_logged and abs(self._sv) <= _REST
-                and self._s >= s_lim - _ARRIVED):
-            self._limit_logged = True
-            soft = s_lim >= self._s_soft - _ARRIVED
-            if self._jog_axis >= 0:
-                k = 1 if self._jog_direction > 0 else 0
-                self._blocked_dir[self._jog_axis] = self._jog_direction
-                log_activity(self._activity_logger, "RTI", "warning", "LIMIT_REACHED" if soft else "SELF_COLLISION_BLOCK",
-                             message=self._limit_msg[self._jog_axis][k] if soft else self._sc_msg[self._jog_axis][k])
+            # 3. Ruckig along the ray: to the limit with zero speed (jogging), or to rest (released / switching)
+            inp = self._rk_in
+            self._rk_x[0], self._rk_v[0], self._rk_a[0] = self._s, self._sv, self._sa
+            inp.current_position, inp.current_velocity, inp.current_acceleration = self._rk_x, self._rk_v, self._rk_a
+            if moving_same:
+                inp.control_interface = ControlInterface.Position
+                v_jog = self._v_ray * self._jog_speed_pct
+                self._replan_to(s_lim, v_jog)
+                inp.target_position = self._rk_tx
+                self._rk_vmax[0] = max(v_jog * self._replan_scale, 1e-9)
             else:
-                for i in range(self.joint_num):
-                    if self._dir[i] != 0.0:
-                        self._blocked_dir[i] = 1 if self._dir[i] > 0 else -1
-                log_activity(self._activity_logger, "RTI", "warning", "LIMIT_REACHED" if soft else "SELF_COLLISION_BLOCK",
-                             message="vector jog")
+                inp.control_interface = ControlInterface.Velocity
+                self._rk_vmax[0] = max(self._v_ray, abs(self._sv), 1e-9)
+            inp.max_velocity, inp.max_acceleration, inp.max_jerk = self._rk_vmax, self._rk_amax, self._rk_jmax
+            if self._has_session:
+                res = self._rk.update(inp, self._rk_out)
+                if res == Result.Working or res == Result.Finished:
+                    self._s = self._rk_out.new_position[0]
+                    self._sv = self._rk_out.new_velocity[0]
+                    self._sa = self._rk_out.new_acceleration[0]
+                else:                                            # cold: Ruckig refused — hold where the command is
+                    self._sv = self._sa = 0.0
+
+            # 4. the joint targets: on the ray
+            np.multiply(self._dir, self._s, out=self._tmp)
+            np.add(self._ref, self._tmp, out=self._target_pos_rad)
+            np.multiply(self._dir, self._sv, out=self._target_vel_rad)
+            np.multiply(self._dir, self._sa, out=self._accel_state)
+
+            # 5. arrived at a final limit while the jog is still held: the GUI indicator and one activity-log line
+            if (moving_same and sc_final and not self._limit_logged and abs(self._sv) <= _REST
+                    and self._s >= s_lim - _ARRIVED):
+                self._limit_logged = True
+                soft = s_lim >= self._s_soft - _ARRIVED
+                if self._jog_axis >= 0:
+                    k = 1 if self._jog_direction > 0 else 0
+                    self._blocked_dir[self._jog_axis] = self._jog_direction
+                    log_activity(self._activity_logger, "RTI", "warning", "LIMIT_REACHED" if soft else "SELF_COLLISION_BLOCK",
+                                 message=self._limit_msg[self._jog_axis][k] if soft else self._sc_msg[self._jog_axis][k])
+                else:
+                    for i in range(self.joint_num):
+                        if self._dir[i] != 0.0:
+                            self._blocked_dir[i] = 1 if self._dir[i] > 0 else -1
+                    log_activity(self._activity_logger, "RTI", "warning", "LIMIT_REACHED" if soft else "SELF_COLLISION_BLOCK",
+                                 message="vector jog")
 
         ctx.shared_data.joint['jog_blocked'][:self.joint_num] = self._blocked_dir
 
@@ -485,7 +687,8 @@ class JogHandler:
             self._jog_session_active = False
             log_activity(self._activity_logger, "RTI", "info", "JOG_STOPPED", message="mode exit")
         self._error_brake = False
-        self._want_on = self._want_is_session = self._has_session = False
+        self._want_on = self._want_is_session = self._has_session = self._want_line = False
+        self._end_line()
         self._dir[:] = 0.0
         self._ref[:] = self._target_pos_rad
         self._s = self._sv = self._sa = 0.0

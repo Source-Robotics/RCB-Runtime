@@ -1457,6 +1457,8 @@ def main():
         shared_data.rti[_k][0] = 0
     shared_data.rti["sc_pair_gaps"][:] = np.inf                     # no pair within the margin (0 would mean contact)
     shared_data.rti["jog_dir"][:] = 0.0                             # no jog
+    for _k in ("jog_line_start", "jog_line_twist", "jog_line_setup", "sc_line", "sc_line_speed"):
+        shared_data.rti[_k][:] = 0.0                                # no Cartesian jog line, no answer for one
     st.startup_selfcheck = 0 # Flag to run startup selfcheck only once at startup
     st.startup_motor_reconfig = 0 # Counts reconfiguration passes (0→1→2→3 = done)
 
