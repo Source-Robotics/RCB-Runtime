@@ -52,6 +52,12 @@ What changed in each version of the RCB runtime. The newest version is at the to
   150 deg/s on PAR6, under the ceiling `<safety><max_tcp_velocity>`. A robot XML without the block has no Cartesian
   jog: the command is refused by name. It is stopped and kept alive as a joint jog is (`jog_stop()`, `jog_alive()`,
   the end of the connection).
+- The dashboard's Cartesian buttons have a **Continuous / Step** switch. Continuous (the default): hold a button
+  and the tool moves along that axis, let go and it stops; the card enters JOG mode by itself (from EXEC through
+  IDLE), the speed is the Jog card's speed slider, shown in mm/s and deg/s, and when the tool comes to rest by
+  itself the card says why (a joint limit with the joint's number, the arm too close to itself, near a
+  singularity). The browser keeps the jog alive while the button is down, so a lost release or a lost connection
+  stops the tool. Step: one press = one step, as before.
 
 ### Changed
 

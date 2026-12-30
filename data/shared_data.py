@@ -873,7 +873,9 @@ def setup(joints: int = 6, force_reinit: bool = False):
                         # by RTI's jog handler BEFORE rti['jog_session']: the joint angles the line starts from, its
                         # direction in base axes at the tool point (3 of translation, 3 of rotation; zeros = the
                         # session is a joint ray), and [the jog's top speed along the line at 100 %, its acceleration
-                        # along it, the share of the speed slider the speed table is to be made for (0-1), spare]
+                        # along it, the share of the speed slider the speed table is to be made for (0-1), why
+                        # the tool is AT THE END of its line while the jog is held (cart_jog_scout.WHY_ numbers; 0 =
+                        # not at its end: the dashboard's message, set back by a jog along another line)]
                         # (m/s and m/s^2 on a line, rad/s and rad/s^2 on a turn)
                         ("jog_line_start", joint_num), ("jog_line_twist", 6), ("jog_line_setup", 4),
                         # the collision worker's answer for that line. Its free length, "done" and its session are

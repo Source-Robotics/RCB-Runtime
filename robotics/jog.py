@@ -329,6 +329,8 @@ class JogHandler:
         self._want_line = True
         self._want_is_session = (self._has_session and self._line and frame == self._line_frame
                                  and bool(np.array_equal(twist, self._line_twist)))
+        if not self._want_is_session and self._shared_data is not None:
+            self._shared_data.rti['jog_line_setup'][3] = 0.0         # another line: not at its end
         self._wanted(speed_pct, f"cartesian axis={axis} direction={1 if direction > 0 else -1:+d} frame={frame}")
         return None
 
@@ -657,6 +659,7 @@ class JogHandler:
                 and self._s >= s_lim - _ARRIVED):
             self._limit_logged = True
             why = int(rti['sc_line'][0])
+            rti['jog_line_setup'][3] = why                           # for the dashboard: at the end, and why
             log_activity(self._activity_logger, "RTI", "warning",
                          "SELF_COLLISION_BLOCK" if why == WHY_COLLISION else "LIMIT_REACHED",
                          message=self._line_msg[why] if 0 <= why < len(self._line_msg) else "cartesian")
