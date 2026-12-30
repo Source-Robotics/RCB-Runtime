@@ -191,8 +191,9 @@ def line_cycle(model, rti, joint_num, line, state) -> None:
     """One worker cycle of the Cartesian jog's line scan (robotics/cart_jog_scout.py). A new rti['jog_session'] whose
     rti['jog_line_twist'] is a direction starts a scan of its line; each cycle advances it and publishes: the speed
     table's changed places and rti['sc_line'] FIRST, then sc_ray_free and sc_ray_done, sc_ray_session LAST, so the
-    jog never pairs a session with another one's answer. The table is made for the jog's speed slider
-    (rti['jog_speed_pct']) and made again when the slider moves, also after the scan has ended. `line` = {"tracker",
+    jog never pairs a session with another one's answer. The table is made for the share of the speed slider the
+    jog asks for (rti['jog_line_setup'][2]: the slider, or the share a moving tool is still slowing down from) and
+    made again when that changes, also after the scan has ended. `line` = {"tracker",
     "lo", "hi", "vel", "acc", "crawl"}: this process's own LineTracker and the limits; state = {"session", "scan"}.
     `model` is the one in use this cycle; a scan keeps the model (and the jaws) it started with."""
     sess = float(rti["jog_session"][0])
@@ -210,7 +211,7 @@ def line_cycle(model, rti, joint_num, line, state) -> None:
     scan = state["scan"]
     if scan is None:
         return
-    share = float(rti["jog_speed_pct"][0])
+    share = float(rti["jog_line_setup"][2])
     share = min(max(share, 0.0), 1.0) if math.isfinite(share) else 0.0
     if scan["done"] and state["published"] and share == scan["share"]:
         return

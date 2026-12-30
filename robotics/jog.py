@@ -30,6 +30,12 @@ to be consistent and respected"). Before this, limit stops were TRIGGERED (stop 
 rest point depended on the speed: soft limits early by up to half the stopping distance, self-collision 5-22 mm.
 A new direction waits until the previous motion has braked to rest, then starts a new session from where it stopped.
 
+A SPEED LOWERED WHILE THE JOG MOVES (2026-12-28) is a slow-down that lands ON the new speed (_ramp). Given only a
+lower speed limit, a jerk-limited Ruckig brakes as hard as it can until it is under the limit and only then lets
+its braking go: the speed dipped under the new one by up to accel^2 / (2 jerk) and came back (J1 at 180 deg/s
+lowered to 20 %: -18.5 deg/s for a moment, BACKWARDS). The plan to the limit still decides whenever the limit
+itself asks for more braking, so the stop stays where it was planned.
+
 A CARTESIAN JOG (2026-12-27; TODO/continuous_cartesian_jog_plan.md C3). set_jog_cartesian() moves the TOOL along a
 straight line, or turns it about its centre point, in the base's axes or the tool's own. The session is the same
 idea with a line in place of the ray: s is the distance (m) or the angle (rad) along the line, Ruckig plans it, and
@@ -40,6 +46,11 @@ could only crawl) and a table of speed limits along it. Each tick the jog's spee
 the tool, its acceleration is what the joints leave for braking where the tool is, and its ramp may not go below
 zero speed (cart_jog_scout's docstring, "How the jog reads it": the three were found by simulation). So it comes to
 rest AT the end of the free length, as a joint jog does at its limit, and the tool never moves back.
+The slider lowered while the tool moves: the worker's table is for the share the jog ASKS for
+(rti['jog_line_setup'][2]), and the jog asks for a lower one only once the tool has slowed down to it; a table made
+again under a moving tool would be a step down in its speed limit. Until then the tool slows to the old table scaled
+by new / old, which the new share's table allows at least (_step_line). On a stretch where that scaled table keeps
+falling the tool follows it from just above and the worker is told later, when it is within _LANDED of it.
 """
 
 import logging
@@ -58,6 +69,8 @@ _CONTROL_TO_IDX = {"pid": 0, "pd": 1}
 _REST = 1e-9            # rad/s along the ray: at rest
 _ARRIVED = 1e-6         # rad along the ray: at the planned limit
 _SAME_SPEED = 1e-6      # relative: two speeds this close count as equal (JogHandler._replan_to)
+_CLEAR = 1e-5           # relative: a speed limit this far over the speed a ramp ends at is one Ruckig never brakes for
+_LANDED = 1e-3          # relative: a slow-down this close to its speed has landed (a line's worker is told the new share)
 
 
 def ray_soft_free(ref, direction, lo, hi):
@@ -193,6 +206,7 @@ class JogHandler:
         self._rk_out = OutputParameter(1)
         self._rk_x   = np.zeros(1); self._rk_v = np.zeros(1); self._rk_a = np.zeros(1)
         self._rk_tx  = np.zeros(1); self._rk_zero = np.zeros(1)
+        self._rk_tv  = np.zeros(1)       # the speed a slow-down lands on (_ramp)
         self._rk_vmax = np.zeros(1); self._rk_amax = np.zeros(1); self._rk_jmax = np.zeros(1)
         self._replan_scale = 1.0         # the speed limit of the plan in use, as a share of the jog's speed (step)
         self._rk_in.target_velocity = self._rk_zero
@@ -214,6 +228,7 @@ class JogHandler:
         self._q_before   = np.zeros(joint_num, dtype=np.float64)         # the joint targets of the tick before ...
         self._vel_before = np.zeros(joint_num, dtype=np.float64)         # ... and their speeds
         self._line_msg = tuple("cartesian: " + words for words in WHY_WORDS)
+        self._slowing    = False                                         # the last tick was still slowing down to a lowered speed
 
         # Activity log — session/limit edge tracking (see TODO/activity_log_design.md). Texts built once: nothing is
         # formatted on the tick.
@@ -455,6 +470,7 @@ class JogHandler:
             rti['jog_line_start'][:self.joint_num] = self._ref
             rti['jog_line_twist'][:6] = tracker.twist
             rti['jog_line_setup'][0], rti['jog_line_setup'][1] = self._line_top, self._line_accel
+            rti['jog_line_setup'][2] = self._jog_speed_pct       # the share the speed table is to be made for
             rti['jog_session'][0] = self._session
 
     def _end_line(self):
@@ -504,6 +520,76 @@ class JogHandler:
         v_ramp_end = self._sv + 0.5 * self._sa * abs(self._sa) / self._rk_jmax[0]
         self._replan_scale = 1.0 - 2.0 * _SAME_SPEED if abs(v_ramp_end - v_jog) <= _SAME_SPEED * v_jog else 1.0
 
+    def _plan(self):
+        """One Ruckig update of the session's ramp. False: no plan. (This Ruckig RAISES when it finds none; the joint
+        jog only tested the result until 2026-12-28, so the exception would have left RTI's tick.)"""
+        try:
+            res = self._rk.update(self._rk_in, self._rk_out)
+        except Exception:                                    # cold
+            return False
+        return res == Result.Working or res == Result.Finished
+
+    def _ramp(self, held, pref, hard):
+        """One tick of the ramp along the session's path (the ray, or the line), within self._rk_amax / _rk_jmax.
+        Held: towards the path's end (self._rk_tx) with zero speed there, at the speed `pref` (what is wanted now)
+        and never over `hard` (a limit that is not a wish: a line's speed table; infinite on a ray; pref <= hard).
+        Released: to rest. True: s / sv / sa are the next tick's. False: Ruckig found no plan and they are as they
+        were (the caller holds).
+
+        A `pref` UNDER what this state can meet (the speed lowered while the jog moves) is not given to Ruckig as
+        its speed limit (the module's docstring: it would undershoot). Two plans instead. The plan to the end, with
+        a limit it does not have to brake for: the speed this state reaches once its acceleration is back at zero,
+        or `hard` when that is lower (a falling speed table is followed by exactly that braking: cart_jog_scout's
+        docstring). And a velocity ramp that lands on `pref`. The slow-down is taken while it brakes at least as
+        hard as the plan to the end (its acceleration after the tick at or under that plan's); the plan to the end
+        as soon as the end of the path (or the table) asks for more. With no jerk limit Ruckig's own slow-down is a
+        plain ramp already, and nothing changes."""
+        inp = self._rk_in
+        self._rk_x[0], self._rk_v[0], self._rk_a[0] = self._s, self._sv, self._sa
+        inp.current_position, inp.current_velocity, inp.current_acceleration = self._rk_x, self._rk_v, self._rk_a
+        inp.max_acceleration, inp.max_jerk = self._rk_amax, self._rk_jmax
+        limit = pref
+        slow = self._slowing = False
+        if held:
+            inp.control_interface = ControlInterface.Position
+            inp.target_position = self._rk_tx
+            jerk = self._rk_jmax[0]
+            if jerk < math.inf:
+                reach = self._sv                             # the speed once the acceleration is back at zero
+                if self._sa > 0.0:
+                    reach += 0.5 * self._sa * self._sa / jerk
+                if reach > pref * (1.0 + 3.0 * _SAME_SPEED):
+                    slow = pref < hard                       # (a table that is itself the wish: its braking, as ever)
+                    self._slowing = slow and reach > pref * (1.0 + _LANDED)
+                    limit = reach * (1.0 + _CLEAR)
+                    if hard < limit:
+                        limit = hard
+        else:
+            inp.control_interface = ControlInterface.Velocity
+        self._rk_vmax[0] = max(limit, 1e-9)
+        inp.max_velocity = self._rk_vmax
+        ok = self._plan()
+        s, sv, sa = self._s, self._sv, self._sa
+        if ok:
+            s, sv, sa = self._rk_out.new_position[0], self._rk_out.new_velocity[0], self._rk_out.new_acceleration[0]
+        if slow:
+            inp.control_interface = ControlInterface.Velocity
+            self._rk_tv[0] = pref
+            inp.target_velocity = self._rk_tv
+            if self._plan():
+                # Taken unless the plan to the end brakes harder (ends the tick at a lower acceleration). At equal
+                # accelerations the slow-down: both plans can end a tick at zero acceleration, the plan to the end
+                # a hair FASTER (its limit is a hair over the speed), and taken it crept up tick by tick. Equal
+                # within rounding: a slow-down that has just ended leaves an acceleration of 1e-18.
+                a_slow = self._rk_out.new_acceleration[0]
+                if not ok or a_slow <= sa + 1e-9 * self._rk_amax[0]:
+                    s, sv, sa = self._rk_out.new_position[0], self._rk_out.new_velocity[0], a_slow
+                    ok = True
+            inp.target_velocity = self._rk_zero
+        if ok:
+            self._s, self._sv, self._sa = s, sv, sa
+        return ok
+
     def _step_line(self, rti, moving_same):
         """One tick of a Cartesian session (the module's docstring): the free length and the speed limits the
         collision worker has walked for it, Ruckig along the line, one tracking step to the joint angles."""
@@ -526,35 +612,33 @@ class JogHandler:
         a_now = ACC_SPLIT * path_speed(tracker.per_unit, self._accel_limit)   # what the joints leave for braking here
         if a_now > self._line_accel:
             a_now = self._line_accel
-        inp = self._rk_in
-        self._rk_x[0], self._rk_v[0], self._rk_a[0] = self._s, self._sv, self._sa
-        inp.current_position, inp.current_velocity, inp.current_acceleration = self._rk_x, self._rk_v, self._rk_a
-        if moving_same:
-            inp.control_interface = ControlInterface.Position
-            self._rk_tx[0] = s_lim
-            inp.target_position = self._rk_tx
-            info = rti['sc_line']                            # [why it ends, the grid step, the valid places, ...]
-            ahead = self._s + lead_distance(self._sv, self._sa, BRAKE_SHARE * a_now, self._line_jerk, self._delta_t)
-            limit = table_floor(rti['sc_line_speed'], int(info[2]), info[1], s_lim, self._s, ahead)
-            v_jog = self._line_top * self._jog_speed_pct
-            if limit > v_jog:
-                limit = v_jog
-            self._rk_vmax[0] = max(limit, 1e-9)
-        else:
-            inp.control_interface = ControlInterface.Velocity
-            self._rk_vmax[0] = max(self._line_top, abs(self._sv), 1e-9)
         self._rk_amax[0] = max(a_now, 1e-9)
-        inp.max_velocity, inp.max_acceleration, inp.max_jerk = self._rk_vmax, self._rk_amax, self._rk_jmax
         s_before = self._s
-        try:
-            res = self._rk.update(inp, self._rk_out)
-        except Exception:                                    # cold: this Ruckig raises when it finds no plan
-            res = Result.Error
-        if (res == Result.Working or res == Result.Finished) and self._rk_out.new_velocity[0] > -_REST:
-            self._s = self._rk_out.new_position[0]
-            self._sv = self._rk_out.new_velocity[0]
-            self._sa = self._rk_out.new_acceleration[0]
-        else:                                                # cold: no plan, or one that moves the tool BACK: hold
+        if moving_same:
+            self._rk_tx[0] = s_lim
+            info = rti['sc_line']                            # [why it ends, the grid step, the valid places, the share, ...]
+            ahead = self._s + lead_distance(self._sv, self._sa, BRAKE_SHARE * a_now, self._line_jerk, self._delta_t)
+            hard = table_floor(rti['sc_line_speed'], int(info[2]), info[1], s_lim, self._s, ahead)
+            share = self._jog_speed_pct
+            pref = self._line_top * share
+            if share < info[3]:
+                # The slider is under the share the table was made for (the worker is told a lower share only once
+                # the tool has slowed down to it: below). The new share's table will allow at least this table
+                # scaled by new / old: every limit in it scales by that or not at all, and a braking curve scaled
+                # down still brakes in time. The tool slows down to that; the new table is then no step down.
+                scaled = hard * share / info[3]
+                if scaled < pref:
+                    pref = scaled
+            elif hard < pref:
+                pref = hard
+            ok = self._ramp(True, pref, hard)
+            setup = rti['jog_line_setup']
+            if share != setup[2] and not self._slowing:
+                setup[2] = share                             # the worker makes the table for this share from now on
+        else:
+            ok = self._ramp(False, max(self._line_top, abs(self._sv)), math.inf)
+        if not ok or self._sv <= -_REST:                     # cold: no plan, or one that moves the tool BACK: hold
+            self._s = s_before
             self._sv = self._sa = 0.0
 
         # 3. the joint angles on the line: one tracking step, no joint further than its speed limit allows in a tick
@@ -614,27 +698,14 @@ class JogHandler:
                     s_lim = s_sc
 
             # 3. Ruckig along the ray: to the limit with zero speed (jogging), or to rest (released / switching)
-            inp = self._rk_in
-            self._rk_x[0], self._rk_v[0], self._rk_a[0] = self._s, self._sv, self._sa
-            inp.current_position, inp.current_velocity, inp.current_acceleration = self._rk_x, self._rk_v, self._rk_a
             if moving_same:
-                inp.control_interface = ControlInterface.Position
                 v_jog = self._v_ray * self._jog_speed_pct
                 self._replan_to(s_lim, v_jog)
-                inp.target_position = self._rk_tx
-                self._rk_vmax[0] = max(v_jog * self._replan_scale, 1e-9)
+                speed = v_jog * self._replan_scale
             else:
-                inp.control_interface = ControlInterface.Velocity
-                self._rk_vmax[0] = max(self._v_ray, abs(self._sv), 1e-9)
-            inp.max_velocity, inp.max_acceleration, inp.max_jerk = self._rk_vmax, self._rk_amax, self._rk_jmax
-            if self._has_session:
-                res = self._rk.update(inp, self._rk_out)
-                if res == Result.Working or res == Result.Finished:
-                    self._s = self._rk_out.new_position[0]
-                    self._sv = self._rk_out.new_velocity[0]
-                    self._sa = self._rk_out.new_acceleration[0]
-                else:                                            # cold: Ruckig refused — hold where the command is
-                    self._sv = self._sa = 0.0
+                speed = max(self._v_ray, abs(self._sv))
+            if self._has_session and not self._ramp(moving_same, speed, math.inf):
+                self._sv = self._sa = 0.0                        # cold: Ruckig refused — hold where the command is
 
             # 4. the joint targets: on the ray
             np.multiply(self._dir, self._s, out=self._tmp)

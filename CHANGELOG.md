@@ -67,6 +67,13 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- Joint jogging with the S-curve ramp (the default): lowering the jog speed while a joint was moving made the joint
+  move BACKWARDS for a moment (joint 1 at 180 deg/s lowered to 20 %: -18.5 deg/s), and a smaller reduction dipped
+  under the new speed and came back. The speed now ramps down onto the new one, within the jog's acceleration and
+  jerk, and the stop at a joint limit or at the self-collision margin stays where it was planned. The trapezoidal
+  ramp was not affected. Found by simulation; not reported from an arm.
+- The jog's ramp generator finding no plan can no longer raise an exception inside the control loop: that tick the
+  joint is held where it is commanded, at rest, and the jog goes on. Not seen to happen.
 - `api_tests/76_external_torque.py --push`: the report of the hand-push capture also counted the 5 seconds the
   recorder keeps from before the capture's start. The move to the start pose is in them, and the estimate's value at
   rest changes across that move, so the report gave "peaks" (0.49 Nm on J2, 3.2 N at the tool) with nothing pushing.
