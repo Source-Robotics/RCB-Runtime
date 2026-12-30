@@ -333,10 +333,16 @@ class SelfCollisionModel:
         probe = scan["probe"]
         np.multiply(scan["dir"], s, out=probe)
         probe += scan["q_ref"]
+        return self.blocked_at(scan, probe)
+
+    def blocked_at(self, scan, q) -> dict:
+        """{pair: gap} that blocks a jog at the joint angles q, or {} when it is free: ray_start's rule, with that
+        scan's baseline and jaws. For a jog whose path is not a ray (the Cartesian jog's line, 2026-12-27,
+        robotics/cart_jog_scout.py): begin with ray_start(q_start, zeros, 0.0), then ask here for every place."""
         jaw_q = scan.get("jaw_q")
         if jaw_q is not None and jaw_q.size:
             self._q[self.joint_num:] = jaw_q
-        if not self.check(probe, "jog"):
+        if not self.check(q, "jog"):
             return {}
         at = self.hit_gaps("jog")
         now = scan["now"]

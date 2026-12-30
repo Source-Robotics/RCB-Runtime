@@ -748,8 +748,8 @@ def setup(joints: int = 6, force_reinit: bool = False):
         # rti['jog_dir'] arrays below, then this number); the worker answers with the free length along it.
         "jog_session",              # written by RTI's jog handler: +1 per new jog direction (a "session" = one ray)
         "sc_ray_session",           # the session the worker's answer is for (written AFTER sc_ray_free / sc_ray_done)
-        "sc_ray_free",              # rad along the ray from jog_ref: free of the jog margin (a frontier, then the exact entry)
-        "sc_ray_done",              # 1.0 = sc_ray_free is final (the margin's entry, or the scan reached the soft limits)
+        "sc_ray_free",              # rad along the ray from jog_ref: free of the jog margin (a frontier, then the exact entry); for a Cartesian line (jog_line_twist): m or rad along it, free of everything that ends it
+        "sc_ray_done",              # 1.0 = sc_ray_free is final (the margin's entry, or the scan reached the soft limits; a line: its end, rti['sc_line'][0] says why)
         # The worker's state for the dashboard (2026-10-07, S3f / S3g) — written by the worker only, read by the GUI and
         # api_tests; RTI never reads them.
         "sc_near_a",                # the link pair nearest its own JOG margin (frames 0-6), -1 when none within readout_mm
@@ -869,6 +869,20 @@ def setup(joints: int = 6, force_reinit: bool = False):
     # joint that homed off where this arm's joint always homes, else 0; [1 + j] = joint j's distance from that spot
     # (deg) while it is in the question, NaN otherwise.
     for name, count in [("sc_pair_gaps", 49), ("jog_ref", joint_num), ("jog_dir", joint_num),
+                        # the Cartesian jog's line (robotics/jog.py -> robotics/cart_jog_scout.py, 2026-12-27), written
+                        # by RTI's jog handler BEFORE rti['jog_session']: the joint angles the line starts from, its
+                        # direction in base axes at the tool point (3 of translation, 3 of rotation; zeros = the
+                        # session is a joint ray), and [the jog's top speed along the line at 100 %, its acceleration
+                        # along it, spare, spare] (m/s and m/s^2 on a line, rad/s and rad/s^2 on a turn)
+                        ("jog_line_start", joint_num), ("jog_line_twist", 6), ("jog_line_setup", 4),
+                        # the collision worker's answer for that line. Its free length, "done" and its session are
+                        # rti['sc_ray_free' / 'sc_ray_done' / 'sc_ray_session'], as for a ray (m or rad along the
+                        # line). sc_line = [why the line ends (cart_jog_scout.WHY_ numbers, 0 = still scanning), the
+                        # grid step, how many places of sc_line_speed are valid, the speed share the table is made for,
+                        # the joint at its limit (from 1, 0 = none), the link pair that blocks (frames a and b, -1 =
+                        # none)]; sc_line_speed = the speed limit at each grid place (cart_jog_scout.table_speed reads
+                        # it; cart_jog_scout.LINE_TABLE places)
+                        ("sc_line", 8), ("sc_line_speed", 2048),
                         ("can_read_first", 1), ("command_valid", 2), ("homing_question", 1 + joint_num),
                         # every drive's parameters read on demand (utility/drive_params.py, 2026-11-16): values and
                         # their state [node * 256 + number], the read's progress, each node's read time
