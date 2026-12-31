@@ -664,6 +664,54 @@ class JogHandler:
                          "SELF_COLLISION_BLOCK" if why == WHY_COLLISION else "LIMIT_REACHED",
                          message=self._line_msg[why] if 0 <= why < len(self._line_msg) else "cartesian")
 
+    def _step_ray(self, rti, moving_same):
+        """One tick of a joint-space session (a ray): the free length along it, Ruckig along it, the joint
+        targets and, once a held jog has arrived at a final limit, the GUI indicator and one activity-log line."""
+        # 2. the free length along the ray: the nearer of the soft limits and the self-collision limit
+        s_lim = self._s_soft
+        sc_final = True
+        if moving_same and self._sc_enabled:
+            if rti['sc_ray_session'][0] == self._session:
+                s_sc = rti['sc_ray_free'][0]
+                sc_final = rti['sc_ray_done'][0] >= 0.5
+            else:
+                s_sc, sc_final = 0.0, False                  # the worker has not answered for this ray yet: wait
+            if s_sc < s_lim:
+                s_lim = s_sc
+
+        # 3. Ruckig along the ray: to the limit with zero speed (jogging), or to rest (released / switching)
+        if moving_same:
+            v_jog = self._v_ray * self._jog_speed_pct
+            self._replan_to(s_lim, v_jog)
+            speed = v_jog * self._replan_scale
+        else:
+            speed = max(self._v_ray, abs(self._sv))
+        if self._has_session and not self._ramp(moving_same, speed, math.inf):
+            self._sv = self._sa = 0.0                        # cold: Ruckig refused — hold where the command is
+
+        # 4. the joint targets: on the ray
+        np.multiply(self._dir, self._s, out=self._tmp)
+        np.add(self._ref, self._tmp, out=self._target_pos_rad)
+        np.multiply(self._dir, self._sv, out=self._target_vel_rad)
+        np.multiply(self._dir, self._sa, out=self._accel_state)
+
+        # 5. arrived at a final limit while the jog is still held: the GUI indicator and one activity-log line
+        if (moving_same and sc_final and not self._limit_logged and abs(self._sv) <= _REST
+                and self._s >= s_lim - _ARRIVED):
+            self._limit_logged = True
+            soft = s_lim >= self._s_soft - _ARRIVED
+            if self._jog_axis >= 0:
+                k = 1 if self._jog_direction > 0 else 0
+                self._blocked_dir[self._jog_axis] = self._jog_direction
+                log_activity(self._activity_logger, "RTI", "warning", "LIMIT_REACHED" if soft else "SELF_COLLISION_BLOCK",
+                             message=self._limit_msg[self._jog_axis][k] if soft else self._sc_msg[self._jog_axis][k])
+            else:
+                for i in range(self.joint_num):
+                    if self._dir[i] != 0.0:
+                        self._blocked_dir[i] = 1 if self._dir[i] > 0 else -1
+                log_activity(self._activity_logger, "RTI", "warning", "LIMIT_REACHED" if soft else "SELF_COLLISION_BLOCK",
+                             message="vector jog")
+
     def step(self, ctx):
         rti = ctx.shared_data.rti
 
@@ -687,51 +735,8 @@ class JogHandler:
 
         if self._line:                                       # a Cartesian line: its own free length, speed
             self._step_line(rti, moving_same)                # limit and joint angles
-        else:
-            # 2. the free length along the ray: the nearer of the soft limits and the self-collision limit
-            s_lim = self._s_soft
-            sc_final = True
-            if moving_same and self._sc_enabled:
-                if rti['sc_ray_session'][0] == self._session:
-                    s_sc = rti['sc_ray_free'][0]
-                    sc_final = rti['sc_ray_done'][0] >= 0.5
-                else:
-                    s_sc, sc_final = 0.0, False                  # the worker has not answered for this ray yet: wait
-                if s_sc < s_lim:
-                    s_lim = s_sc
-
-            # 3. Ruckig along the ray: to the limit with zero speed (jogging), or to rest (released / switching)
-            if moving_same:
-                v_jog = self._v_ray * self._jog_speed_pct
-                self._replan_to(s_lim, v_jog)
-                speed = v_jog * self._replan_scale
-            else:
-                speed = max(self._v_ray, abs(self._sv))
-            if self._has_session and not self._ramp(moving_same, speed, math.inf):
-                self._sv = self._sa = 0.0                        # cold: Ruckig refused — hold where the command is
-
-            # 4. the joint targets: on the ray
-            np.multiply(self._dir, self._s, out=self._tmp)
-            np.add(self._ref, self._tmp, out=self._target_pos_rad)
-            np.multiply(self._dir, self._sv, out=self._target_vel_rad)
-            np.multiply(self._dir, self._sa, out=self._accel_state)
-
-            # 5. arrived at a final limit while the jog is still held: the GUI indicator and one activity-log line
-            if (moving_same and sc_final and not self._limit_logged and abs(self._sv) <= _REST
-                    and self._s >= s_lim - _ARRIVED):
-                self._limit_logged = True
-                soft = s_lim >= self._s_soft - _ARRIVED
-                if self._jog_axis >= 0:
-                    k = 1 if self._jog_direction > 0 else 0
-                    self._blocked_dir[self._jog_axis] = self._jog_direction
-                    log_activity(self._activity_logger, "RTI", "warning", "LIMIT_REACHED" if soft else "SELF_COLLISION_BLOCK",
-                                 message=self._limit_msg[self._jog_axis][k] if soft else self._sc_msg[self._jog_axis][k])
-                else:
-                    for i in range(self.joint_num):
-                        if self._dir[i] != 0.0:
-                            self._blocked_dir[i] = 1 if self._dir[i] > 0 else -1
-                    log_activity(self._activity_logger, "RTI", "warning", "LIMIT_REACHED" if soft else "SELF_COLLISION_BLOCK",
-                                 message="vector jog")
+        else:                                                # a joint-space ray: steps 2 to 5
+            self._step_ray(rti, moving_same)
 
         ctx.shared_data.joint['jog_blocked'][:self.joint_num] = self._blocked_dir
 
