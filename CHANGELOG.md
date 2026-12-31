@@ -13,6 +13,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+## [5.4.0] - 2026-12-31
+
 ### Added
 
 - The dashboard's Jog card has a **Cartesian step**: one press moves the tool ONE small step in a straight line, along
