@@ -141,6 +141,7 @@ class JointPhysics:
         lp.torque_limit[i] = abs(d.current_limit) * self.nm_per_ma[i] if sent else self.flash_torque[i]
         lp.speed_limit[i] = abs(d.velocity_limit) / self.ticks_per_rad[i] if sent else self.flash_speed[i]
         volts = self._setting(i, "voltage_limit_mv") / 1000.0
+        assert lp.voltage_limit is not None                   # __init__ refuses an actuator file without it
         lp.voltage_limit[i] = min(volts, SUPPLY_V) if volts > 0.0 else SUPPLY_V
         kind = int(self._setting(i, "speed_estimate_kind"))
         if kind not in am.KIND_ESTIMATORS:

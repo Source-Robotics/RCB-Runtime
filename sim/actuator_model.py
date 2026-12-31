@@ -612,7 +612,7 @@ class OneJointSim:
     def step(self, motor_torque: float, dt: float) -> None:
         """One step of dt seconds under this motor torque (Nm at the joint)."""
         if self.give is not None:
-            self._step_give(float(motor_torque), dt)
+            self._step_give(self.give, float(motor_torque), dt)
             return
         g = float(self.gravity(self.q)) if self.gravity is not None else 0.0
         net = float(motor_torque) + g
@@ -628,9 +628,9 @@ class OneJointSim:
         self.link_q, self.link_speed = self.q, self.speed
         self.t += dt
 
-    def _step_give(self, motor_torque: float, dt: float) -> None:
-        """step() for a joint with a give: the motor (q, speed) and the link (link_q, link_speed)."""
-        rotor, stiffness, damping = self.give
+    def _step_give(self, give: tuple, motor_torque: float, dt: float) -> None:
+        """step() for a joint with this give: the motor (q, speed) and the link (link_q, link_speed)."""
+        rotor, stiffness, damping = give
         g = float(self.gravity(self.link_q)) if self.gravity is not None else 0.0
         spring = stiffness * (self.q - self.link_q)          # on the link; the motor feels the opposite
         on_motor = rotor / dt * self.speed + motor_torque - spring
