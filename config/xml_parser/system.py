@@ -248,6 +248,7 @@ _JOG_DEFAULTS_FALLBACK = {
     "profile":      "scurve",       # "trapezoidal" or "scurve"
     "jerk_factor":  3.0,
     "control_mode": "pid",          # "pid" or "pd"
+    "cartesian_crawl_share": 0.04,  # a Cartesian jog's line ends where the joints allow less than this share of its top speed
 }
 
 
@@ -781,4 +782,5 @@ def _parse_jog_defaults(elem: ET.Element | None) -> dict:
     word("profile", ("trapezoidal", "scurve"))
     number("jerk_factor", lambda v: v >= 0.5, "a number of at least 0.5")
     word("control_mode", ("pid", "pd"))
+    number("cartesian_crawl_share", lambda v: 0.0 < v <= 0.5, "a fraction above 0 and at most 0.5 (0.04 = 4 %)")
     return out

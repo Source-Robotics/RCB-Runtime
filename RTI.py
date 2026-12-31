@@ -83,6 +83,7 @@ from config.networking import (TELEMETRY_PORT, TELEMETRY_REACH_WARNING, parse_te
                                telemetry_reaches_every_device)
 from robotics.hall_check import HallCheck, hall_joint_index
 from robotics.free_joint import FreeJoint
+from robotics.cart_jog_path import LineTracker
 from utility.joint_wall_suspend import TIMEOUT_S as WALL_SUSPEND_S, WallSuspend, walls_in_force
 from robotics.joint_test import JointTest
 from robotics.limit_restore import RestoreResend
@@ -1457,6 +1458,8 @@ def main():
         shared_data.rti[_k][0] = 0
     shared_data.rti["sc_pair_gaps"][:] = np.inf                     # no pair within the margin (0 would mean contact)
     shared_data.rti["jog_dir"][:] = 0.0                             # no jog
+    for _k in ("jog_line_start", "jog_line_twist", "jog_line_setup", "sc_line", "sc_line_speed"):
+        shared_data.rti[_k][:] = 0.0                                # no Cartesian jog line, no answer for one
     st.startup_selfcheck = 0 # Flag to run startup selfcheck only once at startup
     st.startup_motor_reconfig = 0 # Counts reconfiguration passes (0→1→2→3 = done)
 
@@ -1624,6 +1627,20 @@ def main():
                            log=log_homing.info, motor_data=Motor_data, restore=limit_restore,
                            done=lambda text: log_activity(_rti_activity_logger, "RTI", "info", "JOINT_TEST", message=text))
 
+    # The Cartesian jog's line tracker (robotics/cart_jog_path.py, 2026-12-30): ONE, made here, before the loop. Its
+    # forward kinematics are looked up at each call: a gripper swap re-attaches the model on `robot` (the tool point
+    # moves with the new gripper). None without the compiled kinematics: the jog handler then refuses a Cartesian
+    # jog by name.
+    def _jog_fk(q):
+        return robot.pinocchio_fkine_and_jacob0(q)
+
+    jog_line_tracker = LineTracker(_jog_fk, joint_num) if hasattr(robot, "pinocchio_fkine_and_jacob0") else None
+    log_startup.info("Cartesian jog: %s; 100 %% = %g m/s along a line, %g rad/s turning (robot XML "
+                     "<jog_tool_limits>; 0 = refused)",
+                     "its line tracker is set up" if jog_line_tracker is not None else
+                     "NOT available (no compiled kinematics)",
+                     cfg['jog_tool_limits']['speed'], cfg['jog_tool_limits']['turning_speed'])
+
     MODE_HANDLERS = build_mode_dispatch(
         joint_num=joint_num,
         homing_ctrl=homing_ctrl,
@@ -1651,6 +1668,11 @@ def main():
             'speed_pct':     _sys['jog_defaults']['speed_pct'],
             # the collision worker's free length along the jog's ray limits the jog (exact stop at the jog margin)
             'self_collision': bool(_sys['self_collision']['enabled']),
+            # the Cartesian jog (2026-12-30): RTI's line tracker, and what 100 % of the jog speed means for the
+            # tool: the robot XML's <jog_tool_limits> (0 = that kind of Cartesian jog is refused)
+            'line_tracker':    jog_line_tracker,
+            'tool_speed':      cfg['jog_tool_limits']['speed'],
+            'tool_turn_speed': cfg['jog_tool_limits']['turning_speed'],
         },
         motor_dynamics={
             'gear_ratio':      gear_ratio,
@@ -2841,6 +2863,34 @@ def main():
             _jog.set_jog(axis, direction, speed, cmd_id=st.command_id)
 
 
+    def _handle_jog_cartesian(cmd_msg, cmd_dict):
+        # jog_cartesian:axis:direction:speed:frame (2026-12-30): the TOOL along a straight line or turning about its
+        # centre point (robotics/jog.py set_jog_cartesian). Refused by name: malformed, outside JOG, an arm that is
+        # not homed (its pose means nothing, and the collision worker walks no line for it), and what the jog
+        # handler itself refuses (no line tracker, self-collision checking off, an unknown axis or frame, a top
+        # speed of 0). Direction 0 stops, as jog_stop does, homed or not.
+        parts = cmd_msg.split(":")
+        try:
+            if len(parts) != 5:
+                raise ValueError("needs axis:direction:speed:frame")
+            axis, frame = parts[1].strip().lower(), parts[4].strip().lower()
+            direction, speed = int(parts[2]), float(parts[3])
+        except ValueError as exc:
+            _refused(logger, "jog_cartesian: %s (%r)", exc, cmd_msg)
+            return
+        if st.current_mode != RobotMode.JOG:
+            _refused(logger, "jog_cartesian refused: the robot is in %s, not JOG", st.current_mode)
+            return
+        if direction != 0 and not all(int(v) == 1 for v in shared_data.rti["joint_homed"][:joint_num]):
+            _refused(logger, "jog_cartesian refused: the arm is not homed")
+            return
+        _jog = MODE_HANDLERS.get(RobotMode.JOG)
+        if _jog is not None:
+            why = _jog.set_jog_cartesian(axis, direction, speed, frame, cmd_id=st.command_id)
+            if why:
+                _refused(logger, "jog_cartesian refused: %s", why)
+
+
     def _handle_jog_stop(cmd_msg, cmd_dict):
         _jog = MODE_HANDLERS.get(RobotMode.JOG)
         if _jog is not None:
@@ -3643,6 +3693,7 @@ def main():
         "coriolis_comp":     _handle_coriolis_comp,
         "set_mode":          _handle_set_mode,
         "jog_set":           _handle_jog_set,
+        "jog_cartesian":     _handle_jog_cartesian,          # the tool along a line / turning (2026-12-30)
         "jog_stop":          _handle_jog_stop,
         "jog_accel":         _handle_jog_accel,
         "jog_profile":       _handle_jog_profile,

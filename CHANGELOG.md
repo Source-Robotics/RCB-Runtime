@@ -42,6 +42,22 @@ What changed in each version of the RCB runtime. The newest version is at the to
   limit hold it lower. In a chain of blended moves each move keeps its own, and a corner takes the lower of the two
   it joins. On a joint move it has no effect, which the reply's note says. A robot older than this release refuses
   the setting as unknown (`BAD_OPTIONS`).
+- A continuous Cartesian jog, as a command: `robot.jog_cartesian(axis, direction, speed, frame="base")` moves the
+  tool's centre point along X, Y or Z in a straight line, or turns the tool about one of them in place, in the base
+  frame or the tool's own frame, until `jog_stop()`. JOG mode, a homed arm and self-collision checking are needed.
+  The robot checks the line ahead of the tool: it comes to rest by itself, with planned braking, at a joint limit,
+  at the self-collision jog margin and where the arm could move the tool only at a crawl (near a singularity), and
+  it slows down before a stretch where a joint would pass its speed limit. `speed` is a percent of the tool's top
+  jog speed, the robot XML's new `<jog_tool_limits>`: `<speed>` (m/s) and `<turning_speed>` (rad/s), 250 mm/s and
+  150 deg/s on PAR6, under the ceiling `<safety><max_tcp_velocity>`. A robot XML without the block has no Cartesian
+  jog: the command is refused by name. It is stopped and kept alive as a joint jog is (`jog_stop()`, `jog_alive()`,
+  the end of the connection).
+- The dashboard's Cartesian buttons have a **Continuous / Step** switch. Continuous (the default): hold a button
+  and the tool moves along that axis, let go and it stops; the card enters JOG mode by itself (from EXEC through
+  IDLE), the speed is the Jog card's speed slider, shown in mm/s and deg/s, and when the tool comes to rest by
+  itself the card says why (a joint limit with the joint's number, the arm too close to itself, near a
+  singularity). The browser keeps the jog alive while the button is down, so a lost release or a lost connection
+  stops the tool. Step: one press = one step, as before.
 - For simulators, on a PC with Linux and MuJoCo: `tools/sim_run.py --physics mujoco` runs the real runtime against an arm with
   gravity, inertia, friction and endstops. Its drives run the gains and limits the runtime sends them; the arm has to
   be homed, as the real one. `--pose` picks the pose it powers up in. Without the option the joints are ideal, as
@@ -107,6 +123,13 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- Joint jogging with the S-curve ramp (the default): lowering the jog speed while a joint was moving made the joint
+  move BACKWARDS for a moment (joint 1 at 180 deg/s lowered to 20 %: -18.5 deg/s), and a smaller reduction dipped
+  under the new speed and came back. The speed now ramps down onto the new one, within the jog's acceleration and
+  jerk, and the stop at a joint limit or at the self-collision margin stays where it was planned. The trapezoidal
+  ramp was not affected. Found by simulation; not reported from an arm.
+- The jog's ramp generator finding no plan can no longer raise an exception inside the control loop: that tick the
+  joint is held where it is commanded, at rest, and the jog goes on. Not seen to happen.
 - RTI ended with an exception when about 28 or more errors and warnings were active at once, for example when every
   drive lost its connection: the list of them no longer fitted the shared memory it is published in. That memory is
   now four times as large (about 110 entries), and a list that is longer still is cut to fit: hard errors before

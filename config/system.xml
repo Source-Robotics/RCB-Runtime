@@ -108,6 +108,12 @@
         <profile>scurve</profile>        <!-- trapezoidal | scurve -->
         <jerk_factor>3.0</jerk_factor>   <!-- jerk = accel * factor (S-curve only) -->
         <control_mode>pid</control_mode> <!-- pid | pd -->
+        <!-- A Cartesian jog ends its line, with a planned stop, where the joints would allow the tool less than this
+             share of the jog's top tool speed: next to a singularity the tool could only crawl there while a joint
+             runs at its limit. 0.04 = 4 % (10 mm/s, 6 deg/s on PAR6; 2026-12-27, the user, from the measurements in
+             TODO/continuous_cartesian_jog_plan.md 7b). Above 0, at most 0.5. Not a slider: read at each program's
+             start. Pass such a place with the joint jog. -->
+        <cartesian_crawl_share>0.04</cartesian_crawl_share>
     </jog_defaults>
 
 

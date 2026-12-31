@@ -910,6 +910,10 @@ def build_mode_dispatch(joint_num: int, homing_ctrl: Any, load_motor_configs_fn:
         speed_pct    = jog_config.get('speed_pct',    0.20),
         shared_data  = shared_data,
         self_collision = bool(jog_config.get('self_collision', False)),
+        # the Cartesian jog (2026-12-27): the line's tracker on RTI's model and the jog's top tool speeds
+        line_tracker    = jog_config.get('line_tracker'),
+        tool_speed      = jog_config.get('tool_speed', 0.0),
+        tool_turn_speed = jog_config.get('tool_turn_speed', 0.0),
     )
     if exec_limits is None:
         raise ValueError("build_mode_dispatch: exec_limits (smooth_accel, smooth_jerk, quick_accel, quick_jerk, "

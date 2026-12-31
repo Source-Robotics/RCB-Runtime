@@ -29,6 +29,7 @@ import gui_page_core as page_core    # this page's command channel, control owne
 import gui_status_bar_core as status_bar_core   # what the status bar shows and does (no look)
 import gui_jog_core as jog_core      # the jog card: its settings, a press and a release, what it shows (no look)
 import gui_speed_override_core as speed_override_core   # the speed override: its readout and its command (no look)
+import gui_cart_jog_core as cart_jog_core     # the continuous Cartesian jog: hold = move, release = stop (no look)
 import gui_cart_step_core as cart_step_core   # the Cartesian step jog: what a press sends, and when (no look)
 import gui_gripper_core as gripper_core     # the Gripper tab: what it shows, what its controls send (no look)
 import gui_motor_core as motor_core  # the Motor tab's values and every drive readout's texts (no look)
@@ -829,24 +830,43 @@ with ui.card().classes("w-full mb-2") as _jog_card:
         cart_step_core.press(_page, _cart_step, shared_data, axis, sign, turn,
                              program_running=_block_program_running, limits=_cart_step_limits)
 
+    # The continuous Cartesian jog (2026-12-30, gui_cart_jog_core.py, TODO/continuous_cartesian_jog_plan.md): the SAME
+    # twelve buttons with a switch. "Continuous": hold = the tool moves along the axis in JOG mode (entered by
+    # itself), release = jog_stop; the browser's keep-alives become jog_alive (the executor's dead-man). "Step": as
+    # before. A release goes to both: whichever holds the button lets go.
+    _cart_jog = cart_jog_core.new_jog()
+
     def _cart_step_down(e):
         button = cart_step_core.button_from(e.args)
-        if button is not None:
+        if button is None:
+            return
+        if _cart_jog["kind"] == "continuous":
+            cart_jog_core.down(_page, _cart_jog, shared_data, _jog, _cart_step, *button,
+                               program_running=_block_program_running)
+        else:
             cart_step_core.hold_down(_page, _cart_step, shared_data, *button,
                                      program_running=_block_program_running, limits=_cart_step_limits)
 
     def _cart_step_alive(e):
         button = cart_step_core.button_from(e.args)
-        if button is not None:
+        if button is not None and not cart_jog_core.alive(_page, _cart_jog, *button):
             cart_step_core.hold_alive(_page, _cart_step, *button)
 
-    # Without the browser's half a button is a plain click again: one press = one step, no repeat.
+    def _cart_step_up(e):
+        cart_step_core.hold_up(_cart_step)
+        cart_jog_core.up(_page, _cart_jog)
+
+    # Without the browser's half a button is a plain click again: one press = one step, no repeat, and no continuous
+    # jog (it needs the release and the keep-alives).
     try:
         import gui_cart_step_hold as _cart_step_hold
-        _cart_step_hold.install(_cart_step_down, _cart_step_alive, lambda e: cart_step_core.hold_up(_cart_step))
+        _cart_step_hold.install(_cart_step_down, _cart_step_alive, _cart_step_up)
     except Exception:                               # noqa: BLE001
         _cart_step_hold = None  # type: ignore[assignment]
-        logger.exception("the Cartesian step's hold unavailable")
+        _cart_jog["kind"] = "step"
+        logger.exception("the Cartesian buttons' hold unavailable")
+
+    _cart_jog_limits = _xml_cfg.get("jog_tool_limits")      # the jog's top tool speed (m/s, rad/s), for the card
 
     def _on_cart_step_speed(e):
         got = cart_step_core.set_speed(_cart_step, e.args)
@@ -855,22 +875,35 @@ with ui.card().classes("w-full mb-2") as _jog_card:
 
     ui.separator()
     with ui.row().classes("items-center gap-3 flex-wrap px-3 pt-2"):
-        ui.label("Cartesian step").classes("font-bold text-sm text-gray-500 uppercase tracking-wide")
+        ui.label("Cartesian").classes("font-bold text-sm text-gray-500 uppercase tracking-wide")
+        _cart_kind = ui.toggle({"continuous": "Continuous", "step": "Step"}, value=_cart_jog["kind"],
+                               on_change=lambda e: cart_jog_core.set_kind(_page, _cart_jog, e.value)).props("size=sm")
+        _cart_kind.set_visibility(_cart_step_hold is not None)
         ui.toggle(list(cart_step_core.FRAMES), value=_cart_step["frame"],
                   on_change=lambda e: cart_step_core.set_frame(_cart_step, e.value)).props("size=sm")
-        ui.separator().props("vertical")
-        ui.toggle({_s: f"{_s:g} mm" for _s in cart_step_core.STEPS_MM}, value=_cart_step["mm"],
-                  on_change=lambda e: cart_step_core.set_size(_cart_step, False, e.value)).props("size=sm")
-        ui.toggle({_s: f"{_s:g} deg" for _s in cart_step_core.STEPS_DEG}, value=_cart_step["deg"],
-                  on_change=lambda e: cart_step_core.set_size(_cart_step, True, e.value)).props("size=sm")
-        ui.separator().props("vertical")
-        ui.label("Speed:").classes("text-sm text-gray-500")
-        _cart_step_speed = ui.slider(min=cart_step_core.MIN_SPEED_PCT, max=cart_step_core.MAX_SPEED_PCT,
-                                     value=_cart_step["speed"]).classes("w-28")
-        _cart_step_speed_lbl = ui.label(f"{_cart_step['speed']:g}%").classes("text-sm font-mono w-8")
-        _cart_step_speed.on('update:model-value', _on_cart_step_speed)
-        ui.label("one press = one step, hold = step after step; through EXEC mode (entered by itself)"
-                 ).classes("text-xs text-gray-400")
+        with ui.row().classes("items-center gap-3 flex-wrap") as _cart_jog_row:
+            ui.separator().props("vertical")
+            ui.label("Speed:").classes("text-sm text-gray-500")
+            _cart_jog_speed_lbl = ui.label(cart_jog_core.speed_text(_jog, _cart_jog_limits)
+                                           ).classes("text-sm font-mono")
+            ui.label("hold = the tool moves, release = stop; the Jog speed slider; through JOG mode (entered by "
+                     "itself)").classes("text-xs text-gray-400")
+        _cart_jog_row.bind_visibility_from(_cart_kind, 'value', value='continuous')
+        with ui.row().classes("items-center gap-3 flex-wrap") as _cart_step_row:
+            ui.separator().props("vertical")
+            ui.toggle({_s: f"{_s:g} mm" for _s in cart_step_core.STEPS_MM}, value=_cart_step["mm"],
+                      on_change=lambda e: cart_step_core.set_size(_cart_step, False, e.value)).props("size=sm")
+            ui.toggle({_s: f"{_s:g} deg" for _s in cart_step_core.STEPS_DEG}, value=_cart_step["deg"],
+                      on_change=lambda e: cart_step_core.set_size(_cart_step, True, e.value)).props("size=sm")
+            ui.separator().props("vertical")
+            ui.label("Speed:").classes("text-sm text-gray-500")
+            _cart_step_speed = ui.slider(min=cart_step_core.MIN_SPEED_PCT, max=cart_step_core.MAX_SPEED_PCT,
+                                         value=_cart_step["speed"]).classes("w-28")
+            _cart_step_speed_lbl = ui.label(f"{_cart_step['speed']:g}%").classes("text-sm font-mono w-8")
+            _cart_step_speed.on('update:model-value', _on_cart_step_speed)
+            ui.label("one press = one step, hold = step after step; through EXEC mode (entered by itself)"
+                     ).classes("text-xs text-gray-400")
+        _cart_step_row.bind_visibility_from(_cart_kind, 'value', value='step')
     with ui.row().classes("items-center gap-4 px-3 pb-3 flex-wrap"):
         for _turn in (False, True):
             for _ai, _axis in enumerate(cart_step_core.AXES):
@@ -3577,9 +3610,17 @@ def _refresh_speed_override():
 
 
 def _refresh_cart_step():
-    """The Cartesian step's result line (gui_cart_step_core: moving / done / why not), touched only when it changed."""
-    if _cart_step_last.text != _cart_step["last"]:
-        _cart_step_last.set_text(_cart_step["last"])
+    """The Cartesian buttons' result line, touched only when it changed: the continuous jog's (gui_cart_jog_core:
+    moving / stopped by itself and why / why not started) or the step's (gui_cart_step_core: moving / done / why
+    not), by the card's switch. And the continuous jog's speed in mm/s and deg/s, which follows the Jog card's speed
+    slider."""
+    text = (cart_jog_core.refresh(shared_data, _cart_jog) if _cart_jog["kind"] == "continuous"
+            else _cart_step["last"])
+    if _cart_step_last.text != text:
+        _cart_step_last.set_text(text)
+    speed = cart_jog_core.speed_text(_jog, _cart_jog_limits)
+    if _cart_jog_speed_lbl.text != speed:
+        _cart_jog_speed_lbl.set_text(speed)
 
 
 def update_tables():
@@ -3782,7 +3823,8 @@ def _on_disconnect():
     sent the latest jog command. Other pages' jogs and ordinary queued programmes
     keep their own connections.
     """
-    page_core.browser_lost(_page, jog_core.let_go(_jog))
+    _lost_joint_jog, _lost_cart_jog = jog_core.let_go(_jog), cart_jog_core.let_go(_cart_jog)
+    page_core.browser_lost(_page, _lost_joint_jog or _lost_cart_jog)
 
 
 def _on_delete():
@@ -3814,7 +3856,8 @@ def _refresh_control_state():
     # page_core.refresh_control: who holds control (into _ctl_view), and control handed back once the dashboard has
     # been idle — never mid-jog (buttons AND the joystick), mid-programme or during a live RTI session, and only what
     # THIS connection actually holds. What the bar then shows: status_bar_core.control_values.
-    st, changed = page_core.refresh_control(_page, shared_data, jog_active=jog_core.held(_jog))
+    st, changed = page_core.refresh_control(_page, shared_data,
+                                           jog_active=jog_core.held(_jog) or cart_jog_core.held(_cart_jog))
     motion_settings_lbl.text = _motion_settings_text(st)
     if not changed:
         return

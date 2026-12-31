@@ -299,6 +299,10 @@ COMMAND_RULES = {
     # Jog actuation: START only in JOG mode (RTI ignores its jog_set outside JOG anyway). STOP is
     # allowed in any mode so a released jog button always halts motion, even if a mode change raced.
     "jog":         (IMMEDIATE, ["JOG"], None, False),
+    # The Cartesian jog (2026-12-30): the tool along a line or turning about its point. JOG mode and a HOMED arm (a
+    # pose means nothing otherwise, and the collision worker walks no line for it); RTI checks both again. Stopped
+    # and kept alive by jog_stop / jog_alive, as the joint jog.
+    "jog_cartesian": (IMMEDIATE, ["JOG"], None, True),
     "jog_stop":        (IMMEDIATE, None, None, False),
     "jog_alive":       (IMMEDIATE, None, None, False),     # executor-only: keeps this connection's jog going
     # Jog configuration — persistent on RTI's JOG handler, applied regardless of current mode.

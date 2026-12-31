@@ -17,6 +17,13 @@ command_executor. Every cycle (<self_collision><worker_hz>, 100 Hz):
      rti['sc_ray_done'], then rti['sc_ray_session']. RTI's jog plans its motion with Ruckig to ARRIVE at that length
      with zero speed: a jog comes to rest at the jog margin at any speed (2026-10-07, the user's rule; before, a
      triggered block + the jog's fixed braking rested it 5-22 mm away depending on the speed);
+  2b. while a CARTESIAN jog runs (2026-12-27; RTI's jog handler publishes its line: rti['jog_line_start'], the twist
+     rti['jog_line_twist'], rti['jog_line_setup'], for the same rti['jog_session']), it scouts the line ahead with
+     robotics/cart_jog_scout.py: the joints follow a curve there, so the free length is found by walking the line
+     with the jog's own tracking IK — up to a soft joint limit, the jog margin (the same rule and model as the ray),
+     a place where the tool could only crawl, or one the arm cannot move on from — and the speed limit along it.
+     Published as the ray's answer is (rti['sc_ray_free'] / 'sc_ray_done', then 'sc_ray_session'), with
+     rti['sc_line'] (why it ends, the grid) and rti['sc_line_speed'] (the speed table) written BEFORE them;
   3. rti['sc_heartbeat'] += 1. RTI's safety monitor turns a stalled heartbeat into SELF_COLLISION_STALE.
 
 The jaws (2026-10-07, S3f; <self_collision><jaws>): "swept" — the gripper file's pieces, each jaw over its whole stroke.
@@ -62,6 +69,7 @@ from utility.logger_setup import setup_logging                                  
 LOG_FILE = os.path.join(os.path.dirname(str(HIGH_LEVEL_LOG)), "self_collision.log")
 from config.cpu_cores import GENERAL_CPU_CORES                            # noqa: E402
 CORES = set(GENERAL_CPU_CORES)    # never RTI's core (3), nor the CAN core (2) — config/cpu_cores.py
+from robotics import cart_jog_scout                                      # noqa: E402  the Cartesian jog's line scan
 from robotics.jog import ray_soft_free                                   # noqa: E402  the jog's own soft-limit length
 STATS_EVERY_S = 60.0
 _stop = False
@@ -179,6 +187,60 @@ def ray_cycle(model, rti, joint_num, soft_lo, soft_hi, state) -> None:
                      f"{np.round(stop, 2).tolist()} deg, {jaws}")
 
 
+def line_cycle(model, rti, joint_num, line, state) -> None:
+    """One worker cycle of the Cartesian jog's line scan (robotics/cart_jog_scout.py). A new rti['jog_session'] whose
+    rti['jog_line_twist'] is a direction starts a scan of its line; each cycle advances it and publishes: the speed
+    table's changed places and rti['sc_line'] FIRST, then sc_ray_free and sc_ray_done, sc_ray_session LAST, so the
+    jog never pairs a session with another one's answer. The table is made for the share of the speed slider the
+    jog asks for (rti['jog_line_setup'][2]: the slider, or the share a moving tool is still slowing down from) and
+    made again when that changes, also after the scan has ended. `line` = {"tracker",
+    "lo", "hi", "vel", "acc", "crawl"}: this process's own LineTracker and the limits; state = {"session", "scan"}.
+    `model` is the one in use this cycle; a scan keeps the model (and the jaws) it started with."""
+    sess = float(rti["jog_session"][0])
+    if sess != state["session"]:
+        state["session"], state["scan"] = sess, None
+        twist = np.array(rti["jog_line_twist"][:6])
+        if float(np.dot(twist, twist)) > 0.25:            # a unit twist: a Cartesian jog (zeros: a joint ray, or none)
+            q0 = np.array(rti["jog_line_start"][:joint_num])
+            base = model.ray_start(q0, np.zeros(joint_num), 0.0)      # the escape rule's baseline, and the jaws now
+            state["scan"] = cart_jog_scout.line_start(
+                line["tracker"], q0, twist, float(rti["jog_line_setup"][0]), float(rti["jog_line_setup"][1]),
+                line["lo"], line["hi"], line["vel"], line["acc"], line["crawl"],
+                lambda q, _model=model, _base=base: _model.blocked_at(_base, q))
+            state["model"], state["published"], state["turns"] = model, False, not bool(np.any(twist[:3]))
+    scan = state["scan"]
+    if scan is None:
+        return
+    share = float(rti["jog_line_setup"][2])
+    share = min(max(share, 0.0), 1.0) if math.isfinite(share) else 0.0
+    if scan["done"] and state["published"] and share == scan["share"]:
+        return
+    was_done = scan["done"] and state["published"]
+    cart_jog_scout.line_advance(scan, share)
+    n, first = scan["n"], scan["changed_from"]
+    if first < n:
+        rti["sc_line_speed"][first:n] = scan["table"][first:n]
+    info = rti["sc_line"]
+    pair = next(iter(scan["hit"]), (-1, -1))
+    info[1], info[3], info[4], info[5], info[6] = scan["ds"], scan["share"], scan["joint"] + 1, pair[0], pair[1]
+    info[0], info[2] = scan["why"], n
+    rti["sc_ray_free"][0] = scan["s_free"]
+    rti["sc_ray_done"][0] = 1.0 if scan["done"] else 0.0
+    rti["sc_ray_session"][0] = sess
+    state["published"] = True
+    if scan["done"] and not was_done:
+        model = state["model"]
+        scale, unit = (math.degrees(1.0), "deg") if state["turns"] else (1e3, "mm")
+        what = cart_jog_scout.WHY_WORDS[scan["why"]]
+        if scan["why"] == cart_jog_scout.WHY_LIMIT:
+            what += f" (joint {scan['joint'] + 1})"
+        elif scan["why"] == cart_jog_scout.WHY_COLLISION:
+            what += " (" + ", ".join(f"{model.describe(a_, b_)} {1e3 * g_:.1f} mm" for (a_, b_), g_ in scan["hit"].items()) + ")"
+        stop = np.round(np.degrees(scan["q"]), 2).tolist()
+        logger.info(f"jog session {int(sess)}: the Cartesian line is free for {scale * scan['s_free']:.2f} {unit}, then: "
+                     f"{what}; stops at {stop} deg ({n} places of the speed table)")
+
+
 def main() -> int:
     setup_logging(LOG_FILE, log_to_console=False)
     try:
@@ -204,6 +266,8 @@ def main() -> int:
             time.sleep(1.0)
         return 0
 
+    from robotics.cart_jog_path import LineTracker
+    from utility.pinocchio_attach import attach_pinocchio
     from utility.robot_factory import create_robot
     from utility.self_collision import SelfCollisionModel, load_geometry
     try:
@@ -227,6 +291,23 @@ def main() -> int:
             measured = SelfCollisionModel(robot, robot_geo, tool_geo, policy, pairs, jaws="measured",
                                           jaw_band_m=float(policy["jaw_band_mm"]) / 1000.0)
 
+    # the Cartesian jog's line scan: this process's own forward kinematics (the same model RTI's jog tracks with) and
+    # the limits the jog handler has: the joints' ceilings, the soft limits, system.xml's crawl share
+    line = None
+    try:
+        tracker = LineTracker(attach_pinocchio(robot).pinocchio_fkine_and_jacob0, joint_num)
+
+        def _ceiling(key):                 # a limit the robot XML does not give = no limit, as the jog handler takes it
+            values = np.asarray(cfg[key], dtype=np.float64)[:joint_num]
+            return np.where(np.isnan(values), np.inf, values)
+
+        line = {"tracker": tracker, "vel": _ceiling("joint_velocity_limit"), "acc": _ceiling("joint_acceleration_limit"),
+                "lo": np.asarray(cfg["software_joint_limit_negative"], dtype=np.float64)[:joint_num],
+                "hi": np.asarray(cfg["software_joint_limit_positive"], dtype=np.float64)[:joint_num],
+                "crawl": float(_sys["jog_defaults"]["cartesian_crawl_share"])}
+    except Exception as e:
+        logger.error(f"no Cartesian jog: its line scan cannot be set up ({e}) — a Cartesian jog will wait and not move")
+
     period = 1.0 / float(policy["worker_hz"])
     planner_margin = float(policy["planner_margin_mm"]) / 1000.0
     soft_lo = np.asarray(cfg["software_joint_limit_negative"], dtype=np.float64)[:joint_num]
@@ -234,7 +315,9 @@ def main() -> int:
     logger.info(f"worker up: {model.geom.ngeoms} pieces, {model.n_pairs} pairs, {policy['worker_hz']:g} Hz, margins planner "
                  f"{1e3 * planner_margin:g} / jog {policy['jog_margin_mm']:g} / monitor {policy['monitor_margin_mm']:g} mm, jaws "
                  + (f"measured (band {policy['jaw_band_mm']:g} mm, else swept)" if measured is not None else "swept")
-                 + f", cores {sorted(CORES)}, log {os.path.relpath(LOG_FILE, _ROOT)}")
+                 + f", cores {sorted(CORES)}, log {os.path.relpath(LOG_FILE, _ROOT)}"
+                 + ("" if line is None else f"; Cartesian jog lines: scouted, they end below {100 * line['crawl']:g} % "
+                                             f"of the jog's top tool speed"))
 
     q = np.zeros(joint_num)
     homed_view = rti["joint_homed"]
@@ -247,6 +330,7 @@ def main() -> int:
     jaws_live = None                                      # the jaw source last logged: "measured" / "swept"
     cycle_ms, n_cycle = 0.0, 0
     ray_state = {"session": -1.0, "scan": None}       # the jog's ray being scanned
+    line_state = {"session": -1.0, "scan": None}      # the Cartesian jog's line being scanned
     cycle_times, next_stats = [], time.monotonic() + STATS_EVERY_S
     t_next = time.monotonic()
     while not _stop:
@@ -320,6 +404,8 @@ def main() -> int:
                 rti["sc_near_a"][0], rti["sc_near_b"][0], rti["sc_near_gap"][0], rti["sc_near_margin"][0] = near
         # 2. the jog's ray: how far it is free of the jog margin (RTI's jog plans its stop to arrive there)
         ray_cycle(active, rti, joint_num, soft_lo, soft_hi, ray_state)
+        if line is not None:
+            line_cycle(active, rti, joint_num, line, line_state)
         # 3. the heartbeat
         heartbeat += 1.0
         rti["sc_heartbeat"][0] = heartbeat
