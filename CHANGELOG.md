@@ -15,6 +15,33 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Added
 
+- The dashboard's Jog card has a **Cartesian step**: one press moves the tool ONE small step in a straight line, along
+  X, Y or Z (0.1, 1, 5 or 10 mm) or turning about them (0.1, 1 or 5 degrees), in the base frame or the tool's own
+  frame. The step is an ordinary `move_linear_rel_world` / `move_linear_rel_tool` in EXEC mode: the dashboard enters
+  EXEC by itself, the planner checks the step like any move (joint limits, zones, self-collision, singularities), and
+  a step that cannot be made is refused with the reason in words, with the arm where it was. The speed is 1 to 20 % (the
+  cap on every linear move). One step at a time: a press while the last step has not finished is refused, as is a
+  press while a block program runs, another client holds control, or the robot is not enabled and homed. With a
+  joint already outside its software limits (pushed there by hand in freedrive) the card names the joint, its angle
+  and its limits and sends nothing: a straight-line move cannot start from such a pose, and the joint jog brings the
+  joint back in. A button held for half a second repeats its step: step after step, each its own checked move that stops, until the button
+  is let go, the pointer leaves it, the browser's connection is lost, a step is refused or the robot is no longer
+  ready; the result line counts the steps. A tap is one step. Joint jogging is unchanged.
+- Tool speed limits for the moves along a Cartesian path (`move_linear` and its relative forms, the arcs, circles
+  and splines, blended chains of them, the dashboard's Cartesian step). The robot XML has `<exec_tool_limits>`:
+  `<speed>` (m/s) and `<turning_speed>` (rad/s), the most the tool travels and turns; 0 = no cap. A cap is a ceiling:
+  where the joints cannot supply it, the move is slower. `<safety><max_tcp_velocity>` stays the ceiling for the whole
+  machine and a cap above it is clamped with a warning. A move's `speed` in percent and the speed override work under
+  the cap; a `duration` shorter than the capped move is refused (`DURATION_INFEASIBLE`). Joint moves are not capped. A
+  single move with the `ruckig`, `trapezoid`, `quintic` or `s_curve` profile holds a cap exactly; a `toppra` move and
+  blended chains hold it to within about 2 %. Read at the command executor's start; the offline dry run plans with
+  the same values.
+- `tcp_speed`, a new per-move setting on the moves along a Cartesian path: the most the tool travels during that
+  move, in mm/s (`robot.move_linear(..., tcp_speed=50)`). It can lower the robot's cap for one move, never raise it,
+  and like the cap it is a ceiling: the move is slower where `speed`, the 20 % of the Cartesian moves or a joint
+  limit hold it lower. In a chain of blended moves each move keeps its own, and a corner takes the lower of the two
+  it joins. On a joint move it has no effect, which the reply's note says. A robot older than this release refuses
+  the setting as unknown (`BAD_OPTIONS`).
 - For simulators, on a PC with Linux and MuJoCo: `tools/sim_run.py --physics mujoco` runs the real runtime against an arm with
   gravity, inertia, friction and endstops. Its drives run the gains and limits the runtime sends them; the arm has to
   be homed, as the real one. `--pose` picks the pose it powers up in. Without the option the joints are ideal, as
@@ -38,6 +65,10 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Changed
 
+- PAR6's tool is held to 250 mm/s and 150 deg/s on the moves along a Cartesian path (`robots/PAR6.xml`
+  `<exec_tool_limits>`, see Added). At the 20 % these moves run at today the joints rarely supply that much, so most
+  programs do not change; a move with a `duration` that needs the tool faster is now refused
+  (`DURATION_INFEASIBLE`). The two values arrive with the update; write 0 for no cap.
 - The robot models are the pip package `source-robotics-descriptions` 4.0.0 (was 3.1.0), in `requirements.txt` and
   `requirements-lock.txt`. On a git checkout, run `.venv/bin/python -m pip install -r requirements.txt` after
   updating. The URDFs, meshes and joint frames the runtime reads are the same. The package's MuJoCo arms now carry
@@ -64,6 +95,15 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - PAR6's J3 has its real motor's rotor inertia, the same as J1 and J2 (`robots/PAR6.py`: 1.02e-5 kg·m² instead of 5.7e-6).
   J3's inertia feedforward rises by about 3 %, at most 0.012 Nm, and the external torque estimate uses the same value. The
   actuator file has it too. The freedrive walls follow a joint's inertia: J3's are about 5 % stiffer, J2's about 4 %, at most 12 %.
+- In freedrive a joint can be moved by hand at up to 2 x its speed limit before its drive brakes it (was 1.1 x: on
+  PAR6, J3 was braked above 110 deg/s and J6 above 248 deg/s; now 200 and 450 deg/s). Each drive has one speed limit
+  of its own for torque and PD modes (drive parameter 101), and the robot now sends it: the robot XML's
+  `<drive_pd_speed_limit>` at every start, when freedrive ends and to a drive that comes back, and the new optional
+  `<drive_freedrive_speed_limit>` while the arm is in freedrive. Each switch is read back: a drive that holds another
+  value is sent it again and, after three tries, raises `GAINS_MISMATCH_WARNING` (the limit is no longer part of
+  `DRIVE_SETTING_WARNING`). PD control keeps the 1.1 x limit, and a drive no longer needs the value saved in its
+  flash. A robot XML without the new tag keeps one limit in every mode, as before. In freedrive the live `OVERSPEED`
+  warning (1.2 x the speed limit, never a stop there) can now show before a drive brakes.
 
 ### Fixed
 
@@ -100,6 +140,14 @@ What changed in each version of the RCB runtime. The newest version is at the to
   program that asked for 5 Nm/rad got 5.8 and was told 5. The default stiffness an arm reports is now its own (PAR6:
   about 12, 80, 60, 5, 5 and 5 Nm/rad, up to about a fifth above or below). The gains in the robot file and the range a
   stiffness may have, in the drive's units, are as before.
+- `api_tests/76_external_torque.py --push`: the report of the hand-push capture also counted the 5 seconds the
+  recorder keeps from before the capture's start. The move to the start pose is in them, and the estimate's value at
+  rest changes across that move, so the report gave "peaks" (0.49 Nm on J2, 3.2 N at the tool) with nothing pushing.
+  It now looks at the push time only and lists every push it finds: when, how long, how many newtons, which way,
+  each joint's torque, and how far the estimate is from its resting level afterwards. Pushes to and fro without a
+  pause count as separate pushes. It also says how far the resting level itself moved between pushes (static
+  friction keeps part of the last push). With no push it says so. The prompt names the force a push needs (5-10 N:
+  a lighter one stays inside the joints' static friction).
 
 ## [5.3.0] - 2026-12-25
 

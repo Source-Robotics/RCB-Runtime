@@ -82,6 +82,40 @@ _DERIVED_JERK_FACTOR = 50.0   # accel reaches full scale in ~20 ms; see robots/P
 _DERIVED_TRQ_RATE_PER_TAU = 11.5   # torque-rate-to-peak-torque ratio; a motion-smoothness limit, well below the electrical ceiling
 
 
+def _exec_tool_limits(root: ET.Element, max_tcp_velocity: float) -> dict:
+    """Read <exec_tool_limits>: what the TOOL may do on EXEC's straight-line (Cartesian) moves.
+
+    The per-mode tier of the tool's limits, as <exec_limits> is of a joint's: <safety><max_tcp_velocity> is the
+    ceiling for the whole machine, this block is what EXEC's linear moves ask for within it. Returns
+
+        speed          m/s    the most the tool travels   (<speed>)
+        turning_speed  rad/s  the most the tool turns     (<turning_speed>)
+
+    0 = no cap: only the joint limits slow a linear move, as before the block existed. The rules of the per-mode
+    tier (_fill_mode_limit_defaults): a missing block or value takes the ceiling when one is set (so a set
+    <max_tcp_velocity> also caps the linear moves), a speed above the ceiling is clamped with a warning, and a value
+    that is no number or below 0 counts as missing, with a warning. The turning speed has no ceiling key.
+    """
+    block = root.find("exec_tool_limits")
+    out = {}
+    for tag in ("speed", "turning_speed"):
+        value = get_child_float(block, tag, 0.0)
+        if not (math.isfinite(value) and value >= 0.0):
+            logger.warning("robot XML <exec_tool_limits><%s> is %r, no number at or above 0 — read as not set.",
+                           tag, value)
+            value = 0.0
+        out[tag] = value
+    ceiling = float(max_tcp_velocity) if math.isfinite(max_tcp_velocity) and max_tcp_velocity > 0.0 else 0.0
+    if ceiling > 0.0:
+        if out["speed"] > ceiling:
+            logger.warning("robot XML <exec_tool_limits><speed> is %.4g m/s, above the ceiling "
+                           "<safety><max_tcp_velocity>=%.4g — clamped. A per-mode block can lower a limit, never "
+                           "raise it.", out["speed"], ceiling)
+        if out["speed"] <= 0.0 or out["speed"] > ceiling:
+            out["speed"] = ceiling
+    return out
+
+
 def _fill_motion_limit_defaults(cfg: dict) -> dict:
     """Fill any NaN acceleration / jerk / torque-rate limit with a derived value.
 
@@ -374,8 +408,35 @@ def _setpoint_run_on_ms(values: Iterable[float | None]) -> list[float]:
     return out
 
 
-# The highest <drive_pd_speed_limit> read, motor ticks/s: 61 motor turns a second, more than these motors turn
+# The highest <drive_pd_speed_limit> / <drive_freedrive_speed_limit> read, motor ticks/s: 61 motor turns a second,
+# more than these motors turn
 DRIVE_PD_SPEED_LIMIT_MAX = 1_000_000
+
+
+def _drive_speed_limits(normal: Iterable[float | None], freedrive: Iterable[float | None]) -> tuple:
+    """Each joint drive's own speed limit in torque and PD modes (its parameter 101), motor ticks/s: (the robot XML's
+    <drive_pd_speed_limit>, its <drive_freedrive_speed_limit>). RTI sends the first at its start, after a reconnect
+    and when freedrive ends, the second when freedrive starts (2026-12-26, utility/drive_speed_limit.py). Each a whole
+    number 0-DRIVE_PD_SPEED_LIMIT_MAX (0 = the drive holds none); missing -> NaN: not sent, the drive keeps its own;
+    anything else -> NaN with a warning. A freedrive value on a joint without <drive_pd_speed_limit> -> NaN with a
+    warning: RTI would not know what to send when freedrive ends."""
+    out = []
+    for tag, values in (("drive_pd_speed_limit", normal), ("drive_freedrive_speed_limit", freedrive)):
+        column = []
+        for i, v in enumerate(values):
+            v = float(v) if v is not None else float("nan")
+            if math.isfinite(v) and not (v == int(v) and 0 <= v <= DRIVE_PD_SPEED_LIMIT_MAX):
+                logger.warning("robot XML joint %d <%s> = %s is not a whole number 0-%d — not sent (the drive keeps "
+                               "its own)", i, tag, v, DRIVE_PD_SPEED_LIMIT_MAX)
+                v = float("nan")
+            column.append(v if math.isfinite(v) else float("nan"))
+        out.append(column)
+    for i, v in enumerate(out[1]):
+        if math.isfinite(v) and not (i < len(out[0]) and math.isfinite(out[0][i])):
+            logger.warning("robot XML joint %d has <drive_freedrive_speed_limit> but no <drive_pd_speed_limit> — not "
+                           "used (RTI would not know what to send when freedrive ends)", i)
+            out[1][i] = float("nan")
+    return out[0], out[1]
 
 
 def _drive_kept(values: Iterable[float | None], tag: str, highest: int) -> list[float]:
@@ -696,6 +757,8 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
 
     _collision_cn, _collision_co = _collision_nm(get_all_values(joints, 'contact_torque_nm'),
                                                  get_all_values(joints, 'collision_torque_nm'))
+    _speed_limit_pd, _speed_limit_free = _drive_speed_limits(get_all_values(joints, 'drive_pd_speed_limit'),
+                                                             get_all_values(joints, 'drive_freedrive_speed_limit'))
 
     cfg = {
         # ---- metadata ----
@@ -761,9 +824,11 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
                                                   'drive_load_d_current', 500),
         'motor_drive_encoder_table': _drive_kept(get_all_values(joints, 'drive_encoder_table'),
                                                  'drive_encoder_table', 1),
-        # ... and the drive's own speed limit in torque and PD modes, motor ticks/s (parameter 101; 2026-12-18)
-        'motor_drive_pd_speed_limit': _drive_kept(get_all_values(joints, 'drive_pd_speed_limit'),
-                                                  'drive_pd_speed_limit', DRIVE_PD_SPEED_LIMIT_MAX),
+        # The drive's own speed limit in torque and PD modes, motor ticks/s (parameter 101; checked from 2026-12-18,
+        # SENT since 2026-12-26: at RTI's start, after a reconnect and when freedrive ends), and the one RTI sends
+        # when freedrive starts; NaN = not sent
+        'motor_drive_pd_speed_limit': _speed_limit_pd,
+        'motor_drive_freedrive_speed_limit': _speed_limit_free,
         'motor_encoder':          get_all_values(joints, 'encoder'),
         'joint_limit_negative':             get_all_values(joints, 'joint_limit_negative'),
         'joint_limit_positive':             get_all_values(joints, 'joint_limit_positive'),
@@ -933,4 +998,5 @@ def load_full_robot_config(xml_path: str | Path, grippers_dir: str | Path | None
     # would make every comparison False and silently let a mode limit through unclamped.
     _fill_mode_limit_defaults(cfg)
     _fill_stop_limit_defaults(cfg)          # after both: its fallbacks are EXEC's resolved values
+    cfg['exec_tool_limits'] = _exec_tool_limits(root, cfg['safety']['max_tcp_velocity'])
     return cfg

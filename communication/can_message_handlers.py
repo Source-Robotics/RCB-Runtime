@@ -132,8 +132,13 @@ def handle_motor_reconnect(
     motor_speed_estimate_hz=None,
     motor_speed_estimate_kind=None,
     motor_setpoint_run_on_ms=None,
+    motor_pd_speed_limit=None,
 ):
     """Reload motor/gripper config when a CAN node recovers after being stale.
+
+    motor_pd_speed_limit (2026-12-26, utility/drive_speed_limit.py): each joint drive's own speed limit in torque and
+    PD modes IN FORCE (parameter 101, motor ticks/s, NaN = not sent) — the freedrive value while the arm is in
+    freedrive. A rebooted drive is back at what its flash holds, so the reload sends it again.
 
     motor_speed_estimate_hz (2026-12-01, TODO/gains_tuning_plan.md T8): the speed estimate in force per joint (Hz, NaN
     = not sent); motor_speed_estimate_kind (2026-12-03): its kind (parameter 50, NaN = not sent). A rebooted drive is
@@ -193,7 +198,7 @@ def handle_motor_reconnect(
                 _reload_motor(i, shared_data, Motor, joint_num, motor_watchdog_rate, vel,
                               cur, motor_KPP, motor_KP, motor_KD, motor_KPIQ, motor_KIIQ, motor_KPV,
                               motor_KIV, motor_voltage_limit, motor_speed_estimate_hz, motor_speed_estimate_kind,
-                              motor_setpoint_run_on_ms)
+                              motor_setpoint_run_on_ms, motor_pd_speed_limit)
             else:
                 g_vel, g_cur = gripper_velocity_limit, gripper_Ilim
                 sent = (limits_in_force or {}).get(i)
@@ -295,6 +300,27 @@ def send_setpoint_run_on(Motor, nodes, run_on_ms):
         ms = _given(run_on_ms, i)
         if ms is not None:
             Motor[i].Send_Parameter(PARAM_SETPOINT_RUN_ON, int(ms))
+            sent += 1
+    return sent
+
+
+# Parameter 101 (firmware 111): the speed above which the drive itself brakes its joint in torque and PD modes, motor
+# ticks/s (0 = none). One number per drive for both modes; a save stores it.
+PARAM_PD_SPEED_LIMIT = 101
+
+
+def send_pd_speed_limits(Motor, nodes, limits):
+    """Each joint in `nodes` its drive's own speed limit in torque and PD modes (parameter 101, `limits[i]`, whole
+    motor ticks/s; 2026-12-26, utility/drive_speed_limit.py): the value IN FORCE — the robot XML's
+    <drive_pd_speed_limit>, or its <drive_freedrive_speed_limit> while the arm is in freedrive; NaN / None = not sent,
+    the drive keeps its own. At RTI's start and after a joint's reconnect: a drive that lost power is back at what its
+    flash holds, and an RTI that stopped in freedrive left the freedrive value behind. One frame each, no answer: the
+    drive checks read it back. -> how many frames were sent."""
+    sent = 0
+    for i in nodes:
+        v = _given(limits, i)
+        if v is not None:
+            Motor[i].Send_Parameter(PARAM_PD_SPEED_LIMIT, int(v))
             sent += 1
     return sent
 
@@ -415,11 +441,13 @@ def _read_param_for_node(motors, communication, node_id, number, timeout_s, retr
 
 def _reload_motor(i, shared_data, Motor, joint_num, motor_watchdog_rate, motor_velocity_limit, motor_Ilim,
                   motor_KPP, motor_KP, motor_KD, motor_KPIQ, motor_KIIQ, motor_KPV, motor_KIV, motor_voltage_limit,
-                  motor_speed_estimate_hz=None, motor_speed_estimate_kind=None, motor_setpoint_run_on_ms=None):
+                  motor_speed_estimate_hz=None, motor_speed_estimate_kind=None, motor_setpoint_run_on_ms=None,
+                  motor_pd_speed_limit=None):
     """Re-send one joint's config after it recovered (handle_motor_reconnect's storm guard decides when): its speed
     estimate FIRST — Hz and kind (T8; the kind 2026-12-03: a rebooted drive is back at its own, the direct PLL at 60
     Hz, and the gains may be tuned for another) —, the config, then the current gains to both current loops; last its
-    setpoint run-on time (2026-12-10: a rebooted drive is back at 0)."""
+    setpoint run-on time (2026-12-10: a rebooted drive is back at 0) and its own speed limit in torque and PD modes
+    (2026-12-26: back at what its flash holds; the value in force is sent)."""
     send_speed_estimates(Motor, (i,), motor_speed_estimate_hz, motor_speed_estimate_kind)
     load_motor_configs(Motor,
                        joint_num=joint_num,
@@ -438,6 +466,7 @@ def _reload_motor(i, shared_data, Motor, joint_num, motor_watchdog_rate, motor_v
     send_brake_on_idle(Motor, (i,))      # a rebooted drive restores its SAVED brake-or-coast (firmware 110)
     request_board_ids(Motor, (i,))       # a swapped drive reports its own board (2026-11-16): read at the next homing
     send_setpoint_run_on(Motor, (i,), motor_setpoint_run_on_ms)   # parameter 94: RAM only, 0 after a reboot
+    send_pd_speed_limits(Motor, (i,), motor_pd_speed_limit)       # parameter 101: the value in force (2026-12-26)
     write_motor_config_to_shared(
         shared_data, joint_num,
         KPP=motor_KPP, KPV=motor_KPV, KIV=motor_KIV,

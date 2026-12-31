@@ -98,7 +98,9 @@ def load_configs():
                                            active_gripper=sysc["active_gripper"])
 
 
-# What a joint's drive keeps in its own flash and RTI only checks (utility/drive_checks.KEPT): the XML's key -> SimDrive's
+# What a joint's drive has saved in its own flash, the XML's key -> SimDrive's: the three settings RTI only checks
+# (utility/drive_checks.KEPT), and its speed limit in torque and PD modes, which RTI sends since 2026-12-26
+# (utility/drive_speed_limit.py) and an arm's drives have saved from before
 KEPT = {"motor_drive_anti_windup": "anti_windup", "motor_drive_load_d_current": "load_d_current",
         "motor_drive_encoder_table": "encoder_table", "motor_drive_pd_speed_limit": "pd_speed_limit"}
 

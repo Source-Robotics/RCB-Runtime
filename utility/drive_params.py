@@ -133,6 +133,10 @@ SETPOINT_RUN_ON_MAX_MS = 100
 # 96 (the overcurrent error) and 101 (the speed limit in torque and PD modes), also firmware 111: writable since 2026-12-08 (the
 # user: "we should be able to change them"; tried on J6). A drive that 96 trips is in error and no longer holds its joint: on a
 # joint that carries the arm (PAR6's J2 / J3) the arm then sinks. 94 and 96 are never stored by a save; 101 is.
+# RTI sends each JOINT its 101 since 2026-12-26 (the robot XML's <drive_pd_speed_limit>, in freedrive its
+# <drive_freedrive_speed_limit>: utility/drive_speed_limit.py). It stays in DRIVE_EDITABLE for a test, as 94: a value
+# written to the drive alone lasts until freedrive next starts or ends, RTI's next start or the drive's reconnect —
+# to change it for good, change the XML.
 DRIVE_EDITABLE = (76, 77, 49, 50, 51, 64, 74, 75, 105, 94, 96, 101, 58, 104, 61, 90, 91, 2, 3, 4, 5, 19, 81, 37, 38, 53, 46)
 # Writing one of these makes the MOTOR TURN BY ITSELF (43 the anti-cogging run, 52 the encoder table, 97 the whole
 # calibration, 98 the offset check: up to several motor turns). Never in DRIVE_EDITABLE: on an arm they hit something.
