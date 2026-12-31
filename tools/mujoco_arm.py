@@ -120,7 +120,7 @@ def load_arm(scene: str, actuator_file: str, contacts: bool = False, give: bool 
         model.actuator_forcelimited[a] = 1
         model.actuator_forcerange[a, 0] = -values["forcerange"][i]
         model.actuator_forcerange[a, 1] = values["forcerange"][i]
-    # The runtime feeds the arm's weight forward itself: a model that carries it too (the description package after 3.1.0)
+    # The runtime feeds the arm's weight forward itself: a model that carries it too (the description package from 4.0.0)
     # would carry it twice.
     model.body_gravcomp[:] = 0.0
     model.jnt_actgravcomp[:] = 0

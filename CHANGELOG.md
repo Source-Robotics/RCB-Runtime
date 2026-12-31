@@ -38,6 +38,11 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Changed
 
+- The robot models are the pip package `source-robotics-descriptions` 4.0.0 (was 3.1.0), in `requirements.txt` and
+  `requirements-lock.txt`. On a git checkout, run `.venv/bin/python -m pip install -r requirements.txt` after
+  updating. The URDFs, meshes and joint frames the runtime reads are the same. The package's MuJoCo arms now carry
+  their own weight and step at 0.25 ms; `--physics mujoco` and `tools/mujoco_arm.py` set both themselves, so the
+  simulated arm behaves as before. Nothing changes on the robot.
 - The speed filter the runtime ships with (`config/filters.xml`) is a plain `ema` 7 ms (was `dema` 16 ms, in 5.3.0
   only). At the end of a stop the `dema` filter read up to 2 deg/s in the wrong direction for about 60 ms, and the
   external torque estimate follows the direction of the speed: its false reading after a stop rose (J4 in a recorded
@@ -54,7 +59,7 @@ What changed in each version of the RCB runtime. The newest version is at the to
   speed range: full torque up to about 80 deg/s, about three quarters of it at 90. The actuator file has four new,
   optional values per joint; a file without them has the torque limit alone, as before. Nothing changes on the robot.
 - For simulators: `tools/mujoco_arm.py` and `--physics mujoco` switch off the gravity compensation a robot model has of its
-  own, as the models after `source-robotics-descriptions` 3.1.0 do. The runtime's feedforward carries the arm.
+  own, as the models of `source-robotics-descriptions` 4.0.0 do. The runtime's feedforward carries the arm.
   Nothing changes on the robot.
 - PAR6's J3 has its real motor's rotor inertia, the same as J1 and J2 (`robots/PAR6.py`: 1.02e-5 kg·m² instead of 5.7e-6).
   J3's inertia feedforward rises by about 3 %, at most 0.012 Nm, and the external torque estimate uses the same value. The
