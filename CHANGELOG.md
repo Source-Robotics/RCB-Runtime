@@ -13,6 +13,17 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ## [Unreleased]
 
+### Added
+
+- `api_tests/87_linear_speed.py`: the test for straight-line moves (`move_linear`) at speed, on the arm or in the
+  simulator. Five straight lines and three turns of the tool in place, in several places of the workspace, each on a
+  ladder of speeds that starts slow, with the move, its reverse and a stop half way. It checks that the tool moved what
+  was asked and stayed on its line, that the tool and every joint kept their speed limits, that every joint tracked
+  within its limit and that no error or motion warning came up; the stopping distance and time are printed.
+  `--plan` prints where the tool goes and how fast without a robot, `--selftest` checks the judging itself. While
+  linear moves are held to 20 % of the joint speed limits, only the ladder's 20 % step runs. Its recordings
+  (`temp_data/linear_speed/`) count towards the test recordings' disk budget.
+
 ## [5.4.0] - 2026-12-31
 
 ### Added
