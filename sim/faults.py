@@ -23,9 +23,10 @@ from utility import sim_mode
 ACTIVITY = os.path.join("temp_data", "sim", "logs", "activity_rti.log")
 ORDER = ("node_lost", "drive_fault", "drive_flags", "reply_loss", "drive_reboot", "hand_push", "push_through",
          "runaway", "tracking_lag", "hold_buzz", "joint_swing", "homing_false_stall", "executor_lost", "estop",
-         "gripper_hold", "stop_after_executor_restart", "motors_off_with_error", "gripper_swap", "rti_lost")
-# motors_off_with_error after everything that moves: an arm with weight (--physics mujoco) sinks into itself there, and the
-# planner refuses to move out of that; gripper_swap homes it again.
+         "stop_after_executor_restart", "gripper_hold", "motors_off_with_error", "gripper_swap", "rti_lost")
+# gripper_hold and motors_off_with_error after everything that moves: they switch the motors off, an arm with weight
+# (--physics mujoco) sinks into itself there, and the planner refuses a move that brings its links closer still
+# (2027-01-01: gripper_hold ran before stop_after_executor_restart, whose move was refused); gripper_swap homes it anew.
 # The disturbances (a hand, a runaway, a lag, a buzz, an obstacle) are the ideal joints': not with --physics mujoco
 IDEAL_ONLY = ("hand_push", "push_through", "runaway", "tracking_lag", "hold_buzz", "joint_swing", "homing_false_stall")
 ARMS = os.path.join("temp_data", "sim", "data", "homing_arms.json")    # the simulated arm table (project_paths)
