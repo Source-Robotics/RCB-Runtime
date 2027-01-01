@@ -24,6 +24,22 @@ What changed in each version of the RCB runtime. The newest version is at the to
   linear moves are held to 20 % of the joint speed limits, only the ladder's 20 % step runs. Its recordings
   (`temp_data/linear_speed/`) count towards the test recordings' disk budget.
 
+### Fixed
+
+- Small and slow straight-line moves (`move_linear`, `move_linear_rel_world`, `move_linear_rel_tool`, the arcs,
+  circles and splines, the dashboard's Cartesian step) are planned exactly. Before, the planned path followed the
+  line up to 0.05 mm and 0.125 deg behind, so:
+  - a 0.1 deg step did not move the arm at all, and the card still said "done"; a 0.1 mm step moved 0.05 to 0.06 mm;
+    a 1 deg step 0.88 to 0.99 deg;
+  - every such move ended up to 0.05 mm and 0.12 deg short of what was asked;
+  - on a slow move the commanded position stood still for a tick or more and then jumped (up to 0.3 deg of a joint in
+    one tick on a slow turn of the tool).
+
+  Now a move ends where it was asked (within 0.002 mm and 0.002 deg as planned) and its commanded position moves in
+  every tick. The planned joint angles of such a move differ from before by up to that lag (0.05 deg on a line,
+  0.3 deg on a turn of the tool in place); its duration stays the same or changes by one tick (4 ms). Planning a
+  Cartesian move takes about 5 % longer. Joint moves are unchanged.
+
 ## [5.4.0] - 2026-12-31
 
 ### Added

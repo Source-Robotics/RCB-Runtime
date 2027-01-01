@@ -201,17 +201,23 @@ class SeededIKPathSolver:
 
     def _solve_dls_sample(self, target_pose, q0, low, high, iterations=None):
         """Damped least squares from q0, at most dls_max_step_rad per step. A path sample (iterations None) gets the
-        path budget, dls_iterations, exactly as before. A single target (solve_pose) passes its own, larger budget and
+        path budget, dls_iterations, and always takes at least one step. A single target (solve_pose) passes its own,
+        larger budget, may end at once when q0 is already there, and
         stops early once the error has not shrunk for DLS_STALL_STEPS steps (a joint limit or a local minimum: more
         steps change nothing)."""
         q = np.asarray(q0, dtype=np.float64)[:self.joint_num].copy()
         damping = self.config.dls_damping
         max_step = self.config.dls_max_step_rad
         best_err, since_better = np.inf, 0
+        # A PATH sample takes at least one step before the "already there" exit below may end it. Its seed is the
+        # previous sample's answer, and on a slow path that is within the exit's quarter of the tolerances (0.05 mm,
+        # 0.125 deg) of the new pose: handed back unchanged, the path stood still for a tick or two and then jumped,
+        # ended up to that far short, and a move smaller than it (a 0.1 deg step) did not move at all (2027-01-01).
+        stepped = bool(iterations)
 
         for _ in range(int(iterations) if iterations else self.config.dls_iterations):
             err = self._cartesian_error_vector(q, target_pose)
-            if (np.linalg.norm(err[:3]) <= self.pose_translation_tolerance * 0.25
+            if (stepped and np.linalg.norm(err[:3]) <= self.pose_translation_tolerance * 0.25
                     and np.linalg.norm(err[3:]) <= self.pose_rotation_tolerance * 0.25):
                 return q
             if iterations:
@@ -242,6 +248,7 @@ class SeededIKPathSolver:
                 return q
 
             q = q + dq
+            stepped = True
             if low is not None:
                 q = np.minimum(np.maximum(q, low), high)
 
