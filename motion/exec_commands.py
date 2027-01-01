@@ -352,8 +352,8 @@ class MotionOptions:
              `speed`. Cannot override physics: too short => DURATION_INFEASIBLE.
       tcp_speed: MOVES ALONG A CARTESIAN PATH ONLY (move_linear, the arcs, circles, splines and
              their relative forms). The most the TOOL travels during this move, in mm/s, above 0.
-             A ceiling, not a promise: the move is slower where `speed`, the Cartesian 20 % or a
-             joint limit hold it lower. A preference under the robot XML's
+             A ceiling, not a promise: the move is slower where `speed` or a joint limit hold it
+             lower. A preference under the robot XML's
              <exec_tool_limits><speed>: it can lower that cap for one move, never raise it. A
              `duration` shorter than the capped move is refused (DURATION_INFEASIBLE). It does not
              limit how fast the tool TURNS (that is the XML's <turning_speed>). On a joint move

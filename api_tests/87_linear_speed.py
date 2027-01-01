@@ -3,10 +3,11 @@
 TODO/cartesian_step_jog_and_limits_plan.md B5).
 
 A straight-line move keeps the TOOL under the robot XML's <exec_tool_limits> (PAR6: 250 mm/s, 150 deg/s), and the
-planner also holds it to a share of the joint speed limits (motion/trajectory_planner.py
-CARTESIAN_MOVE_MAX_SPEED_SCALE: 20 % since the first hardware tests). This is the arm test asked for before that
-share is raised: straight lines and turns in place in several places of the workspace, on a speed ladder that starts
-slow, judged on the robot's own telemetry (the `tracking` recipe) through the arm's model.
+planner can also hold it to a share of the joint speed limits (motion/trajectory_planner.py
+CARTESIAN_MOVE_MAX_SPEED_SCALE: 20 % from the first hardware tests until 2027-01-01, 100 % = no cap since). This is
+the arm test for straight-line moves at speed: straight lines and turns in place in several places of the
+workspace, on a speed ladder that starts slow, judged on the robot's own telemetry (the `tracking` recipe) through
+the arm's model.
 
 Places (--places; each a start in JOINT angles and one relative move, so the test is the same on every run):
   side       300 mm sideways (+y)             reach      160 mm away from the base (+x)

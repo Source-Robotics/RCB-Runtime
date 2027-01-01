@@ -134,16 +134,16 @@ def _report_duration(elapsed, blend, cartesian):
     longer than that because the "settled" completion policy waits for the arm to
     come to rest at the end.
 
-    Cartesian moves are additionally capped by the planner at
-    CARTESIAN_MOVE_MAX_SPEED_SCALE (0.20), so --speed above 20% has NO effect on a
-    Cartesian path — worth knowing before you conclude a blend is slow.
+    Until 2027-01-01 the planner capped Cartesian moves at 20 % (CARTESIAN_MOVE_MAX_SPEED_SCALE);
+    since then --speed acts in full on a straight-line path (arcs, circles and splines keep 20 %),
+    so durations noted before that date at a --speed above 20 were measured at 20 %.
     """
     label = f"blend={blend:g}mm" if blend > 0 else "blend=0 (sharp corners)"
     print(f"  -> {label}: {elapsed:.2f}s wall clock "
           f"(includes the 'settled' wait at the end)")
     if cartesian:
-        print("     note: Cartesian speed is capped at 20% by the planner "
-              "(CARTESIAN_MOVE_MAX_SPEED_SCALE), regardless of --speed.")
+        print("     note: a straight-line path runs at the --speed asked (the planner's 20% cap "
+              "on these moves went on 2027-01-01).")
 
 
 def _run_rectangle(robot, args):

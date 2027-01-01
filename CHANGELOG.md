@@ -24,6 +24,30 @@ What changed in each version of the RCB runtime. The newest version is at the to
   linear moves are held to 20 % of the joint speed limits, only the ladder's 20 % step runs. Its recordings
   (`temp_data/linear_speed/`) count towards the test recordings' disk budget.
 
+### Changed
+
+- **Straight-line moves are no longer held to 20 % speed. A program whose straight-line moves give no `speed`, or a
+  `speed` above 20, now moves up to five times faster: check it before you run it.** Until now the robot ran every
+  move along a Cartesian path at no more than 20 % of the joint speed limits, whatever `speed` said, and answered a
+  higher `speed` with the note "capped to 20 %". Now `speed` acts in full on a straight-line move (`move_linear`,
+  `move_linear_rel_world`, `move_linear_rel_tool`, chains of them, G-code), as it does on a joint move:
+  - a move with `speed=50` runs at 50 %; a move with no `speed` runs at 100 % (or at what `set_joint_speed` set);
+  - the tool stays under the robot's tool speed limits (PAR6: 250 mm/s, 150 deg/s) and the move's `tcp_speed`, and
+    every joint under its own limits, as before;
+  - to keep a program as it was, give its straight-line moves `speed=20` (or lower), or a `tcp_speed`;
+  - commands streamed into a moving chain (the rolling buffer, G-code) are spliced only while a move is long enough:
+    short straight moves at a high `speed` are sent whole, and the arm stops between them;
+  - a `duration` on a straight-line move with `profile="trapezoid"` can land up to about 1.5 % early (3.95 s for
+    4.0 s measured); the other profiles land within 0.05 s as before.
+
+  **Arcs, circles and splines keep the 20 %** (and the note): above it the robot refused fast curves
+  (`ACCEL_LIMIT_VIOLATION`: a 10 mm circle from 40 %, a 30 mm circle at 100 %), and a curve gains no time from a
+  higher `speed`, because its time is set by the acceleration limits.
+
+  Not changed: the dashboard's Cartesian step (its speed slider still ends at 20 %), the block editor's straight-line
+  block (its speed field still starts at 20), joint moves and the continuous Cartesian jog. `api_tests/17` (its
+  Cartesian legs) and `api_tests/67` (its straight line) now ask for the 20 % they always ran at.
+
 ### Fixed
 
 - Small and slow straight-line moves (`move_linear`, `move_linear_rel_world`, `move_linear_rel_tool`, the arcs,

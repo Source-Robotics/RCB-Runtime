@@ -57,8 +57,8 @@ def move_linear(self, x: float, y: float, z: float, rx: float, ry: float, rz: fl
         ValueError: `angle_unit` is neither `"rad"` nor `"deg"`.
 
     Note:
-        Moves along a Cartesian path run at no more than 20 % of the speed
-        limit; a higher `speed` has no further effect.
+        `tcp_speed` and the robot's own tool speed limits are ceilings: the
+        tool goes slower where `speed` or a joint limit holds it lower.
 
     Examples:
         >>> x, y, z, rx, ry, rz = robot.get_pose()
