@@ -22,6 +22,11 @@ What changed in each version of the RCB runtime. The newest version is at the to
   within its limit and that no error or motion warning came up; the stopping distance and time are printed.
   `--plan` prints where the tool goes and how fast without a robot, `--selftest` checks the judging itself. Its
   recordings (`temp_data/linear_speed/`) count towards the test recordings' disk budget.
+- `api_tests/88_curve_speed.py`: the same kind of test for arcs, circles and splines: circles of 2 to 30 mm radius,
+  an arc that turns the tool and a spline that tilts it, each on a ladder of speeds that starts at 5 %, run forwards and
+  back, with a stop half way on the longer ones. It checks that the tool stayed on the true curve and that no joint was
+  commanded beyond its acceleration limit or with a jolt, besides the checks of the straight-line test. Somebody else's
+  Stop, or a move the robot refuses, ends the whole run. Speeds above the 20 % that curves are held to are left out.
 
 ### Changed
 
@@ -50,7 +55,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
 - **Small arcs and circles, and splines that bend or turn the tool, are faster at the same `speed`: check a program
   that uses them before you run it.** The acceleration a bend needs is now part of the plan: the robot picks the speed
   along the curve that the joints' acceleration limits allow, never above `speed`. Before, a check failed afterwards
-  and the move was planned again at 70, 50, 35 and 25 %, or refused. At `speed=20`:
+  and the move was planned again at 70, 50, 35 and 25 %, or refused. At `speed=20`, in one
+  place of the workspace (the times depend on where the arm is):
 
   | Move | Before | Now |
   | --- | --- | --- |
