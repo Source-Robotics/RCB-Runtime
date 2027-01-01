@@ -31,15 +31,19 @@ first. A rung above the planner's share is not run (it would repeat the rung at 
 Tool speeds: the commanded one from the commanded joint speeds through the arm's model, the real one from the measured
 joint angles over 12 ticks. Printed, not judged: the share of a move's ticks in which the position command stood still
 (a slow path is commanded in steps: motion/ik_path.py keeps its last answer within 0.05 mm / 0.125 deg).
-The ladder ends at a place with the first rung that fails a check; a latched robot error ends the run (it is left
-for you to read: the script never clears errors and never homes).
+The ladder ends at a place with the first rung that fails a check, and the next place begins. The whole RUN ends, with
+no further move, when a Stop that is not this script's ends a move, when the planner refuses a move, when a joint move
+does not run, when a robot error latches or the arm leaves EXEC. What it found is left for you to read: the script
+never clears errors and never homes. Ctrl-C stops the arm along its path and ends the run.
 
-Before: the arm ENABLED, homed, error-free, the speed override at 100 %; nothing changed in the planner since the
-executor started (refused otherwise: the robot would plan with other code than this test reads). The script goes to
-the standby pose and to each start with joint moves at --start-speed, each checked against the table (the arm's
-lowest point at least 50 mm above the surface it stands on), enters EXEC, and at the end puts back the mode, the
-telemetry recipe and the payload it found. THE SWEEP IS YOURS TO CHECK against the cell: --plan prints every tool
-point, the arm's lowest point and each rung's planned speed, with no robot. With a part in the gripper: --payload KG
+Before: the arm ENABLED, homed, error-free, no aborted program, the speed override at 100 %; nothing changed in the
+planner since the executor started (the robot would plan with other code than this test reads); the robot's telemetry
+arriving on this computer (refused otherwise, before any motion: as shipped the robot sends it to itself, so run this
+on the robot). The script goes to the standby pose, FROM WHEREVER THE ARM IS, and to each start with joint moves at
+--start-speed, each checked against the table only (the arm's lowest point at least 50 mm above the surface it stands
+on), enters EXEC, and at the end puts back the mode, the telemetry recipe and the payload it found. THE SWEEP IS YOURS
+TO CHECK against the cell: --plan prints, with no robot, the tool points of the straight-line moves, the arm's lowest
+point and each rung's planned speed (not the joint moves' tool points). With a part in the gripper: --payload KG
 (declared with set_payload for the run; put the part in the gripper first).
 
 Without a robot (refused while the robot on the same computer is ENABLED: planning there can slow its control loop,
@@ -94,6 +98,7 @@ SHARE_OVER = 0.02               # a joint's commanded speed may read this far ov
 SPEED_WINDOW = 12               # ticks: the real tool's speed is read over this many (a whole number of steps of a
                                 # position command that moves every 2nd, 3rd, 4th or 6th tick; see tool_twists)
 MAX_OFF_MM, MAX_OFF_DEG = 2.0, 1.0   # the REAL tool's distance from its line and its other turn: --max-off-*
+STATUS_WAIT_S = 1.0             # the robot's first status and telemetry packets arrive within this, or nothing moves
 STOP_REST_S = 2.0               # at rest this long after stop() at the latest
 SHORT_M, SHORT_RAD = 1e-3, math.radians(0.5)    # a stop "before the end": this much of the move is left
 CLEARANCE_M = 0.050             # the arm's lowest point above the table over everything this test moves through
@@ -408,8 +413,9 @@ def show_plan(places, rungs, share):
     if box:
         points = np.vstack(box)
         low, high = points.min(axis=0), points.max(axis=0)
-        print(f"\nThe whole test keeps the tool point inside x {low[0]:.0f}..{high[0]:.0f}, y {low[1]:.0f}.."
-              f"{high[1]:.0f}, z {low[2]:.0f}..{high[2]:.0f} mm (the base's axes; the table is z = 0).")
+        print(f"\nThe straight-line moves keep the tool point inside x {low[0]:.0f}..{high[0]:.0f}, y {low[1]:.0f}.."
+              f"{high[1]:.0f}, z {low[2]:.0f}..{high[2]:.0f} mm (the base's axes; the table is z = 0). The joint "
+              f"moves, to the standby pose from wherever the arm is and between the places, are not in it.")
     print(f"\n87 --plan: {'ALL PASS' if not fails else f'{len(fails)} FAILED'}")
     return 1 if fails else 0
 
@@ -538,17 +544,17 @@ def selftest():
 
 # ------------------------------------------------------------------------------------------------ on the robot
 def planner_changed_since_start(host):
-    """A refusal when motion/trajectory_planner.py changed after the executor on this machine started (the robot
-    plans with the code it loaded, this test reads the file), else None. Not checked for a robot on another host."""
+    """A refusal when the planner's files changed after the executor on this machine started (the robot plans with the
+    code it loaded, this test reads the files), else None. Not checked for a robot on another host."""
     if host not in ("127.0.0.1", "localhost"):
         return None
     import psutil
     started = [p.info["create_time"] for p in psutil.process_iter(["cmdline", "create_time"])
                if any("command_executor.py" in part for part in (p.info["cmdline"] or []))]
-    changed = os.path.getmtime(os.path.join(ROOT, "motion", "trajectory_planner.py"))
-    if started and changed > min(started):
-        return ("REFUSED: motion/trajectory_planner.py changed after the executor started: restart the executor "
-                "(tools/restart_gui_and_executor.sh) so the robot plans with the code this test reads")
+    for name in ("trajectory_planner.py", "cartesian_paths.py", "ik_path.py"):
+        if started and os.path.getmtime(os.path.join(ROOT, "motion", name)) > min(started):
+            return (f"REFUSED: motion/{name} changed after the executor started: restart the executor "
+                    "(tools/restart_gui_and_executor.sh) so the robot plans with the code this test reads")
     return None
 
 
@@ -610,7 +616,7 @@ def record(run, name, send, half_way=None):
 def robot_checks(run, name, seen, failures):
     """The checks on what the robot itself said about a move: it ran, no error latched, still in EXEC, no motion
     warning. Other new warnings are printed, not judged."""
-    status = run["robot"].get_status()
+    status = run["robot"].status()                              # the pushed one: get_status() has no err / errors
     motion = sorted(k for k in seen if any(word in k for word in MOTION_WARNINGS))
     other = sorted(seen - set(motion))
     if other:
@@ -655,6 +661,7 @@ def run_rung(run, place, rung):
         tag = f"{name} {rung:g}% {label}"
         d, seen, _, failures = record(run, tag, lambda m=move: robot.move_linear_rel_world(*m, angle_unit="deg",
                                                                                            speed=rung))
+        note_stop(run, failures)
         results, num = judge_move(tag, d, run["fk"], direction, length, turn, limits, rung, max_off)
         passed &= report(results + robot_checks(run, tag, seen, failures))
         numbers[label] = num
@@ -678,41 +685,47 @@ def run_rung(run, place, rung):
 
     d, seen, stop_tick, failures = record(run, tag, lambda: robot.move_linear_rel_world(*there, angle_unit="deg",
                                                                                         speed=rung), half_way)
+    note_stop(run, failures, half_way=True, stop_tick=stop_tick)
     results, num = judge_stop(tag, d, run["fk"], direction, length, turn, limits, stop_tick, max_off)
     passed &= report(results + robot_checks(run, tag, seen, failures))
     numbers["stop"] = num
     if num is not None:
         print(f"    {tag}: from {num['speed_at_stop']:.0f} {num['unit']}/s at rest in {num['stop_distance']:.1f} "
               f"{num['unit']} and {num['stop_time_s']:.2f} s")
-    if not robot.status().get("err"):
-        passed &= joint_move(run, start, f"{name}: back to its start")
-    return passed, numbers
+    return to_start(run, start, f"{name}: back to its start") and passed, numbers
 
 
 def run_place(run, place, rungs):
-    """One place's ladder -> the highest rung that passed (0 = none). run["summary"] gets every rung's numbers."""
+    """One place's ladder. run["summary"] gets every rung's numbers, run["best"] the highest rung that passed (0 =
+    none)."""
     name, start = place[0], place[1]
+    run["best"][name] = 0.0
     print(f"\n{name}")
-    best = 0.0
-    if not joint_move(run, start, f"{name}: to its start"):
-        return best
+    if not to_start(run, start, f"{name}: to its start"):
+        return
     for rung in rungs:
         passed, numbers = run_rung(run, place, rung)
         run["summary"].setdefault(name, {})[f"{rung:g}"] = dict(numbers, passed=bool(passed))
         if not passed:
             print(f"    {name}: the ladder ends here at this place ({rung:g} % failed a check)")
-            break
-        best = rung
-    return best
+            return
+        run["best"][name] = rung
 
 
 def start_refusal(robot, share, rungs, host):
     """Why the run cannot start (a text), or None."""
-    status = robot.get_status()
-    if status.get("state") != "ENABLED" or status.get("homed") is not True or status.get("err"):
+    until = time.monotonic() + STATUS_WAIT_S
+    while not robot.status().get("mode") and time.monotonic() < until:      # empty until the first status is in
+        time.sleep(0.05)
+    status = robot.status()
+    if status.get("err"):
+        return f"REFUSED: the robot reports an error: {status.get('errors')}"
+    if status.get("motion_aborted"):
+        return f"REFUSED: the last program was aborted ({status['motion_aborted'].get('message')}): clear errors first"
+    if status.get("state") != "ENABLED" or status.get("homed") is not True:
         return (f"REFUSED: the arm must be ENABLED, homed and error-free (state={status.get('state')} "
-                f"homed={status.get('homed')} err={status.get('err')})")
-    override = robot.status().get("speed_override")
+                f"homed={status.get('homed')})")
+    override = status.get("speed_override")
     if override is not None and abs(float(override) - 100.0) > 1e-6:
         return f"REFUSED: the speed override is {override} %: set it to 100 first (set_speed_override(100))"
     if not rungs:
@@ -720,9 +733,83 @@ def start_refusal(robot, share, rungs, host):
     return planner_changed_since_start(host)
 
 
+def telemetry_arrives(cap):
+    """True as soon as a packet of the tracking recipe is in; after STATUS_WAIT_S without one the refusal is printed
+    and it is False."""
+    until = time.monotonic() + STATUS_WAIT_S
+    while time.monotonic() < until:
+        if cap.last_tick() is not None:
+            return True
+        time.sleep(0.05)
+    print("REFUSED: no telemetry with the tracking fields arrives on this computer's UDP port 30003. As shipped the "
+          "robot sends it to itself: run this on the robot, with no other program subscribed to it. Nothing moved.")
+    return False
+
+
+def note_stop(run, failures, half_way=False, stop_tick=None):
+    """After a recorded move: a Stop that is not this script's ends the run (it latches nothing: only the failed move
+    tells). `half_way`: the move this script stops itself, at `stop_tick` (None: it ended before that)."""
+    if half_way and stop_tick is None:
+        run["ended"] = "a move ended before this script's stop half way was sent (somebody else's Stop?)"
+    elif not half_way and any(str(f.get("code")) == "STOPPED" for f in failures):
+        run["ended"] = "a Stop that is not this script's ended a move"
+
+
+def must_end(run):
+    """True when no further move may be sent; the reason is printed and kept in run["ended"]."""
+    if run["ended"] is None:
+        status = run["robot"].status()
+        aborted = status.get("motion_aborted")
+        if status.get("err"):
+            run["ended"] = f"the robot reports an error: {status.get('errors')}"
+        elif aborted:
+            run["ended"] = f"the robot refused or aborted a move: {aborted.get('code')}: {aborted.get('message')}"
+        elif status.get("mode") != "EXEC":
+            run["ended"] = f"the robot left EXEC (it is in {status.get('mode')})"
+    if run["ended"] is not None and not run["told"]:
+        run["told"] = True
+        print(f"\n{run['test']}: the run ends here, nothing more is moved: {run['ended']}")
+    return run["ended"] is not None
+
+
+def to_start(run, target_deg, what):
+    """joint_move, when the run may go on; when it does not run (refused, failed, somebody's Stop) the run ends."""
+    if must_end(run):
+        return False
+    if joint_move(run, target_deg, what):
+        return True
+    run["ended"] = f"a joint move did not run to its end ({what})"
+    return False
+
+
+def put_back(run, moving, mode, recipe, payload=None):
+    """The end of a run: with `moving` the arm is stopped first (along its path, holding; a plain mode change would
+    abort the program instead), then the recipe, the payload (mass, centre of mass; None: this run declared none) and
+    the mode as they were. Nothing is cleared."""
+    robot = run["robot"]
+
+    def attempt(what, action):
+        try:
+            action()
+        except Exception as exc:                                # noqa: BLE001
+            print(f"!!! could not {what} ({exc})")
+
+    err = bool(robot.status().get("err"))
+    if moving and not err:
+        attempt("stop the arm: use the E-stop if it still moves", lambda: robot.stop(wait=True))
+    run["cap"].stop()
+    attempt(f"put back the telemetry recipe {recipe!r}", lambda: robot.set_recipe(recipe))
+    if payload is not None:
+        attempt(f"put back the payload {payload!r}", lambda: robot.set_payload(*payload))
+    if mode in ("IDLE", "JOG", "EXEC") and not err:
+        attempt(f"put back the mode {mode!r}", lambda: jog86.to_mode(robot, mode))
+    attempt("disconnect", robot.disconnect)
+
+
 def run_live(args, places, rungs):
     """--go: the ladder on the robot. Exit code 0 / 1 / 2."""
     from robotclient import RobotClient
+    from robotclient.exceptions import RobotError
     from _tracking_common import Capture, to_arrays
     from utility import table_check
     fk, cfg, n = jog86.model()
@@ -738,52 +825,53 @@ def run_live(args, places, rungs):
         return 2
     before = robot.status()
     mode_before, recipe_before = before.get("mode"), before.get("recipe") or "standard"
-    payload_before = before.get("payload") or {}
+    declared = before.get("payload") or {}
+    payload_before = (float(declared.get("mass", 0.0)), tuple(declared.get("com") or (0, 0, 0)))
     os.makedirs(RAW_DIR, exist_ok=True)
     run = {"robot": robot, "cap": Capture(), "to_arrays": to_arrays, "fk": fk, "n": n, "args": args,
            "limits": limits_of(cfg, n), "max_off": (args.max_off_mm / 1000.0, math.radians(args.max_off_deg)),
-           "table": table_check.load_model(), "vector": np.zeros(3), "summary": {},
-           "stamp": time.strftime("%Y%m%d_%H%M%S", time.gmtime()),
+           "table": table_check.load_model(), "vector": np.zeros(3), "summary": {}, "best": {},
+           "test": "87", "ended": None, "told": False, "stamp": time.strftime("%Y%m%d_%H%M%S", time.gmtime()),
            "known": {str(e) for e in (before.get("errors") or [])}}
     robot.set_recipe("tracking")
+    if not telemetry_arrives(run["cap"]):
+        put_back(run, False, None, recipe_before)
+        return 2
     skipped = [r for r in rungs if r not in run_rungs]
     print(f"87: run {run['stamp']}; places {', '.join(p[0] for p in places)}; rungs "
           f"{', '.join(f'{r:g}' for r in run_rungs)} %; the tool limits {run['limits']['tool_v'] * 1e3:g} mm/s, "
           f"{math.degrees(run['limits']['tool_w']):g} deg/s; payload "
-          f"{args.payload if args.payload is not None else payload_before.get('mass', 0.0)} kg")
+          f"{args.payload if args.payload is not None else payload_before[0]} kg")
     if skipped:
         print(f"    NOT RUN: the rungs {', '.join(f'{r:g}' for r in skipped)} %: the planner holds a straight-line "
               f"move to {share * 100:g} % of the joint speed limits, so they would repeat that rung")
-    best = {}
+    moving = True
     try:
         if args.payload is not None:
             robot.set_payload(args.payload, args.payload_com)
         jog86.to_mode(robot, "EXEC")
-        if joint_move(run, START_POSE_DEG, "the standby pose"):
-            for place in places:
-                best[place[0]] = run_place(run, place, run_rungs)
-                if robot.status().get("err"):
-                    print("\n87: a robot error is latched: the run ends here (nothing is cleared)")
-                    break
-            if not robot.status().get("err"):
-                joint_move(run, START_POSE_DEG, "the standby pose, at the end")
+        to_start(run, START_POSE_DEG, "the standby pose")
+        for place in places:
+            if must_end(run):
+                break
+            run_place(run, place, run_rungs)
+        to_start(run, START_POSE_DEG, "the standby pose, at the end")
+        moving = False
+    except KeyboardInterrupt:
+        run["ended"] = "interrupted"
+    except RobotError as exc:
+        run["ended"] = f"{type(exc).__name__}: {exc}"
     finally:
-        run["cap"].stop()
-        try:
-            robot.set_recipe(recipe_before)
-            if args.payload is not None:
-                robot.set_payload(float(payload_before.get("mass", 0.0)), tuple(payload_before.get("com") or (0, 0, 0)))
-            if mode_before in ("IDLE", "JOG", "EXEC") and not robot.status().get("err"):
-                jog86.to_mode(robot, mode_before)
-        except Exception as exc:                                # noqa: BLE001
-            print(f"!!! could not put back the recipe / payload / mode ({exc}): they were {recipe_before!r}, "
-                  f"{payload_before!r}, {mode_before!r}")
-        robot.disconnect()
+        put_back(run, moving, mode_before, recipe_before, payload_before if args.payload is not None else None)
+    if run["ended"] is not None:
+        must_end(run)                                           # says why, if it was not said yet
+    check("the run went through to its end", run["ended"] is None, run["ended"] or "")
     with open(os.path.join(RAW_DIR, f"{run['stamp']}_summary.json"), "w", encoding="utf-8") as fh:
         json.dump({"run": run["stamp"], "planner_share": share, "rungs": run_rungs, "payload_kg": args.payload,
-                   "highest_rung_passed": best, "places": run["summary"], "failed": fails}, fh, indent=1)
+                   "highest_rung_passed": run["best"], "ended": run["ended"], "places": run["summary"],
+                   "failed": fails}, fh, indent=1)
     print("\nThe highest rung that passed, per place: "
-          + ", ".join(f"{name} {rung:g} %" for name, rung in best.items()))
+          + ", ".join(f"{name} {rung:g} %" for name, rung in run["best"].items()))
     print(f"87: {'ALL PASS' if not fails else f'{len(fails)} FAILED'} (temp_data/linear_speed/{run['stamp']}_*)")
     return 1 if fails else 0
 
@@ -820,7 +908,7 @@ def local_robot_state(timeout=1.0):
                 if not chunk:
                     break
                 buf += chunk
-            reply = json.loads(buf.split(b"\n")[0].decode())
+            reply = json.loads(buf.partition(b"\n")[0].decode())
             data = reply.get("data", reply)
             return data.get("state") or data.get("robot_state")
     except (OSError, ValueError):
@@ -861,12 +949,14 @@ def main():
     except ValueError as exc:
         print(f"REFUSED: {exc}")
         return 2
-    if (not names or any(x not in known for x in names) or not rungs or rungs != sorted(set(rungs))
+    if (not names or any(x not in known for x in names) or len(set(names)) != len(names)
+            or not rungs or rungs != sorted(set(rungs))
             or not all(1.0 <= r <= 100.0 for r in rungs) or len(args.payload_com) != 3
             or not 1.0 <= args.start_speed <= 30.0 or not (args.max_off_mm > 0.0 and args.max_off_deg > 0.0)
             or (args.plan_cap is not None and not 0.0 < args.plan_cap <= 1.0)):
-        print("REFUSED: --places from " + ",".join(known) + "; --rungs rising, each 1-100; --payload-com X,Y,Z; "
-              "--start-speed 1-30; --max-off-mm and --max-off-deg above 0; --plan-cap above 0, at most 1")
+        print("REFUSED: --places from " + ",".join(known) + ", each once; --rungs rising, each 1-100; "
+              "--payload-com X,Y,Z; --start-speed 1-30; --max-off-mm and --max-off-deg above 0; --plan-cap above 0, "
+              "at most 1")
         return 2
     places = [known[x] for x in names]
     if args.selftest or args.plan or args.plan_cap is not None:

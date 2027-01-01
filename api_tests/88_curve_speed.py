@@ -88,7 +88,6 @@ ROUND = (0.7, 1.3)              # a real circle's width, both ways across, as a 
 REST_RAD = math.radians(0.3)    # the real tool's other turn where it rests
 STOP_MIN_S = 1.5                # a shorter move has no stop half way: the smooth stop takes about as long
 REF_POSES = 1000                # samples of the true curve it is judged against
-TELEMETRY_WAIT_S = 1.0          # the robot's packets arrive within this, or nothing moves
 SEARCH_AHEAD_M, SEARCH_BACK_M = 5e-3, 1e-3      # how far along the curve from the last row the next one is looked for
 RUNGS = (5.0, 10.0, 20.0, 30.0, 40.0, 55.0, 70.0, 85.0, 100.0)
 # name, kind, and the move from its own start along the BASE axes, in mm and deg: a circle's centre and its plane's
@@ -506,70 +505,6 @@ def selftest():
 
 
 # ------------------------------------------------------------------------------------------------ on the robot
-def start_refusal(robot, share, rungs, host):
-    """Why the run cannot start (a text), or None."""
-    until = time.monotonic() + TELEMETRY_WAIT_S
-    while not robot.status().get("mode") and time.monotonic() < until:      # empty until the first status is in
-        time.sleep(0.05)
-    status = robot.status()
-    if status.get("err"):
-        return f"REFUSED: the robot reports an error: {status.get('errors')}"
-    if status.get("motion_aborted"):
-        return f"REFUSED: the last program was aborted ({status['motion_aborted'].get('message')}): clear errors first"
-    return lin87.start_refusal(robot, share, rungs, host) or planner_changed_since_start(host)
-
-
-def must_end(run):
-    """True when no further move may be sent; the reason is printed and kept in run["ended"]."""
-    if run["ended"] is None:
-        status = run["robot"].status()
-        aborted = status.get("motion_aborted")
-        if status.get("err"):
-            run["ended"] = f"the robot reports an error: {status.get('errors')}"
-        elif aborted:
-            run["ended"] = f"the robot refused or aborted a move: {aborted.get('code')}: {aborted.get('message')}"
-        elif status.get("mode") != "EXEC":
-            run["ended"] = f"the robot left EXEC (it is in {status.get('mode')})"
-    if run["ended"] is not None and not run["told"]:
-        run["told"] = True
-        print(f"\n88: the run ends here, nothing more is moved: {run['ended']}")
-    return run["ended"] is not None
-
-
-def to_start(run, what):
-    """The joint move to the start pose; when it does not run (refused, failed, somebody's Stop) the run ends."""
-    if must_end(run):
-        return False
-    if lin87.joint_move(run, START_POSE_DEG, what):
-        return True
-    run["ended"] = "a joint move to the start pose did not run to its end"
-    return False
-
-
-def telemetry_arrives(cap):
-    """True as soon as a packet of the tracking recipe is in, False after TELEMETRY_WAIT_S."""
-    until = time.monotonic() + TELEMETRY_WAIT_S
-    while time.monotonic() < until:
-        if cap.last_tick() is not None:
-            return True
-        time.sleep(0.05)
-    return False
-
-
-def planner_changed_since_start(host):
-    """A refusal when the planner's files changed after the executor on this machine started, else None."""
-    if host not in ("127.0.0.1", "localhost"):
-        return None
-    import psutil
-    started = [p.info["create_time"] for p in psutil.process_iter(["cmdline", "create_time"])
-               if any("command_executor.py" in part for part in (p.info["cmdline"] or []))]
-    for name in ("trajectory_planner.py", "cartesian_paths.py", "ik_path.py"):
-        if started and os.path.getmtime(os.path.join(ROOT, "motion", name)) > min(started):
-            return (f"REFUSED: motion/{name} changed after the executor started: restart the executor "
-                    "(tools/restart_gui_and_executor.sh) so the robot plans with the code this test reads")
-    return None
-
-
 def run_rung(run, curve, rung):
     """One rung of one curve: there, back and (unless --no-stop, or too short) the stop -> (every check passed, its
     numbers)."""
@@ -580,8 +515,7 @@ def run_rung(run, curve, rung):
     for label, move in (("there", there), ("back", back)):
         tag = f"{name} {rung:g}% {label}"
         d, seen, _, failures = lin87.record(run, tag, lambda m=move: send(robot, m, rung))
-        if any(str(f.get("code")) == "STOPPED" for f in failures):
-            run["ended"] = "a Stop that is not this script's ended a move"
+        lin87.note_stop(run, failures)
         results, num = judge_move(tag, d, run["fk"], move, limits, rung, max_off)
         passed = lin87.report(results + lin87.robot_checks(run, tag, seen, failures))
         numbers[label] = num
@@ -607,15 +541,14 @@ def run_rung(run, curve, rung):
 
     tag = f"{name} {rung:g}% stop"
     d, seen, stop_tick, failures = lin87.record(run, tag, lambda: send(robot, there, rung), half_way)
-    if stop_tick is None:
-        run["ended"] = "a move ended before this script's stop half way was sent (somebody else's Stop?)"
+    lin87.note_stop(run, failures, half_way=True, stop_tick=stop_tick)
     results, num = judge_stop(tag, d, run["fk"], there, limits, stop_tick, max_off)
     passed = lin87.report(results + lin87.robot_checks(run, tag, seen, failures))
     numbers["stop"] = num
     if num is not None:
         print(f"    {tag}: from {num['speed_at_stop_mm_s']:.0f} mm/s at rest in {num['stop_distance_mm']:.1f} mm and "
               f"{num['stop_time_s']:.2f} s")
-    return to_start(run, f"{name}: back to the start") and passed, numbers
+    return lin87.to_start(run, START_POSE_DEG, f"{name}: back to the start") and passed, numbers
 
 
 def run_curve(run, curve, rungs):
@@ -624,7 +557,7 @@ def run_curve(run, curve, rungs):
     name = curve[0]
     run["best"][name] = 0.0
     print(f"\n{name}")
-    if not to_start(run, f"{name}: to the start"):
+    if not lin87.to_start(run, START_POSE_DEG, f"{name}: to the start"):
         return
     for rung in rungs:
         passed, numbers = run_rung(run, curve, rung)
@@ -633,27 +566,6 @@ def run_curve(run, curve, rungs):
             print(f"    {name}: the ladder ends here for this curve ({rung:g} % failed a check)")
             return
         run["best"][name] = rung
-
-
-def put_back(run, moving, mode, recipe):
-    """The end of a run: with `moving` the arm is stopped first (along its path, holding; a plain mode change would
-    abort the program instead), then the recipe and the mode as they were. Nothing is cleared."""
-    robot = run["robot"]
-
-    def attempt(what, action):
-        try:
-            action()
-        except Exception as exc:                                # noqa: BLE001
-            print(f"!!! could not {what} ({exc})")
-
-    err = bool(robot.status().get("err"))
-    if moving and not err:
-        attempt("stop the arm: use the E-stop if it still moves", lambda: robot.stop(wait=True))
-    run["cap"].stop()
-    attempt(f"put back the telemetry recipe {recipe!r}", lambda: robot.set_recipe(recipe))
-    if mode in ("IDLE", "JOG", "EXEC") and not err:
-        attempt(f"put back the mode {mode!r}", lambda: jog86.to_mode(robot, mode))
-    attempt("disconnect", robot.disconnect)
 
 
 def run_live(args, curves, rungs):
@@ -668,7 +580,7 @@ def run_live(args, curves, rungs):
     interrupt_on_hangup()
     robot = RobotClient(sync=False)
     robot.connect(args.host, args.port)
-    refusal = start_refusal(robot, share, run_rungs, args.host)
+    refusal = lin87.start_refusal(robot, share, run_rungs, args.host)
     if refusal or n != len(START_POSE_DEG):
         print(refusal or f"REFUSED: this test's start pose is for a {len(START_POSE_DEG)}-joint arm (this one has {n})")
         robot.disconnect()
@@ -679,14 +591,12 @@ def run_live(args, curves, rungs):
     run = {"robot": robot, "cap": Capture(), "to_arrays": to_arrays, "fk": fk, "n": n, "args": args,
            "limits": limits_of(cfg, n), "max_off": (args.max_off_mm / 1000.0, math.radians(args.max_off_deg)),
            "table": table_check.load_model(), "vector": np.zeros(3), "summary": {}, "best": {},
-           "ended": None, "told": False, "stamp": "curve_" + time.strftime("%Y%m%d_%H%M%S", time.gmtime()),
+           "test": "88", "ended": None, "told": False,
+           "stamp": "curve_" + time.strftime("%Y%m%d_%H%M%S", time.gmtime()),
            "known": {str(e) for e in (before.get("errors") or [])}}
     robot.set_recipe("tracking")
-    if not telemetry_arrives(run["cap"]):
-        print("REFUSED: no telemetry with the tracking fields arrives on this computer's UDP port 30003. As shipped "
-              "the robot sends it to itself: run this on the robot, with no other program subscribed to it. Nothing "
-              "moved.")
-        put_back(run, False, None, recipe_before)
+    if not lin87.telemetry_arrives(run["cap"]):
+        lin87.put_back(run, False, None, recipe_before)
         return 2
     skipped = [r for r in rungs if r not in run_rungs]
     print(f"88: run {run['stamp']}; curves {', '.join(c[0] for c in curves)}; rungs "
@@ -699,19 +609,19 @@ def run_live(args, curves, rungs):
         jog86.to_mode(robot, "EXEC")
         for curve in curves:
             run_curve(run, curve, run_rungs)
-            if must_end(run):
+            if lin87.must_end(run):
                 break
         else:
-            to_start(run, "the start pose, at the end")
+            lin87.to_start(run, START_POSE_DEG, "the start pose, at the end")
         moving = False
     except KeyboardInterrupt:
         run["ended"] = "interrupted"
     except RobotError as exc:
         run["ended"] = f"{type(exc).__name__}: {exc}"
     finally:
-        put_back(run, moving, mode_before, recipe_before)
+        lin87.put_back(run, moving, mode_before, recipe_before)
     if run["ended"] is not None:
-        must_end(run)                                           # says why, if it was not said yet
+        lin87.must_end(run)                                           # says why, if it was not said yet
     check("the run went through to its end", run["ended"] is None, run["ended"] or "")
     with open(os.path.join(lin87.RAW_DIR, f"{run['stamp']}_summary.json"), "w", encoding="utf-8") as fh:
         json.dump({"run": run["stamp"], "planner_share": share, "rungs": run_rungs, "highest_rung_passed": run["best"],

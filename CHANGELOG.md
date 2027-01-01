@@ -19,14 +19,15 @@ What changed in each version of the RCB runtime. The newest version is at the to
   simulator. Five straight lines and three turns of the tool in place, in several places of the workspace, each on a
   ladder of speeds that starts slow, with the move, its reverse and a stop half way. It checks that the tool moved what
   was asked and stayed on its line, that the tool and every joint kept their speed limits, that every joint tracked
-  within its limit and that no error or motion warning came up; the stopping distance and time are printed.
+  within its limit and that no error or motion warning came up; the stopping distance and time are printed. Somebody
+  else's Stop, or a move the robot refuses, ends the whole run.
   `--plan` prints where the tool goes and how fast without a robot, `--selftest` checks the judging itself. Its
   recordings (`temp_data/linear_speed/`) count towards the test recordings' disk budget.
 - `api_tests/88_curve_speed.py`: the same kind of test for arcs, circles and splines: circles of 2 to 30 mm radius,
   an arc that turns the tool and a spline that tilts it, each on a ladder of speeds that starts at 5 %, run forwards and
   back, with a stop half way on the longer ones. It checks that the tool stayed on the true curve and that no joint was
-  commanded beyond its acceleration limit or with a jolt, besides the checks of the straight-line test. Somebody else's
-  Stop, or a move the robot refuses, ends the whole run. Speeds above the 20 % that curves are held to are left out.
+  commanded beyond its acceleration limit or with a jolt, besides the checks of the straight-line test. Speeds
+  above the 20 % that curves are held to are left out.
 
 ### Changed
 
