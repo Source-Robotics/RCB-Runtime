@@ -20,9 +20,8 @@ What changed in each version of the RCB runtime. The newest version is at the to
   ladder of speeds that starts slow, with the move, its reverse and a stop half way. It checks that the tool moved what
   was asked and stayed on its line, that the tool and every joint kept their speed limits, that every joint tracked
   within its limit and that no error or motion warning came up; the stopping distance and time are printed.
-  `--plan` prints where the tool goes and how fast without a robot, `--selftest` checks the judging itself. While
-  linear moves are held to 20 % of the joint speed limits, only the ladder's 20 % step runs. Its recordings
-  (`temp_data/linear_speed/`) count towards the test recordings' disk budget.
+  `--plan` prints where the tool goes and how fast without a robot, `--selftest` checks the judging itself. Its
+  recordings (`temp_data/linear_speed/`) count towards the test recordings' disk budget.
 
 ### Changed
 
@@ -40,15 +39,40 @@ What changed in each version of the RCB runtime. The newest version is at the to
   - a `duration` on a straight-line move with `profile="trapezoid"` can land up to about 1.5 % early (3.95 s for
     4.0 s measured); the other profiles land within 0.05 s as before.
 
-  **Arcs, circles and splines keep the 20 %** (and the note): above it the robot refused fast curves
-  (`ACCEL_LIMIT_VIOLATION`: a 10 mm circle from 40 %, a 30 mm circle at 100 %), and a curve gains no time from a
-  higher `speed`, because its time is set by the acceleration limits.
+  **Arcs, circles and splines keep the 20 %** (and the note) until they have run faster on an arm: with the cap
+  off, the robot refused fast small curves (`ACCEL_LIMIT_VIOLATION`: a 10 mm circle at 100 %, a 2 mm circle from
+  40 %). The cause is fixed (see "Fixed" and the next entry).
 
   Not changed: the dashboard's Cartesian step (its speed slider still ends at 20 %), the block editor's straight-line
   block (its speed field still starts at 20), joint moves and the continuous Cartesian jog. `api_tests/17` (its
   Cartesian legs) and `api_tests/67` (its straight line) now ask for the 20 % they always ran at.
 
+- **Small arcs and circles, and splines that bend or turn the tool, are faster at the same `speed`: check a program
+  that uses them before you run it.** The acceleration a bend needs is now part of the plan: the robot picks the speed
+  along the curve that the joints' acceleration limits allow, never above `speed`. Before, a check failed afterwards
+  and the move was planned again at 70, 50, 35 and 25 %, or refused. At `speed=20`:
+
+  | Move | Before | Now |
+  | --- | --- | --- |
+  | circle, 30 mm and 10 mm radius | 4.98 s, 1.61 s | the same |
+  | circle, 5 mm radius | 1.55 s | 0.87 s |
+  | circle, 2 mm radius | 1.30 s | 0.46 s |
+  | circle, 1.5 mm radius | refused | 0.41 s |
+  | 60 mm spline that tilts the tool 10 deg and back | 13.5 s | 3.5 s |
+  | the same with 20 deg | refused | 5.1 s |
+
+  A higher `speed` no longer makes a curve take longer; the exception is `profile="toppra"` on a bend as tight as 2 to
+  3 mm. A lower `accel` lowers the speed in a bend too. A `duration` shorter than the bend allows is refused
+  (`DURATION_INFEASIBLE`). `samples` never gives an arc or a circle fewer than one pose per 15 deg.
+
 ### Fixed
+
+- Arcs, circles and splines are smooth. The planner led the tool along short straight pieces (about 2 mm) between
+  the points of the curve, so the commanded speed changed direction at the end of every piece: a jump in the joints'
+  commanded acceleration every 2 mm of path (a 10 mm circle at `speed=20`: 111 % of a joint's acceleration limit,
+  now 41 %). The tool now follows the curve itself, its orientation too. It stays within 0.001 mm of a circle; the
+  straight pieces were 0.05 mm inside a 10 mm circle, 0.2 mm inside a 2 mm one and 0.35 mm inside an arc under 4 mm
+  long.
 
 - Small and slow straight-line moves (`move_linear`, `move_linear_rel_world`, `move_linear_rel_tool`, the arcs,
   circles and splines, the dashboard's Cartesian step) are planned exactly. Before, the planned path followed the
@@ -61,7 +85,7 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
   Now a move ends where it was asked (within 0.002 mm and 0.002 deg as planned) and its commanded position moves in
   every tick. The planned joint angles of such a move differ from before by up to that lag (0.05 deg on a line,
-  0.3 deg on a turn of the tool in place); its duration stays the same or changes by one tick (4 ms). Planning a
+  0.3 deg on a turn of the tool in place); a straight-line move takes as long as before, to one tick (4 ms). Planning a
   Cartesian move takes about 5 % longer. Joint moves are unchanged.
 
 ## [5.4.0] - 2026-12-31

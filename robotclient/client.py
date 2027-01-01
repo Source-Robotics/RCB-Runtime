@@ -5437,9 +5437,10 @@ class RobotClient:
         Note:
             Blending does not apply: `blend` must be 0, and the move starts and ends
             at rest.
-            A curve that would exceed an acceleration limit is slowed down, to
-            25 % of `speed` at most, before it fails; with `duration` set it is
-            not slowed.
+            The speed along the curve is held to what the joints' acceleration
+            limits allow in its tightest bend, so on a small curve a higher
+            `speed` may change nothing; a lower `accel` lowers it. A `duration`
+            shorter than the bend allows is refused.
             `tcp_speed` and the robot's own tool speed limits are ceilings: the
             tool goes slower where `speed` or a joint limit holds it lower.
 
@@ -5525,9 +5526,10 @@ class RobotClient:
         Note:
             Blending does not apply: `blend` must be 0, and the move starts and ends
             at rest.
-            A curve that would exceed an acceleration limit is slowed down, to
-            25 % of `speed` at most, before it fails; with `duration` set it is
-            not slowed.
+            The speed along the curve is held to what the joints' acceleration
+            limits allow in its tightest bend, so on a small curve a higher
+            `speed` may change nothing; a lower `accel` lowers it. A `duration`
+            shorter than the bend allows is refused.
             `tcp_speed` and the robot's own tool speed limits are ceilings: the
             tool goes slower where `speed` or a joint limit holds it lower.
 
@@ -5611,9 +5613,10 @@ class RobotClient:
         Note:
             Blending does not apply: `blend` must be 0, and the move starts and ends
             at rest.
-            A curve that would exceed an acceleration limit is slowed down, to
-            25 % of `speed` at most, before it fails; with `duration` set it is
-            not slowed.
+            The speed along the curve is held to what the joints' acceleration
+            limits allow in its tightest bend, so on a small curve a higher
+            `speed` may change nothing; a lower `accel` lowers it. A `duration`
+            shorter than the bend allows is refused.
             `tcp_speed` and the robot's own tool speed limits are ceilings: the
             tool goes slower where `speed` or a joint limit holds it lower.
 
@@ -5701,9 +5704,10 @@ class RobotClient:
         Note:
             Blending does not apply: `blend` must be 0, and the move starts and ends
             at rest.
-            A curve that would exceed an acceleration limit is slowed down, to
-            25 % of `speed` at most, before it fails; with `duration` set it is
-            not slowed.
+            The speed along the curve is held to what the joints' acceleration
+            limits allow in its tightest bend, so on a small curve a higher
+            `speed` may change nothing; a lower `accel` lowers it. A `duration`
+            shorter than the bend allows is refused.
             `tcp_speed` and the robot's own tool speed limits are ceilings: the
             tool goes slower where `speed` or a joint limit holds it lower.
 
@@ -5793,9 +5797,10 @@ class RobotClient:
         Note:
             Blending does not apply: `blend` must be 0, and the move starts and ends
             at rest.
-            A curve that would exceed an acceleration limit is slowed down, to
-            25 % of `speed` at most, before it fails; with `duration` set it is
-            not slowed.
+            The speed along the curve is held to what the joints' acceleration
+            limits allow in its tightest bend, so on a small curve a higher
+            `speed` may change nothing; a lower `accel` lowers it. A `duration`
+            shorter than the bend allows is refused.
             `tcp_speed` and the robot's own tool speed limits are ceilings: the
             tool goes slower where `speed` or a joint limit holds it lower.
 
@@ -5884,9 +5889,10 @@ class RobotClient:
         Note:
             Blending does not apply: `blend` must be 0, and the move starts and ends
             at rest.
-            A curve that would exceed an acceleration limit is slowed down, to
-            25 % of `speed` at most, before it fails; with `duration` set it is
-            not slowed.
+            The speed along the curve is held to what the joints' acceleration
+            limits allow in its tightest bend, so on a small curve a higher
+            `speed` may change nothing; a lower `accel` lowers it. A `duration`
+            shorter than the bend allows is refused.
             `tcp_speed` and the robot's own tool speed limits are ceilings: the
             tool goes slower where `speed` or a joint limit holds it lower.
 
@@ -5972,9 +5978,10 @@ class RobotClient:
         Note:
             Blending does not apply: `blend` must be 0, and the move starts and ends
             at rest.
-            A curve that would exceed an acceleration limit is slowed down, to
-            25 % of `speed` at most, before it fails; with `duration` set it is
-            not slowed.
+            The speed along the curve is held to what the joints' acceleration
+            limits allow in its tightest bend, so on a small curve a higher
+            `speed` may change nothing; a lower `accel` lowers it. A `duration`
+            shorter than the bend allows is refused.
             `tcp_speed` and the robot's own tool speed limits are ceilings: the
             tool goes slower where `speed` or a joint limit holds it lower.
 
@@ -6064,9 +6071,10 @@ class RobotClient:
         Note:
             Blending does not apply: `blend` must be 0, and the move starts and ends
             at rest.
-            A curve that would exceed an acceleration limit is slowed down, to
-            25 % of `speed` at most, before it fails; with `duration` set it is
-            not slowed.
+            The speed along the curve is held to what the joints' acceleration
+            limits allow in its tightest bend, so on a small curve a higher
+            `speed` may change nothing; a lower `accel` lowers it. A `duration`
+            shorter than the bend allows is refused.
             `tcp_speed` and the robot's own tool speed limits are ceilings: the
             tool goes slower where `speed` or a joint limit holds it lower.
 
@@ -6155,9 +6163,10 @@ class RobotClient:
         Note:
             Blending does not apply: `blend` must be 0, and the move starts and ends
             at rest.
-            A curve that would exceed an acceleration limit is slowed down, to
-            25 % of `speed` at most, before it fails; with `duration` set it is
-            not slowed.
+            The speed along the curve is held to what the joints' acceleration
+            limits allow in its tightest bend, so on a small curve a higher
+            `speed` may change nothing; a lower `accel` lowers it. A `duration`
+            shorter than the bend allows is refused.
             `tcp_speed` and the robot's own tool speed limits are ceilings: the
             tool goes slower where `speed` or a joint limit holds it lower.
 
