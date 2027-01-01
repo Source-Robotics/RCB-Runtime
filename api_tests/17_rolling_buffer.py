@@ -134,8 +134,8 @@ def main():
                         "previous one is still executing. Too large and the move ends "
                         "before the next arrives (you'll see the tail get committed); "
                         "too small and they all batch-blend instead of splicing. "
-                        "Default 0.35s (joint) / 0.8s (Cartesian — those moves are "
-                        "~3x longer because of the 20%% speed cap).")
+                        "Default 0.35s (joint) / 0.8s (Cartesian — those moves run at "
+                        "20%% by default and are ~3x longer).")
     p.add_argument("--cartesian", action="store_true",
                    help="stream move_linear_rel_world legs instead of move_joints. The "
                         "Cartesian continuation pays an IK solve, so it gets its own "
@@ -177,8 +177,13 @@ def main():
     # The shared defaults (speed=10%, timeout=20s) are wrong for this test: five 30-degree
     # legs at 10% is 32s of motion, so wait_idle gives up before the arm finishes. They
     # also make the splice pointless — at a crawl there is no corner speed worth keeping.
-    p.set_defaults(speed=40.0, timeout=180.0)
+    # The Cartesian legs keep 20%: what they always ran at under the planner's old cap on Cartesian moves (gone
+    # 2027-01-01), and what --gap's default and docs/blending.md's splice timings were measured at. A --speed given
+    # on the command line acts in full.
+    p.set_defaults(speed=None, timeout=180.0)
     args = p.parse_args()
+    if args.speed is None:
+        args.speed = 20.0 if args.cartesian else 40.0
     if args.gap is None:
         args.gap = 0.8 if args.cartesian else 0.35
     if args.blend_mm is None:
@@ -249,8 +254,8 @@ def main():
         legs = [(0.0, (-s if i % 2 == 0 else s), s * 0.2) for i in range(args.legs)]
         print(f"\nStreaming {len(legs)} CARTESIAN legs ({args.leg_mm:.0f}mm), one every "
               f"{args.gap:.2f}s — {mode}")
-        print("  Cartesian speed is capped at 20% by the planner, so these moves are LONG "
-              "(~3s each) — hence the bigger --gap.")
+        print(f"  Cartesian legs at {args.speed:g}% speed (the default 20%: ~3s each, LONG) "
+              "— hence the bigger --gap.")
         for i, leg in enumerate(legs):
             print(f"  [{i + 1}] dy={leg[1] * 1000:+.0f}mm dz={leg[2] * 1000:+.0f}mm")
         send = lambda leg: robot.move_linear_rel_world(leg[0], leg[1], leg[2],

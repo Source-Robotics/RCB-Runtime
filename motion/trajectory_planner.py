@@ -194,9 +194,9 @@ class TrajectoryPlanner(Thread):
     # continuation must run IK (75ms p95) where a joint one does not (15ms). A single
     # margin sized for Cartesian would give SPLICE_MIN_BODY_S = 0.5s, which stops the
     # JOINT lane splicing plenty of perfectly good moves — sizing for the slow lane
-    # silently disables the fast one. (Measured: Cartesian moves are long anyway — the
-    # 20% speed cap makes even a 50mm move 3.0s, with 1.3s of body — so 0.5s costs it
-    # nothing.)
+    # silently disables the fast one. (Measured under the 20% Cartesian speed cap of the
+    # time: even a 50mm move took 3.0s, with 1.3s of body — so 0.5s cost it nothing. With
+    # the cap gone since 2027-01-01 a fast short move has less body: docs/blending.md.)
     #
     # RE-DERIVED after the first streaming run on hardware, where the deadline fired with
     # 13 samples of runway left instead of the 30-sample margin — ~68ms late.
@@ -344,7 +344,18 @@ class TrajectoryPlanner(Thread):
     # slowly and a status code that flickers, so neither is trusted on a single sample.
     GRIPPER_POSITION_TOLERANCE = 5   # raw 0-255 units; "close enough" counts as arrived
     GRIPPER_DEBOUNCE_TICKS = 3       # consecutive nonzero polls before a code is believed
-    CARTESIAN_MOVE_MAX_SPEED_SCALE = 0.20  # first hardware linear moves stay deliberately slow
+    # The most of the joint speed limits a STRAIGHT-LINE move (move_linear and its relative forms, chains of them,
+    # G-code) may use. 1.0 = no cap (2027-01-01, the user: "ok remove that cap then"): `speed` acts in full, and the
+    # tool is held by <exec_tool_limits> and `tcp_speed`. It was 0.20 from the first hardware linear moves until
+    # then. Kept as the ONE place to hold these moves down again (api_tests/87_linear_speed.py reads it and climbs
+    # its ladder up to it).
+    CARTESIAN_MOVE_MAX_SPEED_SCALE = 1.0
+    # Arcs, circles and splines KEEP the 0.20 (2027-01-01, measured when the cap above went): on a curve the
+    # acceleration comes from the curvature, the arclength profiles do not model it, and above this share the
+    # acceleration backstop refuses the move (a 10 mm circle from 40 %, a 30 mm one at 100 %, ruckig and
+    # trapezoid; `profile="toppra"` planned them all). A curve gains nothing from more: its time is set by the
+    # acceleration limits. It can go when the curve lane slows down by itself instead of being refused.
+    CARTESIAN_CURVE_MAX_SPEED_SCALE = 0.20
     # The tool's caps on the path-follower lanes (a toppra linear move, the blended Cartesian chains): the share of a
     # cap the per-waypoint speed scale asks for. The follower holds a speed limit at its grid points, the cap's scale
     # is an estimate per segment, and in a blend corner the timing is set by the corner itself, so without a margin
@@ -1054,7 +1065,7 @@ class TrajectoryPlanner(Thread):
     #
     # The Cartesian bound is RELATIVE to the speed at the split, not absolute. The error
     # is an ANGLE between two directions, so the velocity step it produces scales with how
-    # fast the arm is going — measured 3.2e-4 rad/s at the current 20% Cartesian speed cap,
+    # fast the arm is going — measured 3.2e-4 rad/s at 20% Cartesian speed (the cap until 2027-01-01),
     # 6.1e-3 at 50%. An absolute tolerance would therefore silently tighten as the cap is
     # raised (which is planned), and start refusing splices for no physical reason. "The
     # velocity feedforward step must stay under 2% of the speed we are actually travelling
@@ -3322,6 +3333,11 @@ class TrajectoryPlanner(Thread):
     def _cartesian_speed_scale_for(self, options):
         return min(self._speed_scale_for(options), self.CARTESIAN_MOVE_MAX_SPEED_SCALE)
 
+    def _curve_speed_scale_for(self, options):
+        """An arc's, circle's or spline's share of the joint speed limits: its `speed`, at most
+        CARTESIAN_CURVE_MAX_SPEED_SCALE."""
+        return min(self._speed_scale_for(options), self.CARTESIAN_CURVE_MAX_SPEED_SCALE)
+
     def _filter_duplicate_waypoints(self, waypoints):
         waypoints = np.asarray(waypoints, dtype=np.float64)
         if waypoints.ndim != 2 or waypoints.shape[1] != self.joint_num:
@@ -4020,6 +4036,9 @@ class TrajectoryPlanner(Thread):
         )
 
     def _retime_curve_path(self, result, options):
+        # A curve keeps its own cap on the speed share (CARTESIAN_CURVE_MAX_SPEED_SCALE): timed below as a move
+        # that asked for that share, exactly as every Cartesian move was until the straight lines' cap went.
+        options = replace(options, speed=self._curve_speed_scale_for(options) * 100.0)
         cart_s = self._cartesian_arclength(result.positions)
         scales = (1.0,) if options.duration is not None else (1.0, 0.7, 0.5, 0.35, 0.25)
         last_error = None

@@ -3486,9 +3486,8 @@ class RobotClient:
             BAD_ARGS: `percent` is not a number above 0 and at most 100.
 
         Note:
-            Moves along a Cartesian path (straight lines, arcs, circles and splines)
-            run at no more than 20 % of the speed limit, whatever this says. No
-            status field shows the setting.
+            Arcs, circles and splines run at no more than 20 % of the speed limit,
+            whatever this says. No status field shows the setting.
 
         See also:
             `set_profile()`, `set_blending()`, `move_joints()`
@@ -5192,8 +5191,6 @@ class RobotClient:
             SELF_COLLISION: The path would bring two parts of the arm too close.
 
         Note:
-            Moves along a Cartesian path run at no more than 20 % of the speed
-            limit; a higher `speed` has no further effect.
             `tcp_speed` and the robot's own tool speed limits are ceilings: the
             tool goes slower where `speed` or a joint limit holds it lower.
 
@@ -5274,8 +5271,6 @@ class RobotClient:
             SELF_COLLISION: The path would bring two parts of the arm too close.
 
         Note:
-            Moves along a Cartesian path run at no more than 20 % of the speed
-            limit; a higher `speed` has no further effect.
             `tcp_speed` and the robot's own tool speed limits are ceilings: the
             tool goes slower where `speed` or a joint limit holds it lower.
 
@@ -5357,8 +5352,6 @@ class RobotClient:
             SELF_COLLISION: The path would bring two parts of the arm too close.
 
         Note:
-            Moves along a Cartesian path run at no more than 20 % of the speed
-            limit; a higher `speed` has no further effect.
             `tcp_speed` and the robot's own tool speed limits are ceilings: the
             tool goes slower where `speed` or a joint limit holds it lower.
 

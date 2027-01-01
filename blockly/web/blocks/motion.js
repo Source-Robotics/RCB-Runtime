@@ -28,7 +28,7 @@ Blockly.common.defineBlocksWithJsonArray([
     previousStatement: null,
     nextStatement: null,
     style: 'rcb_motion',
-    tooltip: 'Move the tool in a straight line to the target. The robot caps straight-line moves at 20 % speed. ' +
+    tooltip: 'Move the tool in a straight line to the target. ' +
              'Joint angles alone cannot be a straight-line target: use a point or a pose.',
   },
   {

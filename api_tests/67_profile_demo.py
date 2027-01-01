@@ -45,10 +45,12 @@ STEPS = {
         "both stay on the straight line in joint space; ruckig starts and stops softer",
         [("joints", rel([15, 5, -8, 20, -15, 30]), {"speed": 60}), ("joints", START, {"speed": 60})]),
     # sideways = across the arm: -Y since the start pose faces +X (2026-11-30; it was +X with J1 at 90)
-    3: ("a straight TCP line, 80 mm sideways (-Y) and back, 50 %",
+    # 20 %: what this line always ran at (it asked 50 % under the planner's old 20 % cap on Cartesian moves, gone
+    # 2027-01-01), so the planned times quoted below still hold
+    3: ("a straight TCP line, 80 mm sideways (-Y) and back, 20 %",
         "the tool stays on the line either way; here ruckig is even a little FASTER (planned 3.8 vs 4.5 s from the "
         "old start pose): along a line it is time-optimal, the trapezoid keeps its fixed ramp fraction",
-        [("line", (0.0, -0.08, 0.0), {"speed": 50}), ("line", (0.0, 0.08, 0.0), {"speed": 50})]),
+        [("line", (0.0, -0.08, 0.0), {"speed": 20}), ("line", (0.0, 0.08, 0.0), {"speed": 20})]),
     # A gentle corner on purpose: the speed carried through a corner shrinks with how sharply the direction changes
     # (the planner allows one tick's worth of acceleration for the turn) — here ~13 deg/s of a ~27 deg/s leg, for both.
     4: ("a blended path: J1 to +15, then on to +30 while J5 turns 4 deg — through that corner WITHOUT stopping "

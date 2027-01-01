@@ -33,6 +33,7 @@ RECORDING_DIRS = ("tracking", "can_gaps", "rti_ff", "exec_brake", "wall_delay", 
                   "joint_tune",            # api_tests/83: a joint's loops measured with the drive's capture (2026-11-30)
                   "speed_override",        # api_tests/85: the speed override's telemetry runs (2026-12-23)
                   "cartesian_jog",         # api_tests/86: the Cartesian jog's telemetry, one file per jog (2026-12-30)
+                  "linear_speed",          # api_tests/87: linear moves' telemetry, one file per move (2027-01-01)
                   "camera_timing")         # api_tests/80: the camera timing calibration's frames + captures (2026-11-24)
 # temp_data folders a script writes that are NOT recordings: kept whole (reference data, their own limits, caches).
 KEPT_DIRS = {"calibration": "the arms' calibration-screw readings (api_tests/65): reference data",

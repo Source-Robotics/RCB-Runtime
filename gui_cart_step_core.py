@@ -18,8 +18,9 @@ The card's own rules:
     and nothing is sent (`limit_refusal`): the planner refuses every straight-line move from such a pose at its very
     first point, and that refusal cancels motion until Clear errors. The joint jog brings the joint back in;
   * a press enters EXEC by itself when the robot is not in it (the user's decision D4, as "Go to" does);
-  * the speed is the card's own percent of the joint limits (1 .. MAX_SPEED_PCT: the planner runs a linear move at
-    no more than that share, motion/trajectory_planner.py CARTESIAN_MOVE_MAX_SPEED_SCALE), the speed override on top.
+  * the speed is the card's own percent of the joint limits (1 .. MAX_SPEED_PCT), the speed override on top.
+    MAX_SPEED_PCT is the CARD's top speed for a step: it was the planner's cap on linear moves until that cap went
+    (2027-01-01) and stays 20 for steps.
 
 `press` runs on the sender's own thread (`submit_async`), not the page's ordered queue: it waits for the step to
 finish, and Disable or a jog stop must never sit behind that wait. What happened is told as a toast and kept in the
