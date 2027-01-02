@@ -4565,6 +4565,10 @@ class RobotClient:
         does not use it. `set_pid_gains()` sets the same two gains as raw numbers in
         the drive's units (`KP`, `KD`).
 
+        The robot turns your value into the drive's gain with the torque constant
+        that the joint's drive measured for its motor. So the joint has the stiffness
+        you ask for on every arm.
+
         The joint gets its default stiffness back when control passes to another
         client or is released, once the arm is at rest, and when the robot software
         restarts.
@@ -4582,7 +4586,10 @@ class RobotClient:
         Defaults:
             From the robot's configuration file (`robots/<robot>.xml`, each joint's
             `<KP>` and `<KD>`), read each time the robot software starts. On PAR6, J1
-            to J6: 12, 80, 60, 5, 5 and 5 Nm/rad.
+            to J6: about 12, 80, 60, 5, 5 and 5 Nm/rad. The file holds them in the
+            drive's units, so with its motors' torque constants one arm's defaults
+            can be up to about a fifth above or below these. `set_joint_stiffness()`
+            with only a `joint` returns this arm's.
 
         Returns:
             The two values the joint has now: `stiffness` (Nm/rad) and `damping`

@@ -79,8 +79,8 @@ class PAR6(DHRobot):
         # Center of mass (meters)
         center_of_mass = center_of_mass_mm / 1000
 
-        # Actuator inertia kg⋅m2
-        Jm = [0.0000102, 0.0000102, 0.0000057, 0.0000057, 0.0000057, 0.0000015]
+        # Actuator inertia kg⋅m2. J3 was 0.0000057 until 2026-12-20: its motor is the one of J1 and J2
+        Jm = [0.0000102, 0.0000102, 0.0000102, 0.0000057, 0.0000057, 0.0000015]
 
         # actuator viscous friction coefficient (measured at the motor)
         # 	N·m·s/rad

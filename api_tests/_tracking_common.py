@@ -1,6 +1,7 @@
 """Shared by the per-tick telemetry tests (api_tests/66_tracking.py, 68_rti_feedforward.py; moved verbatim from 66 on
 2026-10-11): the UDP telemetry capture, packets -> arrays, "is the arm enabled?", and the best time shift. Since
-2026-12-23 also how a saved recording is read back (66, 68, 69, 73, 74): split_packets, read_packets, run_arrays."""
+2026-12-23 also how a saved recording is read back (66, 68, 69, 73, 74): split_packets, read_packets, run_arrays;
+and fill_lost_ticks (66, 68; 2026-12-20): one move's arrays on its full tick grid."""
 import os
 import socket
 import struct
@@ -130,6 +131,26 @@ def run_arrays(stem):
     d = to_arrays(read_packets(raw))
     np.savez_compressed(npz, reader=ARRAYS_READER, **d)
     return d
+
+
+def fill_lost_ticks(s):
+    """(segment, ticks filled in): a stretch of arrays on its FULL tick grid, the ticks that were lost on straight lines
+    (mode and target j_pt: the last before them) — the measures count samples as time, so a lost packet would shorten
+    every duration."""
+    tick = s["tick"]
+    if tick.size < 2 or tick[-1] - tick[0] + 1 == tick.size:
+        return s, 0
+    grid = np.arange(tick[0], tick[-1] + 1)
+    last = np.searchsorted(tick, grid, side="right") - 1
+    out = {}
+    for k, x in s.items():
+        if k == "tick":
+            out[k] = grid
+        elif x.dtype.kind == "f" and k != "j_pt":
+            out[k] = np.column_stack([np.interp(grid, tick, col) for col in x.T]) if x.ndim == 2 else np.interp(grid, tick, x)
+        else:
+            out[k] = x[last]
+    return out, int(grid.size - tick.size)
 
 
 def best_delay(t, cmd, meas, mask):

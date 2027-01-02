@@ -205,6 +205,10 @@ class JointHomingState:
         # This homing's numbers for the arm table's history (robotics/homing_arms.py, 2026-10-09): set in _do_settle
         self.two_pass_diff     = None   # ticks between the two stalls
         self.release_relaxed   = None   # ticks the release let the joint move from its stall
+        # 2026-12-20: where the joint stood when pass 2 began, minus pass 1's stall (ticks, signed as travel_ticks): how far
+        # the back-off really moved it. MEASURED, not judged: two stalls at one spot prove nothing when the joint never
+        # left it, and on a joint the homing current cannot lift (J2 / J3 on their stops) that is the normal case.
+        self.backed_off_ticks  = None
         # 2026-10-14: how far the joint travelled from its start to pass 1's endstop (ticks / s) — measured, not yet
         # judged (user: "measure the travel first"); and why it failed, for the error the controller raises.
         self._start_pos        = None   # the first valid position read on pass 1's approach
@@ -270,6 +274,7 @@ class JointHomingState:
         self._limits_sent      = False
         self.two_pass_diff     = None
         self.release_relaxed   = None
+        self.backed_off_ticks  = None
         self._start_pos        = None
         self._last_valid_pos   = None
         self.travel_ticks      = None
@@ -672,9 +677,12 @@ class JointHomingState:
             self._last_pos      = None
             self._triggered_pos = None
             self._pass2_stall_pos = None
+            if motor.position is not None and self._pass1_pos is not None:
+                self.backed_off_ticks = int(motor.position) - int(self._pass1_pos)
+            moved = "unknown" if self.backed_off_ticks is None else f"{self.backed_off_ticks:+d} ticks"
             logger.info(
                 f"{self._label} pause complete, starting slow second approach "
-                f"({self.rehome_speed_factor*100:.0f}% speed)"
+                f"({self.rehome_speed_factor*100:.0f}% speed); the back-off moved it {moved}"
             )
         return 'running'
 

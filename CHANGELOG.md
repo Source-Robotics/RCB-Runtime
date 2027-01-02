@@ -28,6 +28,26 @@ What changed in each version of the RCB runtime. The newest version is at the to
   an arc that turns the tool and a spline that tilts it, each on a ladder of speeds that starts at 5 %, run forwards and
   back, with a stop half way on the longer ones. It checks that the tool stayed on the true curve and that no joint was
   commanded beyond its acceleration limit or with a jolt, besides the checks of the straight-line test.
+- For simulators, on a PC with Linux and MuJoCo: `tools/sim_run.py --physics mujoco` runs the real runtime against an arm with
+  gravity, inertia, friction and endstops. Its drives run the gains and limits the runtime sends them; the arm has to
+  be homed, as the real one. `--pose` picks the pose it powers up in. Without the option the joints are ideal, as
+  before. Nothing changes on the robot.
+- For simulators: `tools/sim_run.py --realtime` gives RTI and the simulated drives real-time priority.
+- For simulators: the simulated drives answer when the runtime reads their settings back, so its two checks of them (at
+  its start, after a reconnect) run there as well. They report firmware 112 (103 before). A setting the simulation does
+  not have is not answered, and its log names it.
+- `api_tests/66_tracking.py` records programs in PD control: the set `pd`. `tools/mujoco_arm.py replay` plays such a
+  recording with the drives' PD law.
+- `api_tests/68_rti_feedforward.py` records a position stream in PD control: the set `pd` (`--sets stream,pd` puts PID
+  next to it). Its recordings now replay with `tools/mujoco_arm.py replay`, as those of `66_tracking.py` do.
+- Homing records how far each joint really moved when it backed off its endstop: in `RTI.log` and in
+  `temp_data/homing_arms.json` (`backed_off`, motor ticks). Homing itself works as before.
+- For simulators: PAR6's J2 and J3 are no longer rigid. Between each motor and its link there is a spring with a damper,
+  measured on an arm: `robots/PAR6_actuators.json` has `transmission_stiffness_nm_per_rad` and
+  `transmission_damping_nm_s_per_rad` per joint (0 = a rigid joint; a file without them reads as before).
+  `tools/mujoco_arm.py` builds it into the MuJoCo arm, so `tools/sim_run.py --physics mujoco` runs with it. The
+  simulated arm now stays calm with the arm stretched out, as the real one does; with rigid joints its J2 shook there.
+  Nothing changes on the robot.
 
 ### Changed
 
@@ -69,6 +89,26 @@ What changed in each version of the RCB runtime. The newest version is at the to
   A higher `speed` no longer makes a curve take longer; the exception is `profile="toppra"` on a bend as tight as 2 to
   3 mm. A lower `accel` lowers the speed in a bend too. A `duration` shorter than the bend allows is refused
   (`DURATION_INFEASIBLE`). `samples` never gives an arc or a circle fewer than one pose per 15 deg.
+- The robot models are the pip package `source-robotics-descriptions` 4.0.0 (was 3.1.0), in `requirements.txt` and
+  `requirements-lock.txt`. On a git checkout, run `.venv/bin/python -m pip install -r requirements.txt` after
+  updating. The URDFs, meshes and joint frames the runtime reads are the same. The package's MuJoCo arms now carry
+  their own weight and step at 0.25 ms; `--physics mujoco` and `tools/mujoco_arm.py` set both themselves, so the
+  simulated arm behaves as before. Nothing changes on the robot.
+- For simulators: the drive model (`sim/actuator_model.py`) lets a joint's position setpoint run on at the commanded
+  speed between two commands, as the drives do since firmware 111 (`<setpoint_run_on_ms>`). A replayed recording's
+  torques (`tools/mujoco_arm.py replay`) were wrong at speed without it. The actuator file
+  (`robots/<robot>_actuators.json`) has a new, optional `setpoint_run_on_ms`; a file without it reads as before.
+  Nothing changes on the robot.
+- For simulators: the drive model holds each drive's voltage limit (`<voltage_limit>`) against the motor's resistance,
+  inductance and back-EMF, so a fast joint gets less torque than it asks for. On PAR6 only J2 reaches that inside its
+  speed range: full torque up to about 80 deg/s, about three quarters of it at 90. The actuator file has four new,
+  optional values per joint; a file without them has the torque limit alone, as before. Nothing changes on the robot.
+- For simulators: `tools/mujoco_arm.py` and `--physics mujoco` switch off the gravity compensation a robot model has of its
+  own, as the models of `source-robotics-descriptions` 4.0.0 do. The runtime's feedforward carries the arm.
+  Nothing changes on the robot.
+- PAR6's J3 has its real motor's rotor inertia, the same as J1 and J2 (`robots/PAR6.py`: 1.02e-5 kg·m² instead of 5.7e-6).
+  J3's inertia feedforward rises by about 3 %, at most 0.012 Nm, and the external torque estimate uses the same value. The
+  actuator file has it too. The freedrive walls follow a joint's inertia: J3's are about 5 % stiffer, J2's about 4 %, at most 12 %.
 
 ### Fixed
 
@@ -92,6 +132,39 @@ What changed in each version of the RCB runtime. The newest version is at the to
   every tick. The planned joint angles of such a move differ from before by up to that lag (0.05 deg on a line,
   0.3 deg on a turn of the tool in place); a straight-line move takes as long as before, to one tick (4 ms). Planning a
   Cartesian move takes about 5 % longer. Joint moves are unchanged.
+- RTI ended with an exception when about 28 or more errors and warnings were active at once, for example when every
+  drive lost its connection: the list of them no longer fitted the shared memory it is published in. That memory is
+  now four times as large (about 110 entries), and a list that is longer still is cut to fit: hard errors before
+  warnings, the oldest first, and `RTI.log` says how many are left out. Every error still latches, stops the robot and
+  is written to the activity log. The shared memory grows, so the whole robot service must restart together.
+- Block programs: Check failed with "the Check ended unexpectedly (exit 2)" whenever joint 1 stood at a negative angle.
+- `api_tests/71_rti_brake.py` failed its clean stop: it expected J1 to stop as hard as on an error, but a clean stop has
+  had its own, softer limits (`<stop_limits>`) since 5.0.0. It now reads each stop's limits from the robot XML. J1 turns up
+  to about 50 deg in it; the test checks for the room first.
+- `api_tests/66_tracking.py` and `68_rti_feedforward.py`: a telemetry packet that never arrived made a move's measured
+  times shorter. Each move is now measured on every tick: the missing ones are filled in on straight lines, and the
+  test says how many there were.
+- `api_tests/71_rti_brake.py` went on after a failed case: it cleared the error, enabled the arm and moved it back. It now
+  ends there and leaves everything as it is. It also notices a joint that turns back after its stop, or does not stay put.
+- `api_tests/66_tracking.py` could leave joints on other gains when it was interrupted, or a write was refused, while it
+  changed them. Every joint it touched now gets the robot XML's gains back, and one that does not confirm it is named.
+- `tools/mujoco_arm.py replay` compared the torque with the feedforward of the wrong tick (up to 0.8 Nm wrong on J2 for
+  a moment), and replayed repeated sets (`old2`, `old_rf`) with today's gains instead of their own.
+- For simulators: a drive whose power is lost (`drive_reboot`) stops driving at once. Before, it went on with its last command
+  until it was back.
+- For simulators: the fault scenarios `runaway`, `homing_false_stall` and `executor_lost` expected what the runtime did before
+  5.0.0, and a scenario that crashed made every one after it fail. `--faults all` runs with `--physics mujoco` too,
+  without the seven that only make sense with ideal joints.
+- For simulators: the simulated drives no longer trip their CAN watchdog when the computer pauses all of them for a moment.
+- For simulators: a joint loaded by `tools/mujoco_arm.py` sticks under a push smaller than its friction. With MuJoCo's
+  own settings it crept instead, and J4 and J5 ran past their targets after a stop. `check` now pushes every joint to
+  test it.
+- `set_joint_stiffness()` and the dashboard's PD gains tab give a joint the stiffness they name on the arm they run on.
+  They turned Nm/rad into the drive's gain with the robot file's torque constant, while the robot converts every torque
+  with the one each drive measured for its motor: on an arm whose J5 drive measured 0.213 Nm/A (the file: 0.183), a
+  program that asked for 5 Nm/rad got 5.8 and was told 5. The default stiffness an arm reports is now its own (PAR6:
+  about 12, 80, 60, 5, 5 and 5 Nm/rad, up to about a fifth above or below). The gains in the robot file and the range a
+  stiffness may have, in the drive's units, are as before.
 
 ## [5.4.0] - 2026-12-31
 

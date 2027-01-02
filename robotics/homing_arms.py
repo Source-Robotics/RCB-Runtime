@@ -21,7 +21,8 @@ The table (temp_data/homing_arms.json, machine-specific):
                              "joints": {"J1": [latches...], "J4@MSG_small_motor_150mm_rail": [...], ...},
                              "first_utc": "...", "last_utc": "...",
                              "history": [{"utc", "kind", "duration_s", "devs": {"J1": deg}, "two_pass": {"J2": ticks},
-                                          "relaxed": {"J2": ticks}}, ...  the newest HISTORY homings]}],
+                                          "relaxed": {"J2": ticks}, "travel", "backed_off", "approach_contact": the
+                                          same}, ...  the newest HISTORY homings]}],
      "last_failed": {"arm": "arm-1", "gripper": "...", "latches": {"1": ...}, "utc": "..."} | null}
 A joint whose home offset depends on the gripper (`home_offset_gripper_dependent`: PAR6 J4 / J5 — J5 homes against the
 gripper) is stored per gripper, so a new gripper is learned instead of failing. The newest WINDOW latches per joint are
@@ -161,6 +162,8 @@ def history_entry(verdict: dict, utc: str, stats: dict | None) -> dict:
             "relaxed": {f"J{j + 1}": int(v) for j, v in sorted((stats.get("relaxed") or {}).items()) if v is not None},
             # pass 1's travel from where the joint started to its endstop, motor ticks (2026-10-14: measured first)
             "travel": {f"J{j + 1}": int(v) for j, v in sorted((stats.get("travel") or {}).items()) if v is not None},
+            # how far the back-off moved the joint from its first stall, motor ticks (2026-12-20: measured first)
+            "backed_off": {f"J{j + 1}": int(v) for j, v in sorted((stats.get("backed_off") or {}).items()) if v is not None},
             # where an <approach> stopped (at its soft contact), minus the joint's latch, motor ticks (2026-10-14:
             # check_approach learns it; "approach" held the earlier, pressed arrivals — not comparable, not read)
             "approach_contact": {f"J{j + 1}": int(v) for j, v in sorted((stats.get("approach") or {}).items())

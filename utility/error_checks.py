@@ -35,6 +35,7 @@ Description:
     and was removed on 2026-09-30; see TODO/safety_stack_research.md.)
 """
 
+import json
 import logging
 logger = logging.getLogger("rti.errors")  # docs/logging.md "Logger names"
 import time
@@ -50,6 +51,7 @@ from utility.activity_log import get_rti_activity_logger, log_activity, RateLimi
 # RateLimiter's docstring / activity_log_design.md §4.
 _activity_rate_limiter = RateLimiter()
 _ACTIVITY_MIN_INTERVAL = 1.0  # seconds
+_ERROR_LIST_CUT_LOG_INTERVAL = 10.0  # seconds between RTI.log lines saying the error list was cut to fit
 
 # The modes a latched error leaves in place (_apply_error_mode): the robot still goes DISABLED, but keeps the mode.
 # FLASHING (every maintenance mode) and SAFETY_STOP — motors off is available at any time (2026-10-23).
@@ -1026,18 +1028,59 @@ def _where(key):
 
 
 def _publish_error_list(shared_data, error_metadata):
-    """Write the rich error list to shared memory (sorted by timestamp), "NONE" when empty."""
+    """Write the rich error list to shared memory (sorted by timestamp), "NONE" when empty.
+
+    The list has to fit error_state's block (data/shared_data.ERROR_STATE_BYTES, 16384 bytes: about 110 entries). One
+    that does not is CUT to fit (_cut_error_list), never raised on: in the 4096-byte block it had until 2026-12-26,
+    every drive lost at once (29 errors and warnings together) was too long, and SharedString.set's "String too long
+    for shared memory block" ended RTI from inside the tick (seen 2026-12-25 in a simulator run whose drives were
+    held up). Only this list is cut: the latch, rti['error_active'], the mode and the activity log still carry every
+    key."""
     # ── Publish rich error list to shared memory (sorted by timestamp) ────────
-    # SharedString.set_json() serializes and zero-fills the whole shared-memory
-    # block, so only publish on edge changes instead of every RT tick.
-    if error_metadata:
-        error_list = sorted(
-            [{"key": k, **v} for k, v in error_metadata.items()],
-            key=lambda e: e["timestamp"],
-        )
-        shared_data.error_state.set_json(error_list)
-    else:
+    # SharedString.set() zero-fills the whole shared-memory block, so only publish
+    # on edge changes instead of every RT tick.
+    if not error_metadata:
         shared_data.error_state.set_json("NONE")
+        return
+    error_list = sorted(
+        [{"key": k, **v} for k, v in error_metadata.items()],
+        key=lambda e: e["timestamp"],
+    )
+    # One entry's JSON at a time: joined below they are json.dumps(error_list) to the byte, and its length is known
+    # before anything is written (json.dumps writes ASCII only, so characters are bytes).
+    texts = [json.dumps(e) for e in error_list]
+    room = shared_data.error_state.size - 4          # SharedString keeps 4 bytes of length in front
+    if sum(len(t) + 2 for t in texts) > room:        # an entry takes its text + 2: its ", ", or the two brackets
+        texts = _cut_error_list(error_list, texts, room)
+    shared_data.error_state.set("[" + ", ".join(texts) + "]")
+
+
+def _cut_error_list(error_list, texts, room):
+    """The entries' texts that fit in `room` bytes as one JSON list, still in the list's order (by timestamp).
+
+    Which stay: hard errors before warnings, and in each group the oldest first (the first to latch is the cause;
+    what follows from it comes later). Taken in that order, an entry that does not fit whole goes in without its
+    description (the reader has the catalog's title by the key), and the list ends at the first that does not fit
+    even so. So a warning is in the list only if every hard error is, and a single entry far too long never empties
+    the list: an empty list reads as "no errors". RTI.log says how many are left out: one line in 10 s at most, with
+    the number at that moment."""
+    # A stable sort: inside each group the list's own order (by time) stays.
+    by_priority = sorted(range(len(error_list)), key=lambda i: error_list[i].get("level") == "warning")
+    kept = {}
+    used = 0
+    for i in by_priority:
+        text = texts[i]
+        if used + len(text) + 2 > room:
+            text = json.dumps({**error_list[i], "description": ""})
+            if used + len(text) + 2 > room:
+                break
+        kept[i] = text
+        used += len(text) + 2
+    left_out = len(texts) - len(kept)
+    if left_out and _activity_rate_limiter.allow("error_list/cut", _ERROR_LIST_CUT_LOG_INTERVAL):
+        logger.warning(f"error list: {left_out} of {len(texts)} latched entries left out, it no longer fits its "
+                       f"{room + 4}-byte block (kept: hard errors first, the oldest first)")
+    return [kept[i] for i in sorted(kept)]
 
 
 def process_errors_tick(

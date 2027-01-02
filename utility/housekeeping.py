@@ -26,6 +26,7 @@ import time
 # running the test again). Nothing else is ever deleted by enforce_budget.
 RECORDING_DIRS = ("tracking", "can_gaps", "rti_ff", "exec_brake", "wall_delay", "resonance", "haptic_wall",
                   "hold_noise", "idle_release", "virtual_box", "friction", "j6_sampling", "monitor_baseline",
+                  "rti_brake",             # api_tests/71: J1's path through each stop (2026-12-20)
                   "external_torque",       # api_tests/76: the external torque's capture copies (2026-10-16)
                   "friction_id",           # api_tests/77: friction identification runs (2026-10-16)
                   "weight_calibration",    # api_tests/78: torque scale with hung weights + force check (2026-10-17)

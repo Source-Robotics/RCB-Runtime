@@ -1,6 +1,10 @@
 # RCB Control Runtime Python dependencies
-# Created: 2026-06-29 UTC; last reviewed: 2026-12-24 UTC.
+# Created: 2026-06-29 UTC; last reviewed: 2026-12-31 UTC.
 #
+# 2026-12-31 — source-robotics-descriptions 3.1.0 -> 4.0.0 (released the same day). The URDFs, meshes and joint
+#   frames the runtime reads are the same. The package's MuJoCo arms now carry their own weight and step at 0.25 ms:
+#   the simulator (sim/, tools/mujoco_arm.py) switches the first off and sets its own step, so it behaves as with
+#   3.1.0 (the nets and `tools/mujoco_arm.py check` print the same with both). Still no dependencies.
 # 2026-12-24 — + fastapi 0.166.0 (it came with nicegui, same version as in requirements-lock.txt): the dashboard now
 #   imports it by name, to empty its route-function caches when a page closes (gui_page_lifecycle.py).
 # 2026-12-19 — + source-robotics-descriptions 3.1.0: the robot models (URDFs + meshes), installed with the rest and
@@ -124,4 +128,4 @@ lz4==4.4.5                                       # mcap's other compression (imp
 # "PAR6 Description" next to the repo, scripts/get_description.py and the release bundle's description folder: the
 # bundle carries it as a wheel, like every package. PyPI never replaces a published file, so the pin always installs
 # the same bytes. requirements-lock.txt pins the same version.
-source-robotics-descriptions==3.1.0              # imports as `source_robotics_descriptions`
+source-robotics-descriptions==4.0.0              # imports as `source_robotics_descriptions`

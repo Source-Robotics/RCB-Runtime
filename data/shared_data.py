@@ -83,6 +83,11 @@ def _mismatch(name, what):
 
 # ======================= SharedString Class ==========================
 GET_JSON_TRIES = 5                       # get_json: reads before it falls back to the last value read whole
+# error_state's block: the latched error list as JSON, about 110 entries (146 bytes each on average). 4096 bytes
+# until 2026-12-26: with every drive lost 29 entries latch (4232 bytes), so one of them was never in the list. The
+# ONE size: every program that opens the block takes it from here (recorder.py). A program with another number
+# refuses to start (LayoutMismatch).
+ERROR_STATE_BYTES = 16384
 
 
 class SharedString:
@@ -317,7 +322,7 @@ def setup(joints: int = 6, force_reinit: bool = False):
     robot_mode  = SharedString("robot_mode", 256)
     sim_mode  = SharedString("sim_mode", 256)
     robot_state = SharedString("robot_state", 256)
-    error_state = SharedString("error_state", 4096)
+    error_state = SharedString("error_state", ERROR_STATE_BYTES)
     homed_state = SharedString("homed_state", 256)
     robot_command = SharedString("robot_command", 256)
     # Who is asking to take control, e.g. "192.168.1.50:51377". The OLED must NAME them:
