@@ -90,7 +90,7 @@ from motion.cartesian_paths import (
     cartesian_line, cartesian_arc_3point, cartesian_circle, cartesian_spline,
     pose_from_xyz_rpy, build_composite_cartesian_path, blend_zone_poses,
     DEFAULT_ARCLEN_SPACING_M as CART_ARCLEN_SPACING_M,
-    interp_pose, CartesianPath,
+    interp_pose, CartesianPath, curve_positions, curve_poses,
     ROTATION_RADIUS_M as CART_ROTATION_RADIUS_M,
 )
 from motion.ik_config import (
@@ -156,6 +156,7 @@ class TrajectoryPlanner(Thread):
     MAX_DELAY_S = 600.0
     # Sample x segment pairs per block of the path-fidelity check: ~10 arrays of this many x 3 floats, ~40 MB at most.
     FIDELITY_BLOCK_PAIRS = 500_000
+    FIDELITY_CURVE_DENSITY = 2         # reference points per pose of a curved path (its chords: 1/4 of the sagitta)
 
     # ---- Rolling buffer (zone blend phase 5, TODO/blending_design.md §6) --------
     #
@@ -350,12 +351,13 @@ class TrajectoryPlanner(Thread):
     # then. Kept as the ONE place to hold these moves down again (api_tests/87_linear_speed.py reads it and climbs
     # its ladder up to it).
     CARTESIAN_MOVE_MAX_SPEED_SCALE = 1.0
-    # Arcs, circles and splines KEEP the 0.20 (2027-01-01, measured when the cap above went): on a curve the
-    # acceleration comes from the curvature, the arclength profiles do not model it, and above this share the
-    # acceleration backstop refuses the move (a 10 mm circle from 40 %, a 30 mm one at 100 %, ruckig and
-    # trapezoid; `profile="toppra"` planned them all). A curve gains nothing from more: its time is set by the
-    # acceleration limits. It can go when the curve lane slows down by itself instead of being refused.
-    CARTESIAN_CURVE_MAX_SPEED_SCALE = 0.20
+    # The same for arcs, circles and splines: 1.0 = no cap since 2027-01-02 (the user, after the arm run of
+    # api_tests/88_curve_speed.py at 5 / 10 / 20 %). They kept the 0.20 a day longer: the acceleration backstop
+    # refused small fast curves until the tool followed the curve itself instead of the chords between the path's
+    # poses (curve_poses) and the bend's acceleration became part of the timing (_share_with_the_bend). A small curve
+    # is held by its bend, a large one by `speed` and the tool limits. Kept as the ONE place to hold curves down again
+    # (88 reads it and climbs its ladder up to it).
+    CARTESIAN_CURVE_MAX_SPEED_SCALE = 1.0
     # The tool's caps on the path-follower lanes (a toppra linear move, the blended Cartesian chains): the share of a
     # cap the per-waypoint speed scale asks for. The follower holds a speed limit at its grid points, the cap's scale
     # is an estimate per segment, and in a blend corner the timing is set by the corner itself, so without a margin
@@ -3526,13 +3528,18 @@ class TrajectoryPlanner(Thread):
         # inherits the seeding, branch-continuity, joint-limit and singularity checks.
         # Interpolate WITHIN the pose list: find the bracketing segment for each u and
         # lerp/slerp inside it. (interp_pose takes TWO poses and a fraction, not a list.)
-        idx = np.clip(np.searchsorted(path_s, u_t, side="right") - 1, 0, len(poses) - 2)
-        span = np.where(path_s[idx + 1] - path_s[idx] > 1e-12,
-                        path_s[idx + 1] - path_s[idx], 1.0)
-        frac = np.clip((u_t - path_s[idx]) / span, 0.0, 1.0)
-        sampled_poses = tuple(
-            interp_pose(poses[int(i)], poses[int(i) + 1], float(f))
-            for i, f in zip(idx, frac))
+        # A CURVED path (arc, circle, spline) is followed along the smooth curve through its poses instead
+        # (curve_poses, 2027-01-01): on the chords the twist below changed direction at every pose, a spike in the
+        # commanded acceleration every ~2 mm of path, and what ACCEL_LIMIT_VIOLATION refused fast circles for.
+        sampled_poses = curve_poses(cart_path, u_t)
+        if sampled_poses is None:
+            idx = np.clip(np.searchsorted(path_s, u_t, side="right") - 1, 0, len(poses) - 2)
+            span = np.where(path_s[idx + 1] - path_s[idx] > 1e-12,
+                            path_s[idx + 1] - path_s[idx], 1.0)
+            frac = np.clip((u_t - path_s[idx]) / span, 0.0, 1.0)
+            sampled_poses = tuple(
+                interp_pose(poses[int(i)], poses[int(i) + 1], float(f))
+                for i, f in zip(idx, frac))
         dense = CartesianPath(poses=sampled_poses, s=u_t,
                               translation_length=cart_path.translation_length,
                               rotation_angle=cart_path.rotation_angle)
@@ -3595,6 +3602,15 @@ class TrajectoryPlanner(Thread):
         if len(poses) < 2:
             return
         ref = np.array([P.t for P in poses], dtype=np.float64)
+        # A curved path is followed along the smooth curve through its poses (_ik_every_sample), so that curve is
+        # the reference, FIDELITY_CURVE_DENSITY times finer than the poses: against the poses' own chords following
+        # the curve would read as leaving the path by their sagitta (0.07 mm on a 7 mm circle).
+        if getattr(cart_path, "curved", False):
+            path_s = np.asarray(cart_path.s, dtype=np.float64)
+            on_curve = curve_positions(
+                cart_path, np.linspace(path_s[0], path_s[-1], (len(poses) - 1) * self.FIDELITY_CURVE_DENSITY + 1))
+            if on_curve is not None:
+                ref = on_curve
         xyz = np.array([calculate_forward_kinematics(self._robot, q).t for q in sampled],
                        dtype=np.float64)
         a = ref[:-1]
@@ -3625,6 +3641,88 @@ class TrajectoryPlanner(Thread):
                 f"fallen back to interpolation, and the interpolation is not tracking q(s) — "
                 f"usually a near-singular stretch. Raise `samples`, or route around it.")
 
+    # The share of a joint's acceleration limit a curve is timed against. Under 1 so that the timed samples (their
+    # acceleration by finite difference, a hair over the analytic value on a jerk-limited ramp) stay under the
+    # stretch loop's 1.0 and the loop has nothing to do on a curve.
+    BEND_ACCEL_SHARE = 0.97
+
+    @staticmethod
+    def _path_time_law(parameterizer, total):
+        """seconds(v, a): how long `parameterizer` takes for a move of `total` along a path from rest to rest, under
+        a speed cap v and an acceleration cap a (arrays), by the profile's OWN rule and without building the move.
+        What _share_with_the_bend compares speeds by: with an approximate rule the speed it picked was not the best
+        one, and a higher `speed` could give a longer move (measured: a 2 mm circle, ruckig, 0.90 s at 10 % and
+        0.92 s at 20 %).
+
+          * a fixed shape (trapezoid, quintic, s_curve): trajectory_profiles._solve_duration, the longer of what
+            the shape's peak speed and its peak acceleration need;
+          * ruckig: the time-optimal jerk-limited move, in closed form (a ramp to speed w takes w / a + a / j when it
+            reaches the acceleration limit and 2 sqrt(w / j) when it does not, and covers w * time / 2);
+          * anything else: at the caps all the way (total / v + v / a)."""
+        profile = getattr(parameterizer, "profile", None)
+        if profile is not None:
+            v_pk, a_pk = float(profile.peak_vel_norm), float(profile.peak_acc_norm)
+            return lambda v, a: np.maximum(total * v_pk / v, np.sqrt(total * a_pk / a))
+        max_jerk = getattr(parameterizer, "max_jerk", None)
+        factor = float(getattr(parameterizer, "jerk_factor", 0.0) or 0.0)
+        if max_jerk is None and factor <= 0.0:
+            return lambda v, a: np.where(v * v <= total * a, total / v + v / a, 2.0 * np.sqrt(total / a))
+
+        def jerk_limited(v, a):
+            j = a * factor if max_jerk is None else float(np.asarray(max_jerk, dtype=np.float64).ravel()[0])
+
+            def ramp(w):
+                return np.where(w * j >= a * a, w / a + a / j, 2.0 * np.sqrt(w / j))
+
+            t_v = ramp(v)
+            # too short to reach v: the speed the move peaks at, with and without the acceleration limit reached
+            peak = 0.5 * (-a * a / j + np.sqrt(a ** 4 / j ** 2 + 4.0 * a * total))
+            peak = np.where(peak * j >= a * a, peak, (0.25 * total * total * j) ** (1.0 / 3.0))
+            return np.where(v * t_v <= total, 2.0 * t_v + (total - v * t_v) / v, 2.0 * ramp(peak))
+
+        return jerk_limited
+
+    @classmethod
+    def _share_with_the_bend(cls, q_of_s, knots, alim, sdot_max, sddot_max, time_of):
+        """The speed and the acceleration along a CURVED path that keep every joint inside its acceleration limit
+        WITH the bend's own acceleration: (sdot_max, sddot_max), each at most what came in.
+
+        On a path a joint accelerates by q' * sddot (speeding up along the path) + q'' * sdot^2 (the bend). The caps
+        that come in bound the first term alone: sddot_max is the lowest alim / |q'|. Here, for a speed v, the
+        acceleration along the path that is LEFT is
+
+            a(v) = the lowest (alim - |q''| * v^2) / |q'|     over every joint and every point of the path
+
+        so |q' * sddot| + |q'' * sdot^2| <= alim at every point, whatever shape the profile has, as long as it stays
+        under v and a(v). Point by point, not the worst |q'| with the worst |q''|: they are rarely in the same place
+        or on the same joint, and pairing them left a third of the limits unused (measured: 0.62 on a 30 mm circle).
+        The points: the spline's knots and the middle of each piece (q'' is linear between knots, so its largest
+        value is AT a knot).
+
+        Which v: the one that makes the move shortest by the profile's own rule (`time_of`, _path_time_law), on a
+        fixed grid of v / bend, where bend = the lowest sqrt(alim / |q''|) is the speed at which the bend alone takes
+        a whole limit; and never more than the speed that came in. The grid does not depend on the move's `speed`,
+        so a higher `speed` never gives a longer move: above that v every `speed` plans the same move. Before this
+        the bend was left to the stretch loop, which slows the speed AND the acceleration along the path for it, so a
+        fast curve took longer than a slower one.
+
+        A known cost: one speed and one acceleration for the whole curve, from its worst point. An arc that also
+        turns the tool by 40 deg uses 44 % of the limits at 100 % and takes 1.10 s where 0.80 s is possible
+        (profile="toppra" varies the speed along the path)."""
+        grid = np.unique(np.concatenate((knots, 0.5 * (knots[:-1] + knots[1:]))))
+        d1 = np.maximum(np.abs(np.asarray(q_of_s(grid, 1), dtype=np.float64)), 1e-9)
+        d2 = np.abs(np.asarray(q_of_s(grid, 2), dtype=np.float64))
+        lim = np.asarray(alim, dtype=np.float64)[None, :] * cls.BEND_ACCEL_SHARE
+
+        def left(speed):
+            return min(float(sddot_max), float(np.min((lim - d2 * speed * speed) / d1)))
+
+        bend = float(np.min(np.sqrt(lim / np.maximum(d2, 1e-9))))
+        v = np.linspace(0.02, 0.98, 97) * bend
+        a = np.array([left(float(x)) for x in v])          # one speed at a time: the arrays stay [points, joints]
+        v_use = min(float(sdot_max), float(v[int(np.argmin(time_of(v, a)))]))
+        return v_use, left(v_use)
+
     def _retime_cartesian_on_arclength(self, waypoints, options, profile, speed_scale,
                                        cart_s=None, cart_path=None):
         """Run a scalar profile (quintic / s_curve / ruckig) along the path's ARC LENGTH.
@@ -3632,6 +3730,9 @@ class TrajectoryPlanner(Thread):
         The path geometry is preserved EXACTLY — we only choose when we are where. q(s) is a
         spline through the IK'd joint waypoints; the profile times a 1-DOF move from s=0 to
         s=L; then q(t) = q(s(t)).
+
+        A CURVED path (arc, circle, spline; cart_path.curved) gets the bend's share first: _share_with_the_bend
+        (2027-01-01). For every other path:
 
         The sdot/sddot caps are DELIBERATELY CONSERVATIVE and known to be incomplete: they
         come from the worst |dq/ds| anywhere on the path, and they IGNORE the centripetal
@@ -3680,7 +3781,8 @@ class TrajectoryPlanner(Thread):
         # The tool's own caps (<exec_tool_limits> and the move's `tcp_speed`; none set = nothing changes): the path
         # runs no faster than its slowest segment allows. Applied BEFORE the duration probe, so a `duration` shorter
         # than the capped move is refused by name (DURATION_INFEASIBLE) instead of breaking the cap.
-        cap_t = self._tool_cap_times(waypoints, self._tool_speed_cap_for(options))
+        cap_t = self._tool_cap_times(waypoints, self._tool_speed_cap_for(options),
+                                     curved=getattr(cart_path, "curved", False))
         if cap_t is not None:
             sdot_max = min(sdot_max, float(np.min(np.diff(ss) / np.maximum(cap_t, 1e-12))))
 
@@ -3691,6 +3793,11 @@ class TrajectoryPlanner(Thread):
                      else np.array([float(np.min(np.asarray(self._max_jerk, dtype=np.float64) / worst))]))
         parameterizer = make_time_parameterizer(profile, options.ramp_fraction,
                                                 self._jerk_scale_for(options), max_jerk=path_jerk)
+        # A CURVED path (arc, circle, spline): the bend takes its share of the acceleration limits first
+        # (2027-01-01). Before the `duration` probe, so a `duration` shorter than the bend allows is refused by name.
+        if getattr(cart_path, "curved", False):
+            sdot_max, sddot_max = self._share_with_the_bend(
+                q_of_s, ss, alim, sdot_max, sddot_max, self._path_time_law(parameterizer, total))
         if options.duration is not None:
             probe = parameterizer.parameterize(
                 JointPath(start=np.zeros(1), target=np.array([total])),
@@ -3781,9 +3888,10 @@ class TrajectoryPlanner(Thread):
         — it is a genuine path follower, so it gets the joint waypoints directly and produces
         the time-optimal timing.
 
-        The stretch loop stays in both branches as the safety net: the scalar sdot/sddot caps
-        below ignore the CENTRIPETAL term (q'' * sdot^2), so they are necessary but not
-        sufficient, and the loop is what actually enforces the joint limits.
+        The stretch loop stays in both branches as the safety net: on a path that is not curved
+        the scalar sdot/sddot caps below ignore the CENTRIPETAL term (q'' * sdot^2), so they are
+        necessary but not sufficient, and the loop is what actually enforces the joint limits.
+        On an arc, a circle or a spline _share_with_the_bend puts that term into the caps.
         """
         waypoints = self._filter_duplicate_waypoints(waypoints)
         if waypoints.shape[0] < 2:
@@ -3802,7 +3910,8 @@ class TrajectoryPlanner(Thread):
             # The tool's own caps (<exec_tool_limits> and the move's `tcp_speed`; none set = None = exactly the
             # calls as they were): one speed scale per waypoint, the lower of the move's speed and what the cap
             # allows there.
-            cap_scale = self._tool_cap_scale(waypoints, self._tool_speed_cap_for(options))
+            cap_scale = self._tool_cap_scale(waypoints, self._tool_speed_cap_for(options),
+                                             curved=getattr(cart_path, "curved", False))
             if cap_scale is not None and np.all(cap_scale >= 1.0):
                 cap_scale = None           # the joint limits keep the tool under its caps on the whole path
             vel_scale = None if cap_scale is None else np.minimum(speed_scale, cap_scale)
@@ -4026,8 +4135,9 @@ class TrajectoryPlanner(Thread):
     def _curve_retime_options(self, options, scale):
         """Scale a curve's timing only after its acceleration backstop rejects it.
 
-        Curvature adds a q'' * s_dot^2 term that the scalar path profiles do not model.
-        Keeping this retry local to new curve commands preserves every existing motion lane.
+        The second line since 2027-01-01: the scalar profiles take the curvature's q'' * s_dot^2 term
+        into account first (_share_with_the_bend), and plan at once. The path follower (toppra) can
+        still need it on a bend about as tight as the path's poses are apart.
         """
         return replace(
             options,
@@ -4036,8 +4146,8 @@ class TrajectoryPlanner(Thread):
         )
 
     def _retime_curve_path(self, result, options):
-        # A curve keeps its own cap on the speed share (CARTESIAN_CURVE_MAX_SPEED_SCALE): timed below as a move
-        # that asked for that share, exactly as every Cartesian move was until the straight lines' cap went.
+        # A curve has its own cap on the speed share (CARTESIAN_CURVE_MAX_SPEED_SCALE, 1.0 = none): timed below as a
+        # move that asked for that share.
         options = replace(options, speed=self._curve_speed_scale_for(options) * 100.0)
         cart_s = self._cartesian_arclength(result.positions)
         scales = (1.0,) if options.duration is not None else (1.0, 0.7, 0.5, 0.35, 0.25)
@@ -4104,7 +4214,11 @@ class TrajectoryPlanner(Thread):
         its member's, a corner zone the lower of the two moves it joins — as their speeds are (_chain_vel_scale)."""
         return self._chain_vel_scale(n_rows, boundaries, zones, [c if c > 0.0 else np.inf for c in caps])
 
-    def _tool_cap_times(self, rows, speed_cap=None):
+    # Pieces per segment the tool's caps are worked out on along a CURVED path. Measured 2027-01-01 (a turning spline
+    # held by the turning cap): 1 piece = 36 % over the cap, 4 = 1.7 % over, 8 = on it.
+    TOOL_CAP_CURVE_PIECES = 8
+
+    def _tool_cap_times(self, rows, speed_cap=None, curved=False):
         """The SHORTEST time each segment of `rows` (joint samples along a Cartesian path) may take for the tool to
         stay within its caps: the tool's travel / the speed cap or its turn / the turning cap, whichever is longer.
         Seconds, one value per segment; None when no cap is set, so a caller then changes nothing.
@@ -4112,10 +4226,21 @@ class TrajectoryPlanner(Thread):
         `speed_cap`: the travel cap in m/s — one value for the whole path (a single move: _tool_speed_cap_for) or
         one per row (a chain, each move its own: _chain_tool_speed_caps; a segment takes the lower of its two
         rows'); 0 or infinity = none there. None = the robot XML's <exec_tool_limits><speed>. The turning cap is
-        always the XML's <turning_speed>."""
+        always the XML's <turning_speed>.
+
+        `curved` (an arc, a circle, a spline; one cap for the whole path): the tool follows the smooth curve through
+        the rows (cartesian_paths.curve_poses), which is LONGER than the chords between them, and beside a waypoint
+        where the turn changes it turns faster than the chord's average. So each segment takes the time of its worst
+        piece, TOOL_CAP_CURVE_PIECES to a segment."""
         w_cap = self._tool_turn_limit
         if self._robot is None or len(rows) < 2:
             return None
+        if curved and len(rows) >= 4:
+            n = self.TOOL_CAP_CURVE_PIECES
+            along = self._cartesian_arclength(rows) + 1e-12 * np.arange(len(rows))     # never two equal: CubicSpline raises
+            fine = np.interp(np.arange(n * (len(rows) - 1) + 1) / n, np.arange(len(rows)), along)
+            pieces = self._tool_cap_times(CubicSpline(along, np.asarray(rows, dtype=np.float64), axis=0)(fine), speed_cap)
+            return None if pieces is None else n * pieces.reshape(-1, n).max(axis=1)
         v = np.asarray(self._tool_speed_limit if speed_cap is None else speed_cap, dtype=np.float64)
         if v.ndim == 0:
             v_seg = float(v) if np.isfinite(v) and v > 0.0 else None
@@ -4134,17 +4259,17 @@ class TrajectoryPlanner(Thread):
             t = np.maximum(t, d_turn / w_cap)
         return t
 
-    def _tool_cap_scale(self, rows, speed_cap=None):
+    def _tool_cap_scale(self, rows, speed_cap=None, curved=False):
         """The tool's caps as a speed scale per row of `rows`, for the path follower (TOPPRA's per-waypoint
         `vel_scale`): the share of the joint speed limits at which the segments around a row take at least their
-        _tool_cap_times (`speed_cap` as there). 1.0 where the joint limits already keep the tool under its caps;
+        _tool_cap_times (`speed_cap`, `curved` as there). 1.0 where the joint limits already keep the tool under its caps;
         None when no cap is set.
 
         Why a share of the JOINT limits: the path follower bounds the path speed by `joint limit x scale / |dq/ds|`,
         so a segment that needs t_joint seconds at the full joint limits takes t_joint / scale; the scale
         t_joint / t_cap makes it take the cap's time (x TOOL_CAP_FOLLOWER_MARGIN, for what the follower lets through
         between its grid points)."""
-        cap_t = self._tool_cap_times(rows, speed_cap)
+        cap_t = self._tool_cap_times(rows, speed_cap, curved)
         if cap_t is None:
             return None
         rows = np.asarray(rows, dtype=np.float64)

@@ -19,10 +19,14 @@ What changed in each version of the RCB runtime. The newest version is at the to
   simulator. Five straight lines and three turns of the tool in place, in several places of the workspace, each on a
   ladder of speeds that starts slow, with the move, its reverse and a stop half way. It checks that the tool moved what
   was asked and stayed on its line, that the tool and every joint kept their speed limits, that every joint tracked
-  within its limit and that no error or motion warning came up; the stopping distance and time are printed.
-  `--plan` prints where the tool goes and how fast without a robot, `--selftest` checks the judging itself. While
-  linear moves are held to 20 % of the joint speed limits, only the ladder's 20 % step runs. Its recordings
-  (`temp_data/linear_speed/`) count towards the test recordings' disk budget.
+  within its limit and that no error or motion warning came up; the stopping distance and time are printed. Somebody
+  else's Stop, or a move the robot refuses, ends the whole run.
+  `--plan` prints where the tool goes and how fast without a robot, `--selftest` checks the judging itself. Its
+  recordings (`temp_data/linear_speed/`) count towards the test recordings' disk budget.
+- `api_tests/88_curve_speed.py`: the same kind of test for arcs, circles and splines: circles of 2 to 30 mm radius,
+  an arc that turns the tool and a spline that tilts it, each on a ladder of speeds that starts at 5 %, run forwards and
+  back, with a stop half way on the longer ones. It checks that the tool stayed on the true curve and that no joint was
+  commanded beyond its acceleration limit or with a jolt, besides the checks of the straight-line test.
 - For simulators, on a PC with Linux and MuJoCo: `tools/sim_run.py --physics mujoco` runs the real runtime against an arm with
   gravity, inertia, friction and endstops. Its drives run the gains and limits the runtime sends them; the arm has to
   be homed, as the real one. `--pose` picks the pose it powers up in. Without the option the joints are ideal, as
@@ -46,27 +50,44 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Changed
 
-- **Straight-line moves are no longer held to 20 % speed. A program whose straight-line moves give no `speed`, or a
-  `speed` above 20, now moves up to five times faster: check it before you run it.** Until now the robot ran every
-  move along a Cartesian path at no more than 20 % of the joint speed limits, whatever `speed` said, and answered a
-  higher `speed` with the note "capped to 20 %". Now `speed` acts in full on a straight-line move (`move_linear`,
-  `move_linear_rel_world`, `move_linear_rel_tool`, chains of them, G-code), as it does on a joint move:
+- **Straight-line moves, arcs, circles and splines are no longer held to 20 % speed. A program whose moves of these
+  kinds give no `speed`, or a `speed` above 20, now moves up to five times faster: check it before you run it.** Until
+  now the robot ran every move along a Cartesian path at no more than 20 % of the joint speed limits, whatever `speed`
+  said, and answered a higher `speed` with the note "capped to 20 %". Now `speed` acts in full on a straight-line move
+  (`move_linear`, `move_linear_rel_world`, `move_linear_rel_tool`, chains of them, G-code) and on `move_arc`,
+  `move_circle`, `move_spline` and their relative forms, as it does on a joint move:
   - a move with `speed=50` runs at 50 %; a move with no `speed` runs at 100 % (or at what `set_joint_speed` set);
   - the tool stays under the robot's tool speed limits (PAR6: 250 mm/s, 150 deg/s) and the move's `tcp_speed`, and
     every joint under its own limits, as before;
-  - to keep a program as it was, give its straight-line moves `speed=20` (or lower), or a `tcp_speed`;
+  - a small curve is held by its bend, not by `speed` (the next entry);
+  - to keep a program as it was, give these moves `speed=20` (or lower), or a `tcp_speed`;
   - commands streamed into a moving chain (the rolling buffer, G-code) are spliced only while a move is long enough:
     short straight moves at a high `speed` are sent whole, and the arm stops between them;
   - a `duration` on a straight-line move with `profile="trapezoid"` can land up to about 1.5 % early (3.95 s for
     4.0 s measured); the other profiles land within 0.05 s as before.
 
-  **Arcs, circles and splines keep the 20 %** (and the note): above it the robot refused fast curves
-  (`ACCEL_LIMIT_VIOLATION`: a 10 mm circle from 40 %, a 30 mm circle at 100 %), and a curve gains no time from a
-  higher `speed`, because its time is set by the acceleration limits.
-
   Not changed: the dashboard's Cartesian step (its speed slider still ends at 20 %), the block editor's straight-line
   block (its speed field still starts at 20), joint moves and the continuous Cartesian jog. `api_tests/17` (its
   Cartesian legs) and `api_tests/67` (its straight line) now ask for the 20 % they always ran at.
+
+- **Small arcs and circles, and splines that bend or turn the tool, are faster at the same `speed`: check a program
+  that uses them before you run it.** The acceleration a bend needs is now part of the plan: the robot picks the speed
+  along the curve that the joints' acceleration limits allow, never above `speed`. Before, a check failed afterwards
+  and the move was planned again at 70, 50, 35 and 25 %, or refused. At `speed=20`, in one
+  place of the workspace (the times depend on where the arm is):
+
+  | Move | Before | Now |
+  | --- | --- | --- |
+  | circle, 30 mm and 10 mm radius | 4.98 s, 1.61 s | the same |
+  | circle, 5 mm radius | 1.55 s | 0.87 s |
+  | circle, 2 mm radius | 1.30 s | 0.46 s |
+  | circle, 1.5 mm radius | refused | 0.41 s |
+  | 60 mm spline that tilts the tool 10 deg and back | 13.5 s | 3.5 s |
+  | the same with 20 deg | refused | 5.1 s |
+
+  A higher `speed` no longer makes a curve take longer; the exception is `profile="toppra"` on a bend as tight as 2 to
+  3 mm. A lower `accel` lowers the speed in a bend too. A `duration` shorter than the bend allows is refused
+  (`DURATION_INFEASIBLE`). `samples` never gives an arc or a circle fewer than one pose per 15 deg.
 - The robot models are the pip package `source-robotics-descriptions` 4.0.0 (was 3.1.0), in `requirements.txt` and
   `requirements-lock.txt`. On a git checkout, run `.venv/bin/python -m pip install -r requirements.txt` after
   updating. The URDFs, meshes and joint frames the runtime reads are the same. The package's MuJoCo arms now carry
@@ -90,6 +111,13 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
 ### Fixed
 
+- Arcs, circles and splines are smooth. The planner led the tool along short straight pieces (about 2 mm) between
+  the points of the curve, so the commanded speed changed direction at the end of every piece: a jump in the joints'
+  commanded acceleration every 2 mm of path (a 10 mm circle at `speed=20`: 111 % of a joint's acceleration limit,
+  now 41 %). The tool now follows the curve itself, its orientation too. It stays within 0.001 mm of a circle; the
+  straight pieces were 0.05 mm inside a 10 mm circle, 0.2 mm inside a 2 mm one and 0.35 mm inside an arc under 4 mm
+  long.
+
 - Small and slow straight-line moves (`move_linear`, `move_linear_rel_world`, `move_linear_rel_tool`, the arcs,
   circles and splines, the dashboard's Cartesian step) are planned exactly. Before, the planned path followed the
   line up to 0.05 mm and 0.125 deg behind, so:
@@ -101,7 +129,7 @@ What changed in each version of the RCB runtime. The newest version is at the to
 
   Now a move ends where it was asked (within 0.002 mm and 0.002 deg as planned) and its commanded position moves in
   every tick. The planned joint angles of such a move differ from before by up to that lag (0.05 deg on a line,
-  0.3 deg on a turn of the tool in place); its duration stays the same or changes by one tick (4 ms). Planning a
+  0.3 deg on a turn of the tool in place); a straight-line move takes as long as before, to one tick (4 ms). Planning a
   Cartesian move takes about 5 % longer. Joint moves are unchanged.
 - RTI ended with an exception when about 28 or more errors and warnings were active at once, for example when every
   drive lost its connection: the list of them no longer fitted the shared memory it is published in. That memory is

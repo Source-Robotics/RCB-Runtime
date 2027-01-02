@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.interpolate import CubicSpline
-from scipy.spatial.transform import Rotation, Slerp
+from scipy.spatial.transform import Rotation, RotationSpline, Slerp
 from spatialmath import SE3
 
 from motion.joint_paths import corner_continuity  # one rule for both builders
@@ -27,10 +27,58 @@ class CartesianPath:
     s: np.ndarray
     translation_length: float
     rotation_angle: float
+    # True for an arc, a circle or a spline: between two poses the tool follows the smooth curve through the poses
+    # (curve_poses), not the straight chord between them. False for a line, whose chords ARE the path.
+    curved: bool = False
 
     @property
     def num_samples(self):
         return len(self.poses)
+
+
+def _curve_knots(path):
+    """(parameters, poses) a CURVED path is interpolated through, a repeated parameter dropped; None for a path that
+    is not curved, or with fewer than 4 distinct parameters."""
+    if not getattr(path, "curved", False):
+        return None
+    knots = np.asarray(path.s, dtype=np.float64)
+    keep = np.concatenate(([True], np.diff(knots) > 1e-12))
+    if int(keep.sum()) < 4:
+        return None
+    return knots[keep], [pose for pose, kept in zip(path.poses, keep) if kept]
+
+
+def curve_positions(path, s):
+    """Tool positions [len(s), 3] of a CURVED path at the path parameters `s`, on a cubic spline through its poses'
+    positions; None where _curve_knots has none.
+
+    Why (2027-01-01, measured): the poses of a curve are ~2 mm apart. Joined by straight chords they make a polygon,
+    and a tool led along it changes direction at every pose: the commanded joint acceleration had a spike every 2 mm
+    of path, several times what the curve itself needs, and it is what the acceleration check refused fast circles
+    for. The spline is within 1e-3 mm of a 10 mm circle."""
+    knots = _curve_knots(path)
+    if knots is None:
+        return None
+    at, poses = knots
+    xyz = np.array([np.asarray(pose.t, dtype=np.float64) for pose in poses], dtype=np.float64)
+    return np.asarray(CubicSpline(at, xyz, axis=0)(np.clip(np.asarray(s, dtype=np.float64), at[0], at[-1])), dtype=np.float64)
+
+
+def curve_poses(path, s):
+    """Tool poses (a tuple of SE3, one per value of `s`) of a CURVED path: the position from curve_positions, the
+    orientation from a smooth rotation curve through the same poses; None where curve_positions is None.
+
+    The orientation needs it as much as the position (2027-01-01, review): a spline's orientation is a SLERP per
+    waypoint pair, so the turning speed JUMPS at a waypoint where the turn changes. Taken as it is, that jump was sent
+    within two ticks, 2 to 4 times a joint's acceleration limit. Through the poses it is rounded over the ~2 mm
+    beside the waypoint: under 0.1 deg from the SLERP, every pose and every waypoint still met exactly."""
+    xyz = curve_positions(path, s)
+    if xyz is None:
+        return None
+    at, poses = _curve_knots(path)
+    turn = RotationSpline(at, Rotation.from_matrix([pose.A[:3, :3] for pose in poses]))
+    R = turn(np.clip(np.asarray(s, dtype=np.float64), at[0], at[-1])).as_matrix()
+    return tuple(_pose_from_rot_trans(R[i], xyz[i]) for i in range(len(xyz)))
 
 
 def pose_from_xyz_rpy(args: Sequence[float], label: str = "pose") -> SE3:
@@ -146,7 +194,21 @@ def _curve_path(poses):
         s=s,
         translation_length=float(translation_steps.sum()),
         rotation_angle=float(rotation_steps.sum()),
+        curved=True,
     )
+
+
+# The fewest poses of a curve, whatever its length or the move's `samples` (2027-01-01, review). By length alone a
+# small curve had 3 to 6 poses: an arc up to 4 mm long was led along two straight chords (up to 0.35 mm inside it), and
+# the smooth curve through 4 poses is no circle (0.28 mm off at 0.9 mm radius). One pose per 15 deg of sweep keeps the
+# curve through them within 0.02 % of the radius.
+CURVE_MIN_POSES = 9
+CURVE_MAX_SWEEP_PER_POSE = np.radians(15.0)
+
+
+def _sweep_poses(angle):
+    """The fewest poses for an arc or a circle that sweeps `angle` radians."""
+    return min(MAX_PATH_SAMPLES, max(CURVE_MIN_POSES, int(np.ceil(abs(angle) / CURVE_MAX_SWEEP_PER_POSE - 1e-9)) + 1))
 
 
 def _curve_sample_count(translation_length, rotation_angle, samples, minimum):
@@ -223,7 +285,7 @@ def cartesian_arc_3point(start_pose: SE3, via_pose: SE3, end_pose: SE3, samples:
         raise ValueError("arc sweep cannot pass through the requested via position")
 
     count = _curve_sample_count(
-        radius * end_angle, _rotation_angle(start_pose, end_pose), samples, minimum=3)
+        radius * end_angle, _rotation_angle(start_pose, end_pose), samples, minimum=_sweep_poses(end_angle))
     fractions = np.linspace(0.0, 1.0, count)
     rotations = Rotation.from_rotvec(np.outer(fractions * end_angle, normal))
     positions = center + rotations.apply(start_pose.t - center)
@@ -266,7 +328,7 @@ def cartesian_circle(start_pose: SE3, center: Sequence[float] | np.ndarray, norm
         raise ValueError("circle turns must be finite and non-zero")
 
     total_angle = 2.0 * np.pi * turns
-    count = _curve_sample_count(radius * abs(total_angle), 0.0, samples, minimum=4)
+    count = _curve_sample_count(radius * abs(total_angle), 0.0, samples, minimum=_sweep_poses(total_angle))
     fractions = np.linspace(0.0, 1.0, count)
     rotations = Rotation.from_rotvec(np.outer(fractions * total_angle, normal))
     positions = center + rotations.apply(radial)
@@ -303,7 +365,7 @@ def cartesian_spline(start_pose: SE3, waypoint_poses: Sequence[SE3], samples: in
     parameter_steps = _pose_metric_step(translation_steps, rotation_steps)
     parameter = np.concatenate(([0.0], np.cumsum(parameter_steps)))
     count = _curve_sample_count(
-        float(translation_steps.sum()), float(rotation_steps.sum()), samples, minimum=3)
+        float(translation_steps.sum()), float(rotation_steps.sum()), samples, minimum=CURVE_MIN_POSES)
     position_spline = CubicSpline(parameter, translations, axis=0, bc_type="natural")
     orientation_spline = Slerp(parameter, key_rotations)
 
@@ -325,7 +387,12 @@ def cartesian_spline(start_pose: SE3, waypoint_poses: Sequence[SE3], samples: in
         [0.0], np.cumsum(_pose_metric_step(dense_translation, dense_rotation))))
     metric_targets = np.linspace(0.0, metric_dense[-1], count)
     key_metric = np.interp(parameter, parameter_dense, metric_dense)
-    metric_targets = np.unique(np.concatenate((metric_targets, key_metric)))
+    # An even sample next to a waypoint is dropped, the waypoint stays (2027-01-01, review). Both used to be kept: two
+    # poses in the same place, where the IK's own error (~0.01 mm) read as a sharp bend and slowed the whole spline,
+    # up to 3.5 times.
+    gap = 0.25 * metric_dense[-1] / (count - 1)
+    clear = np.abs(metric_targets[:, None] - key_metric[None, :]).min(axis=1) > gap
+    metric_targets = np.unique(np.concatenate((metric_targets[clear], key_metric)))
     parameter_eval = np.interp(metric_targets, metric_dense, parameter_dense)
     positions = np.asarray(position_spline(parameter_eval), dtype=np.float64)
     orient = orientation_spline(parameter_eval).as_matrix()
