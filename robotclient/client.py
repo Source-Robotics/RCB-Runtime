@@ -3486,8 +3486,7 @@ class RobotClient:
             BAD_ARGS: `percent` is not a number above 0 and at most 100.
 
         Note:
-            Arcs, circles and splines run at no more than 20 % of the speed limit,
-            whatever this says. No status field shows the setting.
+            No status field shows the setting.
 
         See also:
             `set_profile()`, `set_blending()`, `move_joints()`

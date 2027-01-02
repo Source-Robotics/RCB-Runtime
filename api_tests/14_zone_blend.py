@@ -135,8 +135,8 @@ def _report_duration(elapsed, blend, cartesian):
     come to rest at the end.
 
     Until 2027-01-01 the planner capped Cartesian moves at 20 % (CARTESIAN_MOVE_MAX_SPEED_SCALE);
-    since then --speed acts in full on a straight-line path (arcs, circles and splines keep 20 %),
-    so durations noted before that date at a --speed above 20 were measured at 20 %.
+    since then --speed acts in full on a straight-line path, so durations noted before that date
+    at a --speed above 20 were measured at 20 %.
     """
     label = f"blend={blend:g}mm" if blend > 0 else "blend=0 (sharp corners)"
     print(f"  -> {label}: {elapsed:.2f}s wall clock "

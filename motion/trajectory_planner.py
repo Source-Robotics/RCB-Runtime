@@ -351,13 +351,13 @@ class TrajectoryPlanner(Thread):
     # then. Kept as the ONE place to hold these moves down again (api_tests/87_linear_speed.py reads it and climbs
     # its ladder up to it).
     CARTESIAN_MOVE_MAX_SPEED_SCALE = 1.0
-    # Arcs, circles and splines KEEP the 0.20 (2027-01-01, measured when the cap above went): above this share the
-    # acceleration backstop refused small curves (a 10 mm circle at 100 %, a 2 mm one from 40 %). The cause was found
-    # the same day and is fixed: the per-sample refinement led the tool along the chords between the path's poses
-    # (curve_poses), and the bend's acceleration was left to the stretch loop (_share_with_the_bend). With both a
-    # curve plans at every speed and a higher `speed` is never slower; the cap stays until curves have run faster on
-    # the arm and the user lifts it.
-    CARTESIAN_CURVE_MAX_SPEED_SCALE = 0.20
+    # The same for arcs, circles and splines: 1.0 = no cap since 2027-01-02 (the user, after the arm run of
+    # api_tests/88_curve_speed.py at 5 / 10 / 20 %). They kept the 0.20 a day longer: the acceleration backstop
+    # refused small fast curves until the tool followed the curve itself instead of the chords between the path's
+    # poses (curve_poses) and the bend's acceleration became part of the timing (_share_with_the_bend). A small curve
+    # is held by its bend, a large one by `speed` and the tool limits. Kept as the ONE place to hold curves down again
+    # (88 reads it and climbs its ladder up to it).
+    CARTESIAN_CURVE_MAX_SPEED_SCALE = 1.0
     # The tool's caps on the path-follower lanes (a toppra linear move, the blended Cartesian chains): the share of a
     # cap the per-waypoint speed scale asks for. The follower holds a speed limit at its grid points, the cap's scale
     # is an estimate per segment, and in a blend corner the timing is set by the corner itself, so without a margin
@@ -4146,8 +4146,8 @@ class TrajectoryPlanner(Thread):
         )
 
     def _retime_curve_path(self, result, options):
-        # A curve keeps its own cap on the speed share (CARTESIAN_CURVE_MAX_SPEED_SCALE): timed below as a move
-        # that asked for that share, exactly as every Cartesian move was until the straight lines' cap went.
+        # A curve has its own cap on the speed share (CARTESIAN_CURVE_MAX_SPEED_SCALE, 1.0 = none): timed below as a
+        # move that asked for that share.
         options = replace(options, speed=self._curve_speed_scale_for(options) * 100.0)
         cart_s = self._cartesian_arclength(result.positions)
         scales = (1.0,) if options.duration is not None else (1.0, 0.7, 0.5, 0.35, 0.25)

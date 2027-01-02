@@ -4731,9 +4731,10 @@ def _submit_queued(cmd, args, msg, cid, conn):
 
 def _speed_cap_note(cmd, options):
     """A Cartesian move asked faster than the planner's cap for its kind: said in the reply's "note" and the activity
-    log (review M7, 2026-11-22: speed=100 ran at 20 % with nothing saying so). None otherwise. Since 2027-01-01 a
-    straight-line move has no cap (TrajectoryPlanner.CARTESIAN_MOVE_MAX_SPEED_SCALE = 1.0: no note unless it is set
-    lower again); an arc, circle or spline keeps 20 % (CARTESIAN_CURVE_MAX_SPEED_SCALE)."""
+    log (review M7, 2026-11-22: speed=100 ran at 20 % with nothing saying so). None otherwise. Neither kind has a cap
+    now (TrajectoryPlanner.CARTESIAN_MOVE_MAX_SPEED_SCALE, straight lines, since 2027-01-01, and
+    CARTESIAN_CURVE_MAX_SPEED_SCALE, arcs, circles and splines, since 2027-01-02, are 1.0): no note unless one is set
+    lower again."""
     if cmd.startswith("move_linear"):
         cap = 100.0 * TrajectoryPlanner.CARTESIAN_MOVE_MAX_SPEED_SCALE
     elif cmd.startswith(("move_arc", "move_circle", "move_spline")):

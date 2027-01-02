@@ -2,11 +2,11 @@
 """88: arcs, circles and splines at speed, on the arm or in the simulator (2027-01-01,
 TODO/cartesian_step_jog_and_limits_plan.md 6f).
 
-The planner holds a curve to a share of the joint speed limits (motion/trajectory_planner.py
-CARTESIAN_CURVE_MAX_SPEED_SCALE, 20 %) until curves have run faster on the arm. This is that test: curves of several
-sizes on a speed ladder that starts slow, judged on the robot's own telemetry (the `tracking` recipe) through the
-arm's model. It judges what the curve timing promises: the tool on the true curve, no jolt in the joints, no speed
-above what was asked.
+The planner can hold a curve to a share of the joint speed limits (motion/trajectory_planner.py
+CARTESIAN_CURVE_MAX_SPEED_SCALE: 20 % until 2027-01-02, 100 % = no cap since). This is the arm test for curves at
+speed: curves of several sizes on a speed ladder that starts slow, judged on the robot's own telemetry (the
+`tracking` recipe) through the arm's model. It judges what the curve timing promises: the tool on the true curve, no
+jolt in the joints, no speed above what was asked.
 
 Curves (--curves), all from one start pose, each run forwards and then back:
   circle_30, circle_10, circle_5, circle_2   flat circles of that radius in mm, one turn
@@ -15,16 +15,15 @@ Curves (--curves), all from one start pose, each run forwards and then back:
   spline_tilt   a 60 mm spline, 12 mm high in the middle, where the tool tilts by 10 deg; it comes back level
 
 The ladder (--rungs, percent of `speed`, default 5,10,20,30,40,55,70,85,100): at each curve every rung in turn, slowest
-first. A rung above the planner's share is NOT run (it would repeat the rung at the share). So with the share at 20 %
-this runs 5, 10 and 20 %; the faster rungs need the share raised and the executor restarted. Small curves are held by
+first. A rung above the planner's share is NOT run (it would repeat the rung at the share). Small curves are held by
 their bend, not by `speed`: their faster rungs are the same move again. Per rung:
   there, back  the COMMANDED tool on the true curve (within 0.1 mm and 0.15 deg), never backwards, to its end, no
                faster than the tool limits; no joint faster than the rung's share of its speed limit; no jolt: no
                joint's commanded acceleration above its EXEC limit, nor changing by more than 15 % of it from one
                tick to the next; every joint within its tracking limit (the robot XML's <tracking_limit_deg>); the
-               REAL tool within --max-off-mm / --max-off-deg of the curve, a real circle 70 to 130 % as wide as
-               asked, no faster than 1.1 x the tool limits, at rest where the command ended (0.5 mm, 0.3 deg); no
-               error and no motion warning.
+               REAL tool within --max-off-mm of the curve and turned within --max-off-deg of its command, a real
+               circle 70 to 130 % as wide as asked, no faster than 1.1 x the tool limits, at rest where the command
+               ended (0.5 mm, 0.3 deg); no error and no motion warning.
   stop         the move again, stop() sent half way (not with --no-stop, not for a move under 1.5 s): at rest within
                2 s and before the curve's end, on the curve all the way, never backwards, no jolt, the real tool
                resting where the command stopped. The stopping distance, and the time within those 2 s, are printed.
@@ -86,6 +85,9 @@ ACCEL_JUMP = 0.15               # ... and change by this much of it from one tic
 ROUND = (0.7, 1.3)              # a real circle's width, both ways across, as a share of the asked one (a first guess:
 #                                 no curve had been measured on the arm; off the curve by 2 mm is a whole 2 mm circle)
 REST_RAD = math.radians(0.3)    # the real tool's other turn where it rests
+MAX_OFF_MM = 2.0                # the REAL tool's distance from the curve: --max-off-mm
+LAG_ROWS = 5                    # the real tool's turn is compared with the commands of this many ticks up to now: the
+#                                 joints follow theirs a tick or two behind
 STOP_MIN_S = 1.5                # a shorter move has no stop half way: the smooth stop takes about as long
 REF_POSES = 1000                # samples of the true curve it is judged against
 SEARCH_AHEAD_M, SEARCH_BACK_M = 5e-3, 1e-3      # how far along the curve from the last row the next one is looked for
@@ -183,6 +185,19 @@ def along_curve(place, rotation, curve):
     return out, off, other
 
 
+def turned_off(rot_m, rot_c):
+    """Per row: how far the real tool's orientation is from the commanded one of that moment (rad; the nearest of the
+    last LAG_ROWS commands). Not from the curve's orientation at the nearest PLACE, as the commanded tool is judged: on
+    a spline that tilts, a tool beside the curve is nearest to a place with another tilt (the first arm run read 1.01
+    deg there, and the tool was 0.57 deg off)."""
+    best = np.full(len(rot_m), np.pi)
+    for back in range(min(LAG_ROWS, len(rot_m))):
+        command = np.concatenate([np.repeat(rot_c[:1], back, axis=0), rot_c[:len(rot_c) - back]])
+        cos = (np.einsum("kij,kij->k", rot_m, command) - 1.0) / 2.0
+        best = np.minimum(best, np.arccos(np.clip(cos, -1.0, 1.0)))
+    return best
+
+
 def planner_share():
     """The share of the joint speed limits the planner holds a curve to (1.0 = none), from its code."""
     from motion.trajectory_planner import TrajectoryPlanner
@@ -210,16 +225,16 @@ def circle_width(place, move):
 
 def path_numbers(d, fk, move):
     """What the tool did, row by row, from the robot's telemetry through the arm's model: 87's path_numbers for a
-    curve. s / off / other: along_curve's, of the commanded tool (_c) and the measured one (_m); v_c / w_c and v_m /
-    w_m: the tool's speed and turning speed; accel / jump: each joint's largest commanded acceleration (rad/s^2) and its
-    largest change from one tick to the next; first / rest: the rows where the commanded motion begins and where it has
-    ended; length: the curve's, m; width: circle_width of the real tool; held / turned: how far the real tool rests from
-    where the command ended (m, rad)."""
+    curve. s / off / other: along_curve's, of the commanded tool (_c) and the measured one (_m; its other:
+    turned_off's); v_c / w_c and v_m / w_m: the tool's speed and turning speed; accel / jump: each joint's largest
+    commanded acceleration (rad/s^2) and its largest change from one tick to the next; first / rest: the rows where
+    the commanded motion begins and where it has ended; length: the curve's, m; width: circle_width of the real tool;
+    held / turned: how far the real tool rests from where the command ended (m, rad)."""
     place_c, rot_c = jog86.tool_path(fk, d["j_pc"])
     place_m, rot_m = jog86.tool_path(fk, d["j_p"])
     curve = true_curve(move, place_c[0], rot_c[0])
     s_c, off_c, other_c = along_curve(place_c, rot_c, curve)
-    s_m, off_m, other_m = along_curve(place_m, rot_m, curve)
+    (s_m, off_m, _), other_m = along_curve(place_m, rot_m, curve), turned_off(rot_m, rot_c)
     t = (d["tick"] - d["tick"][0]) * DT
     v_c, w_c = lin87.tool_twists(fk, d["j_pc"], d["j_sc"])
     v_m, w_m = (lin87.steady(x) for x in lin87.tool_speeds(place_m, rot_m, t, lin87.SPEED_WINDOW))
@@ -417,7 +432,7 @@ def selftest():
     """The judging on moves planned by the robot's own planner, as they are and spoiled on purpose; no robot."""
     fk, cfg, n = jog86.model()
     limits, rung, made = limits_of(cfg, n), 100.0 * planner_share(), {}
-    max_off = (lin87.MAX_OFF_MM / 1000.0, math.radians(lin87.MAX_OFF_DEG))
+    max_off = (MAX_OFF_MM / 1000.0, math.radians(lin87.MAX_OFF_DEG))
     known = {c[0]: c for c in CURVES}
     for name in ("circle_10", "circle_2", "arc_turn", "spline_tilt", "chords"):
         curve = known["circle_10" if name == "chords" else name]
@@ -459,6 +474,15 @@ def selftest():
     bump[middle] = np.hanning(middle.stop - middle.start)
     pushed = dict(good, j_p=good["j_p"] + np.outer(bump, [0, math.radians(0.8), 0, 0, 0, 0]))
     lin87.expect("the real tool pushed off the curve is caught", judged(pushed), "the real tool on the curve")
+    s_move, sp_q, sp_v = made["spline_tilt", "back"]
+    sticks = lin87.rows_of(sp_q, sp_v)                          # J5 behind, as on the arm 2027-01-02: 1.4 mm, 0.6 deg
+    sticks["j_p"] = sticks["j_p"] + np.outer(np.ones(len(sticks["tick"])), [0, 0, 0, 0, math.radians(0.6), 0])
+    sticks["j_p"][-20:] = sticks["j_pc"][-20:]
+    lin87.expect("a real tool 0.6 deg off its command on a curve that tilts passes every check",
+                 judge_move("spline", sticks, fk, s_move, limits, rung, max_off)[0])
+    sticks["j_p"][len(sp_q) // 2:len(sp_q) // 2 + 60, 5] += math.radians(1.3)
+    lin87.expect("a real tool turned 1.3 deg from its command is caught",
+                 judge_move("spline", sticks, fk, s_move, limits, rung, max_off)[0], "the real tool on the curve")
     behind = dict(good, j_p=good["j_p"] + np.outer(bump, [0, math.radians(2.5), 0, 0, 0, 0]))
     lin87.expect("a joint further behind than its tracking limit is caught", judged(behind), "tracking limit")
     t_move, tq, tv = made["arc_turn", "there"]
@@ -664,7 +688,7 @@ def parse_args():
     ap.add_argument("--curves", default=",".join(c[0] for c in CURVES))
     ap.add_argument("--rungs", default=",".join(f"{r:g}" for r in RUNGS), help="percent of `speed`, rising")
     ap.add_argument("--no-stop", action="store_true", help="leave out each rung's stop half way")
-    ap.add_argument("--max-off-mm", type=float, default=lin87.MAX_OFF_MM, help="the real tool's distance from it")
+    ap.add_argument("--max-off-mm", type=float, default=MAX_OFF_MM, help="the real tool's distance from it")
     ap.add_argument("--max-off-deg", type=float, default=lin87.MAX_OFF_DEG, help="the real tool's other turn")
     ap.add_argument("--start-speed", type=float, default=10.0, help="the joint moves to the start pose (percent)")
     return ap.parse_args()
