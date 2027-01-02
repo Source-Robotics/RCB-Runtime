@@ -31,10 +31,13 @@ first. A rung above the planner's share is not run (it would repeat the rung at 
 Tool speeds: the commanded one from the commanded joint speeds through the arm's model, the real one from the measured
 joint angles over 12 ticks. Printed, not judged: the share of a move's ticks in which the position command stood still
 (a slow path is commanded in steps: motion/ik_path.py keeps its last answer within 0.05 mm / 0.125 deg).
-The ladder ends at a place with the first rung that fails a check, and the next place begins. The whole RUN ends, with
-no further move, when a Stop that is not this script's ends a move, when the planner refuses a move, when a joint move
-does not run, when a robot error latches or the arm leaves EXEC. What it found is left for you to read: the script
-never clears errors and never homes. Ctrl-C stops the arm along its path and ends the run.
+Softer ramps (--jerk, percent of the jerk limits, rising, default 100): every rung runs once per value, the softest
+first, so the same line can be compared with different ramps (--jerk 10,25,100). 100 = a line as a program sends it.
+The ladder ends at a place with the first rung that fails a check (at any ramp: the stiffer ramps of that rung are then
+not run either), and the next place begins. The whole RUN ends, with no further move, when a Stop that is not this
+script's ends a move, when the planner refuses a move, when a joint move does not run, when a robot error latches or
+the arm leaves EXEC. What it found is left for you to read: the script never clears errors and never homes. Ctrl-C stops
+the arm along its path and ends the run.
 
 Before: the arm ENABLED, homed, error-free, no aborted program, the speed override at 100 %; nothing changed in the
 planner since the executor started (the robot would plan with other code than this test reads); the robot's telemetry
@@ -55,7 +58,7 @@ In the simulator first:
     .venv/bin/python tools/sim_run.py --tests "01_mode --go,87_linear_speed --go"
 On the arm, someone at the E-stop:
     cd ~/Desktop/RCB-Runtime && .venv/bin/python api_tests/87_linear_speed.py --go
-Options: --places, --rungs, --no-stop, --payload KG, --payload-com X,Y,Z (m, tool frame), --max-off-mm (2.5),
+Options: --places, --rungs, --jerk, --no-stop, --payload KG, --payload-com X,Y,Z (m, tool frame), --max-off-mm (2.5),
 --max-off-deg (1), --start-speed (10), --host, --port. Every move's telemetry and a summary are saved in
 temp_data/linear_speed/. Exit 0 = all passed, 1 = a check failed, 2 = refused / not run.
 """
@@ -339,16 +342,23 @@ def judge_stop(name, d, fk, direction, length, turn, limits, stop_tick, max_off)
 
 
 # ------------------------------------------------------------------------------------------------ offline: the plan
-def plan_place(start_deg, kind, what, speeds):
+def ramp_options(jerk):
+    """The per-move setting for ramps of `jerk` percent: none at 100, where a line is sent as a program sends it."""
+    return {} if jerk == 100.0 else {"jerk": jerk}
+
+
+def plan_place(start_deg, kind, what, speeds, jerks=(100.0,)):
     """A place's moves on the robot's own planner, offline: from the standby pose a joint move to the start, then per
-    entry of `speeds` the move there and back -> the plan (robotclient.DryRunRobotClient.plan_summary())."""
+    entry of `speeds`, and per entry of `jerks` at it, the move there and back -> the plan
+    (robotclient.DryRunRobotClient.plan_summary())."""
     from robotclient import DryRunRobotClient
     robot = DryRunRobotClient(START_POSE_DEG)
     robot.move_joints(*start_deg, speed=20)
     there, back = asked_move(kind, what)
     for speed in speeds:
-        robot.move_linear_rel_world(*there, angle_unit="deg", speed=speed)
-        robot.move_linear_rel_world(*back, angle_unit="deg", speed=speed)
+        for jerk in jerks:
+            robot.move_linear_rel_world(*there, angle_unit="deg", speed=speed, **ramp_options(jerk))
+            robot.move_linear_rel_world(*back, angle_unit="deg", speed=speed, **ramp_options(jerk))
     return robot.plan_summary()
 
 
@@ -361,12 +371,12 @@ def planned_speed(segment, joint_v):
             float(np.linalg.norm(twist[:, 3:6], axis=1).max()), int(np.argmax(share)) + 1, float(share.max()))
 
 
-def show_place(place, speeds, table, cfg, n, box):
+def show_place(place, speeds, jerks, table, cfg, n, box):
     """--plan for one place: its tool points, clearances and each rung's planned speed; True when every check
     passed. `box` collects the tool points of the whole test."""
     from utility import table_check
     name, start, kind, what = place
-    plan = plan_place(start, kind, what, speeds)
+    plan = plan_place(start, kind, what, speeds, jerks)
     if plan.errors:
         err = plan.errors[0]
         return check(f"{name}: the planner accepts the place", False, f"move {err.sequence}: {err.code}: {err.message}")
@@ -384,10 +394,11 @@ def show_place(place, speeds, table, cfg, n, box):
     print(f"    the tool point from ({a[0]:.0f}, {a[1]:.0f}, {a[2]:.0f}) to ({b[0]:.0f}, {b[1]:.0f}, {b[2]:.0f}) mm: "
           f"{size}")
     joint_v = np.asarray(cfg["exec_velocity_limit"], dtype=np.float64)[:n]
-    for k, speed in enumerate(speeds):
+    for k, (speed, jerk) in enumerate((speed, jerk) for speed in speeds for jerk in jerks):
         seconds, lin, ang, joint, share = planned_speed(plan.segments[1 + 2 * k], joint_v)
         print(f"    speed {speed:3g} %: {seconds:5.2f} s, the tool {lin * 1e3:4.0f} mm/s {math.degrees(ang):4.0f} "
-              f"deg/s, J{joint} at {share * 100:3.0f} % of its speed limit")
+              f"deg/s, J{joint} at {share * 100:3.0f} % of its speed limit"
+              + (f", ramps of {jerk:g} % jerk" if jerk != 100.0 else ""))
     ok = check(f"{name}: the planner accepts every move", True)
     ok &= check(f"{name}: the arm's lowest point stays {CLEARANCE_M * 1e3:g} mm above the table "
                 f"({clear * 1e3:.0f} mm, the {link})", clear >= CLEARANCE_M)
@@ -396,7 +407,7 @@ def show_place(place, speeds, table, cfg, n, box):
     return ok
 
 
-def show_plan(places, rungs, share):
+def show_plan(places, rungs, jerks, share):
     """--plan: every place planned offline with the robot's own planner. Exit code 0 / 1."""
     from utility import table_check
     _, cfg, n = jog86.model()
@@ -411,7 +422,7 @@ def show_plan(places, rungs, share):
               f"not run.")
     box = []
     for place in places:
-        show_place(place, speeds, table, cfg, n, box)
+        show_place(place, speeds, jerks, table, cfg, n, box)
     if box:
         points = np.vstack(box)
         low, high = points.min(axis=0), points.max(axis=0)
@@ -483,6 +494,21 @@ def selftest():
 
     good = rows_of(q, v)
     expect("a planned line passes every check", judged(good))
+    _, start, kind, what = next(p for p in PLACES if p[0] == "side")
+    plan = plan_place(start, kind, what, [100.0], [10.0, 100.0])
+    check("selftest: the planner accepts softer ramps", not plan.errors,
+          "" if not plan.errors else plan.errors[0].message)
+    if plan.errors:
+        return 1
+    soft, full = (rows_of(*(np.asarray(part, dtype=np.float64) for part in
+                            (seg.joint_position_rad, seg.joint_velocity_rad_s)))
+                  for seg in (plan.segments[1], plan.segments[3]))
+    expect("a line with softer ramps passes every check", judged(soft))
+    peak = [float(np.abs(np.diff(d["j_sc"], axis=0)).max()) for d in (soft, full)]
+    check("selftest: --jerk 10 softens the ramps (less acceleration, a longer move), --jerk 100 is the plain line",
+          peak[0] < 0.7 * peak[1] and len(soft["tick"]) > len(full["tick"])
+          and abs(len(full["tick"]) - len(good["tick"])) <= 2,
+          f"{peak[0] / DT:.2f} / {peak[1] / DT:.2f} rad/s2, {len(soft['tick'])} / {len(full['tick'])} rows")
     tq, tv, (t_dir, t_len, t_turn) = made["turn_x"]
     expect("a planned turn passes every check",
            judge_move("turn_x", rows_of(tq, tv), fk, t_dir, t_len, t_turn, limits, rung, max_off)[0])
@@ -652,17 +678,19 @@ def joint_move(run, target_deg, what):
                  "; ".join(f"{f.get('code')}: {str(f.get('message'))[:120]}" for f in failures))
 
 
-def run_rung(run, place, rung):
-    """One rung at one place: there, back and (unless --no-stop) the stop -> (every check passed, its numbers)."""
+def run_rung(run, place, rung, jerk):
+    """One rung at one place with ramps of `jerk` percent: there, back and (unless --no-stop) the stop -> (every check
+    passed, its numbers)."""
     name, start, kind, what = place
     robot, limits, max_off = run["robot"], run["limits"], run["max_off"]
     there, back = asked_move(kind, what)
     numbers, passed = {}, True
+    rung_name = f"{name} {rung:g}%" + (f" jerk {jerk:g}" if jerk != 100.0 else "")
     for label, move, reverse in (("there", there, False), ("back", back, True)):
         direction, length, turn = direction_of(kind, what, back=reverse)
-        tag = f"{name} {rung:g}% {label}"
-        d, seen, _, failures = record(run, tag, lambda m=move: robot.move_linear_rel_world(*m, angle_unit="deg",
-                                                                                           speed=rung))
+        tag = f"{rung_name} {label}"
+        d, seen, _, failures = record(run, tag, lambda m=move: robot.move_linear_rel_world(
+            *m, angle_unit="deg", speed=rung, **ramp_options(jerk)))
         note_stop(run, failures)
         results, num = judge_move(tag, d, run["fk"], direction, length, turn, limits, rung, max_off)
         passed &= report(results + robot_checks(run, tag, seen, failures))
@@ -679,14 +707,14 @@ def run_rung(run, place, rung):
         return passed, numbers
     direction, length, turn = direction_of(kind, what)
     origin, _ = run["fk"](np.radians(np.asarray(robot.get_joints(), dtype=np.float64)[:run["n"]]))
-    tag = f"{name} {rung:g}% stop"
+    tag = f"{rung_name} stop"
 
     def half_way():
         s = progress(run, origin, direction, turn)
         return s is not None and s >= 0.5 * length
 
-    d, seen, stop_tick, failures = record(run, tag, lambda: robot.move_linear_rel_world(*there, angle_unit="deg",
-                                                                                        speed=rung), half_way)
+    d, seen, stop_tick, failures = record(run, tag, lambda: robot.move_linear_rel_world(
+        *there, angle_unit="deg", speed=rung, **ramp_options(jerk)), half_way)
     note_stop(run, failures, half_way=True, stop_tick=stop_tick)
     results, num = judge_stop(tag, d, run["fk"], direction, length, turn, limits, stop_tick, max_off)
     passed &= report(results + robot_checks(run, tag, seen, failures))
@@ -706,11 +734,15 @@ def run_place(run, place, rungs):
     if not to_start(run, start, f"{name}: to its start"):
         return
     for rung in rungs:
-        passed, numbers = run_rung(run, place, rung)
-        run["summary"].setdefault(name, {})[f"{rung:g}"] = dict(numbers, passed=bool(passed))
-        if not passed:
-            print(f"    {name}: the ladder ends here at this place ({rung:g} % failed a check)")
-            return
+        for jerk in run["args"].jerk:
+            passed, numbers = run_rung(run, place, rung, jerk)
+            key = f"{rung:g}" + (f" jerk {jerk:g}" if jerk != 100.0 else "")
+            run["summary"].setdefault(name, {})[key] = dict(numbers, passed=bool(passed))
+            if not passed:
+                print(f"    {name}: the ladder ends here at this place ({rung:g} %"
+                      + (f" with ramps of {jerk:g} % jerk" if run["args"].jerk != [100.0] else "")
+                      + " failed a check)")
+                return
         run["best"][name] = rung
 
 
@@ -843,7 +875,9 @@ def run_live(args, places, rungs):
     print(f"87: run {run['stamp']}; places {', '.join(p[0] for p in places)}; rungs "
           f"{', '.join(f'{r:g}' for r in run_rungs)} %; the tool limits {run['limits']['tool_v'] * 1e3:g} mm/s, "
           f"{math.degrees(run['limits']['tool_w']):g} deg/s; payload "
-          f"{args.payload if args.payload is not None else payload_before[0]} kg")
+          f"{args.payload if args.payload is not None else payload_before[0]} kg"
+          + (f"; each rung with ramps of {', '.join(f'{j:g}' for j in args.jerk)} % jerk"
+             if args.jerk != [100.0] else ""))
     if skipped:
         print(f"    NOT RUN: the rungs {', '.join(f'{r:g}' for r in skipped)} %: the planner holds a straight-line "
               f"move to {share * 100:g} % of the joint speed limits, so they would repeat that rung")
@@ -869,10 +903,13 @@ def run_live(args, places, rungs):
         must_end(run)                                           # says why, if it was not said yet
     check("the run went through to its end", run["ended"] is None, run["ended"] or "")
     with open(os.path.join(RAW_DIR, f"{run['stamp']}_summary.json"), "w", encoding="utf-8") as fh:
-        json.dump({"run": run["stamp"], "planner_share": share, "rungs": run_rungs, "payload_kg": args.payload,
+        json.dump({"run": run["stamp"], "planner_share": share, "rungs": run_rungs, "jerk": args.jerk,
+                   "payload_kg": args.payload,
                    "highest_rung_passed": run["best"], "ended": run["ended"], "places": run["summary"],
                    "failed": fails}, fh, indent=1)
-    print("\nThe highest rung that passed, per place: "
+    print("\nThe highest rung that passed"
+          + (f" with every ramp asked for ({', '.join(f'{j:g}' for j in args.jerk)} % jerk)"
+             if args.jerk != [100.0] else "") + ", per place: "
           + ", ".join(f"{name} {rung:g} %" for name, rung in run["best"].items()))
     print(f"87: {'ALL PASS' if not fails else f'{len(fails)} FAILED'} (temp_data/linear_speed/{run['stamp']}_*)")
     return 1 if fails else 0
@@ -889,6 +926,7 @@ def parse_args():
     ap.add_argument("--selftest", action="store_true", help="no robot: the judging on planned moves")
     ap.add_argument("--places", default=",".join(p[0] for p in PLACES))
     ap.add_argument("--rungs", default=",".join(f"{r:g}" for r in RUNGS), help="percent of `speed`, rising")
+    ap.add_argument("--jerk", default="100", help="ramps to run every rung with, percent of the jerk limits, rising")
     ap.add_argument("--no-stop", action="store_true", help="leave out each rung's stop half way")
     ap.add_argument("--payload", type=float, metavar="KG", help="declare this part for the run (set_payload)")
     ap.add_argument("--payload-com", default="0,0,0", metavar="X,Y,Z", help="the part's centre of mass, m, tool frame")
@@ -938,7 +976,7 @@ def run_offline(args, places, rungs):
         TrajectoryPlanner.CARTESIAN_MOVE_MAX_SPEED_SCALE = float(args.plan_cap)
         print(f"PREVIEW: the planner's share set to {args.plan_cap:g} in this process only; the robot plans "
               f"with what its executor loaded.")
-    return show_plan(places, rungs, planner_share())
+    return show_plan(places, rungs, args.jerk, planner_share())
 
 
 def main():
@@ -947,6 +985,7 @@ def main():
     try:
         names = [x.strip() for x in args.places.split(",") if x.strip()]
         rungs = [float(x) for x in args.rungs.split(",") if x.strip()]
+        args.jerk = [float(x) for x in args.jerk.split(",") if x.strip()]
         args.payload_com = tuple(float(x) for x in args.payload_com.split(","))
     except ValueError as exc:
         print(f"REFUSED: {exc}")
@@ -954,11 +993,13 @@ def main():
     if (not names or any(x not in known for x in names) or len(set(names)) != len(names)
             or not rungs or rungs != sorted(set(rungs))
             or not all(1.0 <= r <= 100.0 for r in rungs) or len(args.payload_com) != 3
+            or not args.jerk or args.jerk != sorted(set(args.jerk))
+            or not all(1.0 <= j <= 100.0 for j in args.jerk)
             or not 1.0 <= args.start_speed <= 30.0 or not (args.max_off_mm > 0.0 and args.max_off_deg > 0.0)
             or (args.plan_cap is not None and not 0.0 < args.plan_cap <= 1.0)):
-        print("REFUSED: --places from " + ",".join(known) + ", each once; --rungs rising, each 1-100; "
-              "--payload-com X,Y,Z; --start-speed 1-30; --max-off-mm and --max-off-deg above 0; --plan-cap above 0, "
-              "at most 1")
+        print("REFUSED: --places from " + ",".join(known) + ", each once; --rungs and --jerk rising, "
+              "each 1-100; --payload-com X,Y,Z; --start-speed 1-30; --max-off-mm and --max-off-deg above 0; "
+              "--plan-cap above 0, at most 1")
         return 2
     places = [known[x] for x in names]
     if args.selftest or args.plan or args.plan_cap is not None:
